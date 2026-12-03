@@ -910,7 +910,7 @@ fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, 
 const WALL_TINT: Color32 = Color32::from_rgb(232, 230, 226);
 /// How far the darkening on a wall's sides reaches in (squares), and how dark it gets.
 const WALL_EDGE_SHADE: f32 = 0.12;
-const WALL_EDGE_ALPHA: f32 = 165.0;
+const WALL_EDGE_ALPHA: f32 = 145.0;
 /// Pixels per square of the wall shading picture.
 const SHADE_RES: f32 = 40.0;
 
@@ -938,11 +938,14 @@ fn wall_shade_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<ColorIma
     let h = WALL_HALF;
     // Vertical pieces that stop against a horizontal wall reach through it for this, so the
     // joint counts as inside the wall, not as an edge.
-    let rects: Vec<Rect> = pieces
+    let rects: Vec<(Rect, [bool; 4])> = pieces
         .iter()
         .map(|&(vertical, _, r)| {
+            // Which sides are real edges (left, right, top, bottom). An end on a grid point
+            // continues into the next piece of the same wall, so it is not an edge.
+            let grid = |v: f32| (v - v.round()).abs() < 1e-3;
             if !vertical {
-                return r;
+                return (r, [!grid(r.min.x), !grid(r.max.x), true, true]);
             }
             let stops = |v: f32| (v - v.round()).abs() > 1e-3 && (v - v.round()).abs() < h + 1e-3;
             let mut r = r;
@@ -952,13 +955,13 @@ fn wall_shade_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<ColorIma
             if stops(r.max.y) && r.max.y < r.max.y.round() {
                 r.max.y += 2.0 * h;
             }
-            r
+            (r, [true, true, !grid(r.min.y), !grid(r.max.y)])
         })
         .collect();
     let (w, hgt) = ((area.width() * SHADE_RES).ceil() as usize, (area.height() * SHADE_RES).ceil() as usize);
     let mut depth = vec![f32::NEG_INFINITY; w * hgt];
     let px = 1.0 / SHADE_RES;
-    for r in &rects {
+    for (r, edge) in &rects {
         // A little outside too: wobbly edges may stick out a bit, and should be darkest there.
         let reach = r.expand(0.06);
         let ix0 = (((reach.min.x - area.min.x) / px).floor().max(0.0) as usize).min(w);
@@ -969,7 +972,12 @@ fn wall_shade_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<ColorIma
             let py = area.min.y + (iy as f32 + 0.5) * px;
             for ix in ix0..ix1 {
                 let pxx = area.min.x + (ix as f32 + 0.5) * px;
-                let d = (pxx - r.min.x).min(r.max.x - pxx).min(py - r.min.y).min(r.max.y - py).max(0.0);
+                let far = f32::INFINITY;
+                let d = (if edge[0] { pxx - r.min.x } else { far })
+                    .min(if edge[1] { r.max.x - pxx } else { far })
+                    .min(if edge[2] { py - r.min.y } else { far })
+                    .min(if edge[3] { r.max.y - py } else { far })
+                    .max(0.0);
                 let cell = &mut depth[iy * w + ix];
                 if d > *cell {
                     *cell = d;
@@ -991,9 +999,8 @@ fn wall_shade_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<ColorIma
             let reach = WALL_EDGE_SHADE * (1.0 + 0.3 * n);
             let s = (d / reach).clamp(0.0, 1.0);
             let body = (1.0 - s).powf(1.7);
-            let rim = (1.0 - d / 0.022).max(0.0);
             let mottle = 0.8 + 0.2 * noise2(0x1b87, x * 23.0, y * 23.0);
-            let a = (WALL_EDGE_ALPHA * (0.78 * body + 0.3 * rim) * mottle).clamp(0.0, 230.0);
+            let a = (WALL_EDGE_ALPHA * 0.8 * body * mottle).clamp(0.0, 200.0);
             any |= a > 0.5;
             Color32::from_black_alpha(a as u8)
         })
@@ -1015,6 +1022,9 @@ struct WallShape {
     joins1: Vec<f32>,
     /// The wall's line (y for horizontal walls, x for vertical ones).
     c: f32,
+    /// Whether the first / last end is a free end (gets a soft edge like the sides).
+    free0: bool,
+    free1: bool,
 }
 
 fn wall_wobble(straightness: u8) -> f32 {
@@ -1033,13 +1043,15 @@ impl WallShape {
         // Pieces that end against another wall reach a little into it, so wobbles never open a gap.
         let amp = wall_wobble(straightness);
         let n = ((t1 - t0) * segs as f32).ceil().max(1.0) as usize;
-        let t: Vec<f32> = (0..=n).map(|i| t0 + (t1 - t0) * i as f32 / n as f32).collect();
+        let mut t: Vec<f32> = (0..=n).map(|i| t0 + (t1 - t0) * i as f32 / n as f32).collect();
         // Noise in map coordinates, so neighbouring pieces of the same wall line up.
         let line = c.round() as i32 as u32;
         let seed = hash32(line.wrapping_mul(2).wrapping_add(vertical as u32) ^ 0x3c6e_f372);
-        let wob = |side: u32, t: f32| amp * fractal(seed ^ side.wrapping_mul(0x85eb_ca6b), t * 2.6);
-        let side0: Vec<f32> = t.iter().map(|&t| c - h - wob(1, t)).collect();
-        let side1: Vec<f32> = t.iter().map(|&t| c + h + wob(2, t)).collect();
+        // Smooth, gentle wander (no fine tears: those look jagged on a wall's straight top).
+        let wob = |side: u32, t: f32| {
+            let s = seed ^ side.wrapping_mul(0x85eb_ca6b);
+            amp * (0.75 * value_noise(s, t * 1.9) + 0.25 * value_noise(s ^ 0x5bd1_e995, t * 5.0))
+        };
         // Where other walls join this one's sides (only horizontal pieces cover joins).
         let wall = |e: Edge| plane.wall(e) != NONE;
         let (mut joins0, mut joins1) = (Vec::new(), Vec::new());
@@ -1059,7 +1071,43 @@ impl WallShape {
                 }
             }
         }
-        Self { vertical, t, side0, side1, joins0, joins1, c }
+        // Points exactly at the sides of joining walls, so the outline can change right there.
+        for &j in joins0.iter().chain(joins1.iter()) {
+            for v in [j - h, j + h] {
+                if v > t0 + 1e-3 && v < t1 - 1e-3 {
+                    t.push(v);
+                }
+            }
+        }
+        t.sort_by(f32::total_cmp);
+        t.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        // Kind of each end: on a grid point it continues into the next piece; a vertical piece
+        // that ends just past the grid point (by h) stops against a horizontal wall; otherwise
+        // the end is free (open end or the outside of a corner).
+        let off = |v: f32| v - v.round();
+        let stop0 = vertical && (off(t0) - h).abs() < 1e-3;
+        let stop1 = vertical && (off(t1) + h).abs() < 1e-3;
+        let free0 = off(t0).abs() > 1e-3 && !stop0;
+        let free1 = off(t1).abs() > 1e-3 && !stop1;
+        // No wobble where walls meet: the sides run exactly straight there, so the joint closes
+        // without gaps or bits sticking out.
+        let ease = |d: f32| {
+            let s = ((d - h) / 0.25).clamp(0.0, 1.0);
+            s * s * (3.0 - 2.0 * s)
+        };
+        let calm = |t: f32, joins: &[f32]| {
+            let mut k = joins.iter().fold(1.0f32, |k, &j| k.min(ease((t - j).abs())));
+            if stop0 {
+                k = k.min(ease(t - t0 + h));
+            }
+            if stop1 {
+                k = k.min(ease(t1 - t + h));
+            }
+            k
+        };
+        let side0: Vec<f32> = t.iter().map(|&t| c - h - wob(1, t) * calm(t, &joins0)).collect();
+        let side1: Vec<f32> = t.iter().map(|&t| c + h + wob(2, t) * calm(t, &joins1)).collect();
+        Self { vertical, t, side0, side1, joins0, joins1, c, free0, free1 }
     }
 
     fn at(&self, t: f32, across: f32) -> Pos2 {
@@ -1067,11 +1115,46 @@ impl WallShape {
     }
 
     fn fill(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, color: Color32) {
+        self.strip(m, uv, &self.side0, &self.side1, color, color);
+        // A very thin fade outside each long side, so the edge is smooth instead of jagged.
+        const FEATHER: f32 = 0.012;
+        let clear = Color32::from_rgba_premultiplied(0, 0, 0, 0);
+        // No soft edge where another wall joins: it would lie on top of that wall and show as a
+        // faint line (shading drawn twice).
+        let width = |joins: &[f32], t: f32| if joins.iter().any(|&j| (t - j).abs() < WALL_HALF + 1e-3) { 0.0 } else { FEATHER };
+        let out0: Vec<f32> = self.side0.iter().zip(&self.t).map(|(v, &t)| v - width(&self.joins0, t)).collect();
+        let out1: Vec<f32> = self.side1.iter().zip(&self.t).map(|(v, &t)| v + width(&self.joins1, t)).collect();
+        self.strip(m, uv, &out0, &self.side0, clear, color);
+        self.strip(m, uv, &self.side1, &out1, color, clear);
+        // Free ends get the same soft edge (including the little corners of the side fades).
+        let last = self.t.len() - 1;
+        for (free, i, dir) in [(self.free0, 0, -1.0f32), (self.free1, last, 1.0)] {
+            if !free {
+                continue;
+            }
+            let (t_in, t_out) = (self.t[i], self.t[i] + dir * FEATHER);
+            let (a, b) = (self.side0[i], self.side1[i]);
+            let start = m.vertices.len() as u32;
+            for (t, cols) in [(t_in, [clear, color, color, clear]), (t_out, [clear, clear, clear, clear])] {
+                for (k, across) in [a - FEATHER, a, b, b + FEATHER].into_iter().enumerate() {
+                    let p = self.at(t, across);
+                    m.vertices.push(Vertex { pos: p, uv: uv(p), color: cols[k] });
+                }
+            }
+            for k in 0..3u32 {
+                let (p, q) = (start + k, start + 4 + k);
+                m.indices.extend_from_slice(&[p, p + 1, q + 1, p, q + 1, q]);
+            }
+        }
+    }
+
+    /// Band between two curves across the wall, with a colour on each.
+    fn strip(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, a: &[f32], b: &[f32], ca: Color32, cb: Color32) {
         let start = m.vertices.len() as u32;
         for i in 0..self.t.len() {
-            for p in [self.at(self.t[i], self.side0[i]), self.at(self.t[i], self.side1[i])] {
-                m.vertices.push(Vertex { pos: p, uv: uv(p), color });
-            }
+            let (pa, pb) = (self.at(self.t[i], a[i]), self.at(self.t[i], b[i]));
+            m.vertices.push(Vertex { pos: pa, uv: uv(pa), color: ca });
+            m.vertices.push(Vertex { pos: pb, uv: uv(pb), color: cb });
         }
         for i in 0..self.t.len().saturating_sub(1) as u32 {
             let a = start + i * 2;
@@ -1081,23 +1164,33 @@ impl WallShape {
 
     /// Short fades of this (horizontal) wall's picture into walls that join its sides.
     fn joint_fades(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2) {
-        const REACH: f32 = 0.16;
+        const REACH: f32 = 0.3;
         for (joins, dir) in [(&self.joins0, -1.0f32), (&self.joins1, 1.0f32)] {
             for &j in joins.iter() {
-                let (xa, xb) = (j - WALL_HALF + 0.045, j + WALL_HALF - 0.045);
+                let (xa, xb) = (j - WALL_HALF, j + WALL_HALF);
                 if xb < self.t[0] || xa > self.t[self.t.len() - 1] {
                     continue;
                 }
                 // Start from the straight side: the joining wall reaches at least that far.
                 let y = self.c + dir * WALL_HALF;
                 let start = m.vertices.len() as u32;
-                for (dy, a) in [(-0.02, 255u8), (0.04, 230), (REACH * 0.55, 110), (REACH, 0)] {
+                const STEPS: u32 = 8;
+                for i in 0..=STEPS {
+                    let k = i as f32 / STEPS as f32;
+                    // Fully covering for the first bit, then a long smooth fade.
+                    let dy = -0.02 + (REACH + 0.02) * k;
+                    let f = ((k - 0.12) / 0.88).clamp(0.0, 1.0);
+                    let a = (255.0 * (1.0 - f * f * (3.0 - 2.0 * f))).round() as u8;
                     for x in [xa, xb] {
                         let p = pos2(x, y + dir * dy);
-                        m.vertices.push(Vertex { pos: p, uv: uv(p), color: Color32::from_white_alpha(a) });
+                        // Same tint as the rest of the wall (white here would show as a bright band).
+                        let f = a as f32 / 255.0;
+                        let [r, g, b, _] = WALL_TINT.to_array();
+                        let col = Color32::from_rgba_premultiplied((r as f32 * f) as u8, (g as f32 * f) as u8, (b as f32 * f) as u8, a);
+                        m.vertices.push(Vertex { pos: p, uv: uv(p), color: col });
                     }
                 }
-                for k in 0..3u32 {
+                for k in 0..STEPS {
                     let a = start + k * 2;
                     m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
                 }
@@ -1113,7 +1206,7 @@ const SHADOW_REACH: f32 = 0.3;
 const SHADOW_ALPHA: f32 = 120.0;
 /// A narrow, darker shadow right at the foot of the wall.
 const CONTACT_REACH: f32 = 0.07;
-const CONTACT_ALPHA: f32 = 50.0;
+const CONTACT_ALPHA: f32 = 22.0;
 
 /// Soft shadow of the given walls inside `area`: each pixel is as dark as its distance to the
 /// nearest wall says (not the sum of all walls), so joins and corners are not darker.
