@@ -1,15 +1,15 @@
 //! Main window.
 
-use crate::browser::{attributes_ui, Browser};
-use crate::canvas::{Canvas, Env, Tool};
+use crate::canvas::{Canvas, Env, Tool, BRUSH_SIZES};
+use crate::picker::{Picker, PickerEvent, BAR_TEXT, EDGE};
 use crate::textures::TextureCache;
 use crate::thumbs::Thumbs;
-use bm_core::assets::{Asset, AssetKind, Attrs};
+use bm_core::assets::{Asset, Attrs};
 use bm_core::library::{asset_ref, scan, AssetIndex, LibraryRoot, RootKind, ScanEvent};
 use bm_core::map::{History, Map, Plane, NONE};
 use bm_core::thumbs::ThumbService;
 use crossbeam_channel::Receiver;
-use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use eframe::egui::{self, vec2, Align2, Color32, Id, Key, KeyboardShortcut, Modifiers, Order, Stroke};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -123,20 +123,53 @@ pub struct BattlemapApp {
     index: AssetIndex,
     scan_rx: Option<Receiver<ScanEvent>>,
     thumbs: Thumbs,
-    browser: Browser,
+    picker: Picker,
     terrain_tex: TextureCache,
     icon_tex: TextureCache,
     canvas: Canvas,
     doc: Option<Doc>,
     active_terrain: Option<u32>,
     active_icon: Option<u32>,
-    last_browser_selection: Option<u32>,
     new_dialog: Option<NewMapDialog>,
     confirm: Option<Pending>,
     quit_confirmed: bool,
     message: Option<String>,
     hover: Option<(i32, i32, i8)>,
     title: String,
+    menu_open: bool,
+    help_open: bool,
+    hide_ui: bool,
+    renaming_plane: Option<String>,
+}
+
+/// The see-through panel style used for everything that floats over the map.
+fn glass() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(10, 10, 12, 175))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 140, 100, 60)))
+        .corner_radius(6)
+        .inner_margin(8)
+}
+
+/// Framed window style for menus and dialogs.
+fn framed() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(14, 14, 16, 238))
+        .stroke(Stroke::new(2.0, EDGE))
+        .corner_radius(6)
+        .inner_margin(12)
+}
+
+fn apply_style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.window_fill = Color32::from_rgba_unmultiplied(14, 14, 16, 238);
+    v.window_stroke = Stroke::new(2.0, EDGE);
+    v.panel_fill = Color32::from_rgb(14, 14, 16);
+    v.selection.bg_fill = Color32::from_rgb(78, 72, 140);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(44, 44, 48, 200);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(70, 66, 60, 220);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(78, 72, 140);
+    ctx.set_visuals(v);
 }
 
 fn override_key(roots: &[LibraryRoot], a: &Asset) -> String {
@@ -147,6 +180,7 @@ impl BattlemapApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Ctrl+Plus / Ctrl+Minus change elevation instead of zooming the interface.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        apply_style(&cc.egui_ctx);
         let mut settings = Settings::load();
         let mut open = None;
         // Folders given on the command line are added to the library; a map file is opened.
@@ -177,20 +211,23 @@ impl BattlemapApp {
             index: AssetIndex::default(),
             scan_rx: None,
             thumbs,
-            browser: Browser::default(),
+            picker: Picker::default(),
             terrain_tex,
             icon_tex,
             canvas: Canvas::default(),
             doc: None,
             active_terrain: None,
             active_icon: None,
-            last_browser_selection: None,
             new_dialog: None,
             confirm: None,
             quit_confirmed: false,
             message: None,
             hover: None,
             title: String::new(),
+            menu_open: false,
+            help_open: false,
+            hide_ui: false,
+            renaming_plane: None,
         };
         app.rescan();
         if let Some(p) = open {
@@ -206,10 +243,9 @@ impl BattlemapApp {
         self.thumbs.clear();
         self.terrain_tex.clear();
         self.icon_tex.clear();
-        self.browser.reset();
+        self.picker.reset();
         self.active_terrain = None;
         self.active_icon = None;
-        self.last_browser_selection = None;
         self.canvas.library_changed();
         self.scan_rx = (!self.settings.roots.is_empty()).then(|| scan(self.settings.roots.clone()));
     }
@@ -233,7 +269,7 @@ impl BattlemapApp {
             }
         }
         if added {
-            self.browser.assets_changed(&self.assets);
+            self.picker.assets_changed(&self.assets);
         }
         if done == self.settings.roots.len() {
             self.scan_rx = None;
@@ -376,54 +412,154 @@ impl BattlemapApp {
         }
     }
 
-    // ------------------------------------------------------------------ menus
+    // ------------------------------------------------------------------ menu (Esc)
 
-    fn file_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("New map…  (Ctrl+N)").clicked() {
-            self.request(Pending::New);
-            ui.close();
+    fn menu_window(&mut self, ctx: &egui::Context) {
+        if !self.menu_open {
+            return;
         }
-        if ui.button("Open…  (Ctrl+O)").clicked() {
-            self.request(Pending::Open(None));
-            ui.close();
-        }
-        let recent = self.settings.recent.clone();
-        if !recent.is_empty() {
-            ui.menu_button("Open recent", |ui| {
-                for p in recent {
-                    let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-                    if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
-                        self.request(Pending::Open(Some(p)));
-                        ui.close();
-                    }
+        let mut open = true;
+        egui::Window::new("Menu")
+            .id(Id::unique("main_menu"))
+            .frame(framed())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                let has_doc = self.doc.is_some();
+                section(ui, "Map");
+                if ui.button("New map…   Ctrl+N").clicked() {
+                    self.menu_open = false;
+                    self.request(Pending::New);
                 }
+                if ui.button("Open map…   Ctrl+O").clicked() {
+                    self.menu_open = false;
+                    self.request(Pending::Open(None));
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Save   Ctrl+S")).clicked() {
+                    self.menu_open = false;
+                    self.save(false);
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Save as…   Ctrl+Shift+S")).clicked() {
+                    self.menu_open = false;
+                    self.save(true);
+                }
+                let recent = self.settings.recent.clone();
+                if !recent.is_empty() {
+                    ui.collapsing("Open recent", |ui| {
+                        for p in recent {
+                            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
+                                self.menu_open = false;
+                                self.request(Pending::Open(Some(p)));
+                            }
+                        }
+                    });
+                }
+                section(ui, "Edit");
+                let (can_undo, can_redo) = self.doc.as_ref().map_or((false, false), |d| (d.history.can_undo(), d.history.can_redo()));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(can_undo, egui::Button::new("Undo   Ctrl+Z")).clicked() {
+                        self.undo(false);
+                    }
+                    if ui.add_enabled(can_redo, egui::Button::new("Redo   Ctrl+Y")).clicked() {
+                        self.undo(true);
+                    }
+                });
+                section(ui, "Library folders");
+                self.library_settings(ui);
+                section(ui, "Graphics");
+                ui.collapsing("Quality, memory and compatibility", |ui| self.graphics_settings(ui));
+                section(ui, "Help");
+                if ui.button("Keyboard shortcuts   F1").clicked() {
+                    self.menu_open = false;
+                    self.help_open = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Back to the map   Esc").clicked() {
+                        self.menu_open = false;
+                    }
+                    if ui.button("Quit").clicked() {
+                        self.menu_open = false;
+                        self.request(Pending::Quit);
+                    }
+                });
             });
-        }
-        ui.separator();
-        let has_doc = self.doc.is_some();
-        if ui.add_enabled(has_doc, egui::Button::new("Save  (Ctrl+S)")).clicked() {
-            self.save(false);
-            ui.close();
-        }
-        if ui.add_enabled(has_doc, egui::Button::new("Save as…  (Ctrl+Shift+S)")).clicked() {
-            self.save(true);
-            ui.close();
+        if !open {
+            self.menu_open = false;
         }
     }
 
-    fn edit_menu(&mut self, ui: &mut egui::Ui) {
-        let (can_undo, can_redo) = self.doc.as_ref().map_or((false, false), |d| (d.history.can_undo(), d.history.can_redo()));
-        if ui.add_enabled(can_undo, egui::Button::new("Undo  (Ctrl+Z)")).clicked() {
-            self.undo(false);
-            ui.close();
+    fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
         }
-        if ui.add_enabled(can_redo, egui::Button::new("Redo  (Ctrl+Y)")).clicked() {
-            self.undo(true);
-            ui.close();
+        let mut open = true;
+        egui::Window::new("Keyboard shortcuts")
+            .frame(framed())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                let groups: [(&str, &[(&str, &str)]); 4] = [
+                    ("Choosing", &[
+                        ("T", "choose terrain"),
+                        ("I", "choose icon"),
+                        ("Right click", "pick the terrain or icon under the cursor"),
+                        ("Ctrl + right click", "pick up a placed icon and move it"),
+                    ]),
+                    ("Tools", &[
+                        ("B / F / R", "paint / bucket fill / rectangle"),
+                        ("E", "walls (right drag removes, D deletes the wall under the cursor)"),
+                        ("H", "elevation brush"),
+                        ("V", "select and move icons"),
+                        ("1-5,  [ ]", "brush size"),
+                        ("+ / -", "raise / lower the ground under the cursor"),
+                    ]),
+                    ("Icons", &[
+                        ("X,  Ctrl+wheel", "rotate (Shift+X changes the step)"),
+                        ("Alt+wheel", "resize"),
+                        ("M / Shift+M", "mirror / flip"),
+                        ("< / >", "under / over walls"),
+                        ("Shift+S", "shadow on / off"),
+                        ("G", "snap to half squares"),
+                        ("Delete", "remove the icon under the cursor"),
+                    ]),
+                    ("View and files", &[
+                        ("Wheel", "zoom"),
+                        ("Middle drag, Space+drag", "move the map"),
+                        ("Shift+G", "grid on / off"),
+                        ("F11", "hide / show the interface"),
+                        ("Esc", "menu (or close what is open)"),
+                        ("Ctrl+S / Ctrl+O / Ctrl+N", "save / open / new"),
+                        ("Ctrl+Z / Ctrl+Y", "undo / redo"),
+                    ]),
+                ];
+                ui.columns(2, |cols| {
+                    for (gi, (title, keys)) in groups.iter().enumerate() {
+                        let ui = &mut cols[gi % 2];
+                        section(ui, title);
+                        egui::Grid::new(("keys", gi)).num_columns(2).spacing(vec2(10.0, 3.0)).show(ui, |ui| {
+                            for (k, d) in keys.iter() {
+                                ui.label(egui::RichText::new(*k).color(BAR_TEXT));
+                                ui.label(*d);
+                                ui.end_row();
+                            }
+                        });
+                    }
+                });
+            });
+        if !open {
+            self.help_open = false;
         }
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui) {
+    fn graphics_settings(&mut self, ui: &mut egui::Ui) {
         ui.label("Texture quality while editing");
         ui.label(egui::RichText::new("Exports always use full quality.").weak());
         let mut q = self.settings.quality;
@@ -462,7 +598,7 @@ impl BattlemapApp {
         }
     }
 
-    fn library_menu(&mut self, ui: &mut egui::Ui) {
+    fn library_settings(&mut self, ui: &mut egui::Ui) {
         if ui.button("Add library folder…").clicked() {
             if let Some(path) = rfd::FileDialog::new().set_title("Choose a library folder").pick_folder() {
                 if !self.settings.roots.iter().any(|r| r.path == path) {
@@ -502,105 +638,202 @@ impl BattlemapApp {
         }
     }
 
-    // ------------------------------------------------------------------ panels
+    // ------------------------------------------------------------------ overlays
 
-    fn map_bar(&mut self, ui: &mut egui::Ui) {
-        let name = |id: Option<u32>, assets: &[Asset]| id.and_then(|i| assets.get(i as usize)).map_or("none".to_string(), |a| {
-            let n: String = a.name.chars().take(22).collect();
-            if n.len() < a.name.len() { format!("{n}…") } else { n }
-        });
-        let (terrain, icon) = (name(self.active_terrain, &self.assets), name(self.active_icon, &self.assets));
-        ui.horizontal(|ui| {
-            self.canvas.toolbar(ui);
-            ui.separator();
-            ui.label(format!("Terrain: {terrain}")).on_hover_text("Choose in the library on the left, or right-click the map to pick one up");
-            ui.label(format!("Icon: {icon}"));
-        });
-        let Some(doc) = &mut self.doc else { return };
-        ui.horizontal(|ui| {
-            self.canvas.tool_options(ui);
-            ui.separator();
-            ui.label("Plane:").on_hover_text("Separate levels of the map, e.g. the floors of a building. Heights are set with the Elevation tool.");
-            let current = doc.map.planes[self.canvas.plane].name.clone();
-            egui::ComboBox::from_id_salt("plane").selected_text(current).show_ui(ui, |ui| {
-                for (i, p) in doc.map.planes.iter().enumerate() {
-                    if ui.selectable_label(i == self.canvas.plane, &p.name).clicked() && i != self.canvas.plane {
-                        self.canvas.plane = i;
-                        self.canvas.selected_icon = None;
+    fn asset_name(&self, id: Option<u32>) -> String {
+        id.and_then(|i| self.assets.get(i as usize)).map_or_else(|| "none".to_string(), |a| a.name.clone())
+    }
+
+    /// Top-left panel: current tool, what it uses, options and hints.
+    fn info_panel(&mut self, ctx: &egui::Context) {
+        egui::Area::new(Id::unique("info_panel")).order(Order::Middle).fixed_pos(egui::pos2(8.0, 8.0)).show(ctx, |ui| {
+            glass().show(ui, |ui| {
+                ui.set_width(270.0);
+                let tool = self.canvas.tool;
+                ui.label(egui::RichText::new(tool.name()).strong().color(BAR_TEXT));
+                let (kind, id) = if matches!(tool, Tool::Icon) { (bm_core::assets::AssetKind::Icon, self.active_icon) } else { (bm_core::assets::AssetKind::Terrain, self.active_terrain) };
+                if tool != Tool::Select && tool != Tool::Elevation {
+                    ui.horizontal(|ui| {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::click());
+                        ui.painter().rect_filled(rect, 3.0, Color32::from_gray(50));
+                        if let Some(a) = id.and_then(|i| self.assets.get(i as usize)) {
+                            if let Some(Some(tex)) = self.thumbs.get(id.unwrap_or(0), a, &self.settings.roots) {
+                                egui::Image::new((tex, vec2(44.0, 44.0))).paint_at(ui, rect.shrink(1.0));
+                            }
+                        }
+                        ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, EDGE), egui::StrokeKind::Inside);
+                        let key = if kind == bm_core::assets::AssetKind::Icon { "I" } else { "T" };
+                        if resp.on_hover_text(format!("Choose ({key})")).clicked() {
+                            self.picker.show(kind);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(self.asset_name(id)).small());
+                            ui.label(egui::RichText::new(format!("{key}: choose another")).small().weak());
+                        });
+                    });
+                }
+                self.canvas.tool_options(ui);
+                if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_icon.is_some()) {
+                    ui.separator();
+                    if self.canvas.selection_ui(ui, &mut doc.map, &mut doc.history) {
+                        doc.dirty = true;
                     }
                 }
+                ui.add_space(4.0);
+                let hint = |t: &str| egui::RichText::new(t).size(11.0).color(Color32::from_gray(170));
+                for h in tool.hints() {
+                    ui.label(hint(h));
+                }
+                ui.label(hint("F1: all shortcuts · Esc: menu · F11: hide"));
             });
-            let name = &mut doc.map.planes[self.canvas.plane].name;
-            if ui.add(egui::TextEdit::singleline(name).desired_width(120.0)).on_hover_text("Plane name").changed() {
-                doc.dirty = true;
-            }
-            if ui.button("Add plane").clicked() {
-                let base = &doc.map.planes[self.canvas.plane];
-                let n = doc.map.planes.len() + 1;
-                let plane = Plane::new(&format!("Level {n}"), base.width, base.height, NONE);
-                doc.map.planes.push(plane);
-                self.canvas.plane = doc.map.planes.len() - 1;
-                self.canvas.selected_icon = None;
-                doc.dirty = true;
-            }
-            if doc.map.planes.len() > 1
-                && ui.button("Delete plane").on_hover_text("Cannot be undone. Double-click to confirm.").double_clicked()
-            {
-                doc.map.planes.remove(self.canvas.plane);
-                self.canvas.plane = self.canvas.plane.saturating_sub(1);
-                self.canvas.selected_icon = None;
-                doc.history.clear();
-                doc.dirty = true;
-            }
         });
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let terr = self.assets.iter().filter(|a| a.kind == AssetKind::Terrain).count();
-            ui.label(format!("{} terrains, {} icons", terr, self.assets.len() - terr));
-            if self.scan_rx.is_some() {
-                ui.spinner();
-                ui.label("Indexing library…");
-            }
-            if self.thumbs.pending() > 0 {
-                ui.label(format!("· making {} thumbnails", self.thumbs.pending()));
-            }
-            if self.doc.is_some() {
-                ui.separator();
-                if let Some((x, y, h)) = self.hover {
-                    ui.label(format!("Square {x}, {y}  ·  height {h:+}"));
+    /// Right column of tool buttons.
+    fn tool_column(&mut self, ctx: &egui::Context) {
+        egui::Area::new(Id::unique("tool_column")).order(Order::Middle).anchor(Align2::RIGHT_TOP, vec2(-8.0, 8.0)).show(ctx, |ui| {
+            glass().show(ui, |ui| {
+                ui.set_width(150.0);
+                let wide = |ui: &mut egui::Ui, text: String, selected: bool| {
+                    ui.add_sized(vec2(150.0, 24.0), egui::Button::new(text).selected(selected))
+                };
+                if wide(ui, "Menu   Esc".into(), false).clicked() {
+                    self.menu_open = true;
                 }
-                let missing = self.canvas.missing_count();
-                if missing > 0 && self.scan_rx.is_none() {
-                    ui.colored_label(egui::Color32::from_rgb(230, 120, 140), format!("{missing} images not found in the library"))
-                        .on_hover_text("Shown in dark red on the map. Add the folder that holds them under Library.");
+                ui.add_space(4.0);
+                for (t, name, key) in Tool::ALL {
+                    if wide(ui, format!("{name}   {key}"), self.canvas.tool == t).clicked() {
+                        if t == Tool::Icon && self.active_icon.is_none() {
+                            self.picker.show(bm_core::assets::AssetKind::Icon);
+                        }
+                        self.canvas.tool = t;
+                    }
                 }
-                ui.separator();
-                let mb = (self.terrain_tex.used_bytes() + self.icon_tex.used_bytes()) as f32 / (1024.0 * 1024.0);
-                ui.label(format!("Textures: {mb:.1} MB of {} MB", self.settings.texture_budget_mb))
-                    .on_hover_text("Graphics memory used by map textures. Change the limit and quality under View.");
-                if self.terrain_tex.loading() || self.icon_tex.loading() {
-                    ui.spinner();
+                ui.add_space(4.0);
+                if wide(ui, "Choose terrain   T".into(), false).clicked() {
+                    self.picker.show(bm_core::assets::AssetKind::Terrain);
                 }
-            }
+                if wide(ui, "Choose icon   I".into(), false).clicked() {
+                    self.picker.show(bm_core::assets::AssetKind::Icon);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for b in BRUSH_SIZES {
+                        if ui.add_sized(vec2(28.0, 20.0), egui::Button::new(b.to_string()).selected(self.canvas.brush == b)).on_hover_text("Brush size").clicked() {
+                            self.canvas.brush = b;
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.canvas.show_grid, "Grid (Shift+G)");
+            });
         });
     }
 
-    fn sync_browser_selection(&mut self) {
-        let sel = self.browser.selected;
-        if sel == self.last_browser_selection {
+    /// Plane tabs at the top centre.
+    fn plane_tabs(&mut self, ctx: &egui::Context) {
+        let Some(doc) = &mut self.doc else { return };
+        egui::Area::new(Id::unique("plane_tabs")).order(Order::Middle).anchor(Align2::CENTER_TOP, vec2(0.0, 8.0)).show(ctx, |ui| {
+            glass().inner_margin(4).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let mut delete = None;
+                    for i in 0..doc.map.planes.len() {
+                        let name = doc.map.planes[i].name.clone();
+                        let resp = ui
+                            .add(egui::Button::new(&name).selected(i == self.canvas.plane))
+                            .on_hover_text("Planes are separate levels, e.g. floors of a building. Right-click to rename or delete.");
+                        if resp.clicked() && i != self.canvas.plane {
+                            self.canvas.plane = i;
+                            self.canvas.selected_icon = None;
+                        }
+                        resp.context_menu(|ui| {
+                            let text = self.renaming_plane.get_or_insert_with(|| name.clone());
+                            ui.label("Name");
+                            ui.text_edit_singleline(text);
+                            if ui.button("Rename").clicked() {
+                                if let Some(t) = self.renaming_plane.take() {
+                                    doc.map.planes[i].name = t;
+                                    doc.dirty = true;
+                                }
+                                ui.close();
+                            }
+                            if doc.map.planes.len() > 1 && ui.button("Delete plane (cannot be undone)").clicked() {
+                                delete = Some(i);
+                                ui.close();
+                            }
+                        });
+                    }
+                    if ui.button("+").on_hover_text("Add a plane").clicked() {
+                        let base = &doc.map.planes[self.canvas.plane];
+                        let n = doc.map.planes.len() + 1;
+                        let plane = Plane::new(&format!("Level {n}"), base.width, base.height, NONE);
+                        doc.map.planes.push(plane);
+                        self.canvas.plane = doc.map.planes.len() - 1;
+                        self.canvas.selected_icon = None;
+                        doc.dirty = true;
+                    }
+                    if let Some(i) = delete {
+                        doc.map.planes.remove(i);
+                        self.canvas.plane = self.canvas.plane.min(doc.map.planes.len() - 1);
+                        self.canvas.selected_icon = None;
+                        doc.history.clear();
+                        doc.dirty = true;
+                    }
+                });
+            });
+        });
+    }
+
+    /// Small status line at the bottom left; only shows what matters right now.
+    fn status_line(&mut self, ctx: &egui::Context) {
+        let mut parts: Vec<(String, Option<Color32>)> = Vec::new();
+        if let Some((x, y, h)) = self.hover {
+            parts.push((format!("{x}, {y}  height {h:+}"), None));
+        }
+        let missing = self.canvas.missing_count();
+        if missing > 0 && self.scan_rx.is_none() && self.doc.is_some() {
+            parts.push((format!("{missing} images not found"), Some(Color32::from_rgb(230, 120, 140))));
+        }
+        let busy = self.scan_rx.is_some() || self.thumbs.pending() > 0 || self.terrain_tex.loading() || self.icon_tex.loading();
+        if self.scan_rx.is_some() {
+            parts.push(("indexing library…".into(), None));
+        }
+        if self.doc.is_some() {
+            let mb = (self.terrain_tex.used_bytes() + self.icon_tex.used_bytes()) as f32 / (1024.0 * 1024.0);
+            parts.push((format!("textures {mb:.0} / {} MB", self.settings.texture_budget_mb), None));
+        }
+        if parts.is_empty() && !busy {
             return;
         }
-        self.last_browser_selection = sel;
-        let Some(id) = sel else { return };
+        egui::Area::new(Id::unique("status_line")).order(Order::Middle).anchor(Align2::LEFT_BOTTOM, vec2(8.0, -8.0)).interactable(false).show(ctx, |ui| {
+            glass().inner_margin(5).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                    }
+                    for (i, (t, c)) in parts.iter().enumerate() {
+                        if i > 0 {
+                            ui.label(egui::RichText::new("·").weak());
+                        }
+                        let rt = egui::RichText::new(t).small();
+                        ui.label(match c {
+                            Some(c) => rt.color(*c),
+                            None => rt,
+                        });
+                    }
+                });
+            });
+        });
+    }
+
+    fn picked(&mut self, id: u32) {
         let Some(a) = self.assets.get(id as usize) else { return };
         match &a.attrs {
             Attrs::Terrain(t) => {
                 self.active_terrain = Some(id);
-                if t.wall {
+                if t.wall && self.canvas.tool != Tool::Wall && !matches!(self.canvas.tool, Tool::Floor | Tool::Fill | Tool::Rect) {
                     self.canvas.tool = Tool::Wall;
-                } else if matches!(self.canvas.tool, Tool::Wall | Tool::Icon | Tool::Select | Tool::Elevation) {
+                } else if matches!(self.canvas.tool, Tool::Icon | Tool::Select | Tool::Elevation) {
                     self.canvas.tool = Tool::Floor;
                 }
             }
@@ -608,6 +841,58 @@ impl BattlemapApp {
                 self.active_icon = Some(id);
                 self.canvas.tool = Tool::Icon;
                 self.canvas.ghost_scale = None;
+                self.canvas.selected_icon = None;
+            }
+        }
+    }
+
+    /// Esc, T, I, F1, F11. Esc closes the topmost thing that is open, or opens the menu.
+    fn global_keys(&mut self, ctx: &egui::Context) {
+        let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
+        let typing = ctx.egui_wants_keyboard_input();
+        let (esc, f1, f11, t, i) = ctx.input_mut(|inp| {
+            let plain = !inp.modifiers.ctrl && !inp.modifiers.command && !inp.modifiers.alt && !inp.modifiers.shift;
+            (
+                inp.consume_key(Modifiers::NONE, Key::Escape),
+                inp.consume_key(Modifiers::NONE, Key::F1),
+                inp.consume_key(Modifiers::NONE, Key::F11),
+                plain && !typing && inp.key_pressed(Key::T),
+                (plain && !typing && inp.key_pressed(Key::I)) || inp.consume_key(Modifiers::COMMAND, Key::I),
+            )
+        });
+        if esc {
+            if self.picker.editing.is_some() {
+                self.picker.editing = None;
+            } else if self.picker.open.is_some() {
+                self.picker.close();
+            } else if self.help_open {
+                self.help_open = false;
+            } else if self.menu_open {
+                self.menu_open = false;
+            } else if modal {
+                self.new_dialog = None;
+                self.confirm = None;
+                self.message = None;
+            } else if self.canvas.selected_icon.is_some() {
+                self.canvas.selected_icon = None;
+            } else {
+                self.menu_open = true;
+            }
+        }
+        if modal {
+            return;
+        }
+        if f1 {
+            self.help_open = !self.help_open;
+        }
+        if f11 {
+            self.hide_ui = !self.hide_ui;
+        }
+        if self.picker.open.is_none() && !self.menu_open {
+            if t {
+                self.picker.show(bm_core::assets::AssetKind::Terrain);
+            } else if i {
+                self.picker.show(bm_core::assets::AssetKind::Icon);
             }
         }
     }
@@ -628,8 +913,11 @@ impl BattlemapApp {
                 let base = self.active_terrain.and_then(|i| self.assets.get(i as usize));
                 ui.label(match base {
                     Some(a) => format!("Filled with: {}", a.name),
-                    None => "Empty (select a terrain in the library first to fill the map with it)".into(),
+                    None => "Empty. Choose a terrain first to fill the map with it.".into(),
                 });
+                if ui.button("Choose terrain…  (T)").clicked() {
+                    self.picker.show(bm_core::assets::AssetKind::Terrain);
+                }
                 create = ui.button("Create").clicked();
             });
             if create {
@@ -689,6 +977,15 @@ impl BattlemapApp {
     }
 }
 
+/// A heading bar inside menus.
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, crate::picker::BAR);
+    ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), BAR_TEXT);
+    ui.add_space(2.0);
+}
+
 impl eframe::App for BattlemapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -699,7 +996,6 @@ impl eframe::App for BattlemapApp {
         self.thumbs.begin_frame(&ctx);
         self.terrain_tex.begin_frame(&ctx);
         self.icon_tex.begin_frame(&ctx);
-        self.sync_browser_selection();
 
         // Closing the window with unsaved changes asks first.
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty() && !self.quit_confirmed {
@@ -709,65 +1005,16 @@ impl eframe::App for BattlemapApp {
         if self.quit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.new_dialog.is_none() && self.confirm.is_none() && self.message.is_none() {
+        self.global_keys(&ctx);
+        let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
+        if !modal {
             self.shortcuts(&ctx);
         }
+        self.canvas.locked = modal || self.menu_open || self.help_open || self.picker.open.is_some();
 
-        egui::Panel::top("menu").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| self.file_menu(ui));
-                ui.menu_button("Edit", |ui| self.edit_menu(ui));
-                ui.menu_button("View", |ui| self.view_menu(ui));
-                ui.menu_button("Library", |ui| self.library_menu(ui));
-            });
-        });
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("browser").resizable(true).default_size(380.0).min_size(240.0).show(ui, |ui| {
-            self.browser.ui(ui, &self.assets, &self.settings.roots, &mut self.thumbs);
-        });
-        egui::Panel::right("attributes").resizable(true).default_size(260.0).show(ui, |ui| {
-            if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_icon.is_some()) {
-                if self.canvas.selection_ui(ui, &mut doc.map, &mut doc.history) {
-                    doc.dirty = true;
-                }
-                ui.separator();
-            }
-            ui.heading("Attributes");
-            ui.separator();
-            match self.browser.selected.and_then(|i| self.assets.get_mut(i as usize)) {
-                Some(asset) => {
-                    if attributes_ui(ui, asset, &self.settings.roots) {
-                        let key = override_key(&self.settings.roots, asset);
-                        self.settings.overrides.insert(key, asset.attrs.clone());
-                        self.settings.save();
-                    }
-                }
-                None => {
-                    ui.label("Select an asset to see and change how it behaves on the map.");
-                }
-            }
-        });
-        if self.doc.is_some() {
-            egui::Panel::top("toolbar").show(ui, |ui| self.map_bar(ui));
-        }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            let Some(doc) = &mut self.doc else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 3.0);
-                    if self.settings.roots.is_empty() {
-                        ui.label("Start by adding your library folders: Library > Add library folder…");
-                        ui.label("A folder containing 'terrain' and 'icons' subfolders works as-is.");
-                        ui.add_space(12.0);
-                    }
-                    if ui.button("New map").clicked() {
-                        self.request(Pending::New);
-                    }
-                    if ui.button("Open map…").clicked() {
-                        self.request(Pending::Open(None));
-                    }
-                });
-                return;
-            };
+        // The map fills the whole window; everything else floats over it.
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(18))).show(ui, |ui| {
+            let Some(doc) = &mut self.doc else { return };
             let mut env = Env {
                 assets: &self.assets,
                 roots: &self.settings.roots,
@@ -781,10 +1028,84 @@ impl eframe::App for BattlemapApp {
             doc.dirty |= out.changed;
             self.hover = out.hover;
             if let Some(id) = out.picked_terrain {
-                self.active_terrain = Some(id);
+                self.picked(id);
+            }
+            if let Some(id) = out.picked_icon {
+                self.picked(id);
             }
         });
+
+        if self.doc.is_none() {
+            self.start_screen(&ctx);
+        } else if !self.hide_ui {
+            self.info_panel(&ctx);
+            self.tool_column(&ctx);
+            self.plane_tabs(&ctx);
+        }
+        if !self.hide_ui {
+            self.status_line(&ctx);
+        }
+        match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex) {
+            Some(PickerEvent::Picked(id)) => self.picked(id),
+            Some(PickerEvent::Changed(id)) => {
+                if let Some(asset) = self.assets.get(id as usize) {
+                    let key = override_key(&self.settings.roots, asset);
+                    self.settings.overrides.insert(key, asset.attrs.clone());
+                    self.settings.save();
+                    self.canvas.library_changed();
+                }
+            }
+            None => {}
+        }
+        self.menu_window(&ctx);
+        self.help_window(&ctx);
         self.dialogs(&ctx);
         self.update_title(&ctx);
+    }
+}
+
+impl BattlemapApp {
+    /// Shown when no map is open.
+    fn start_screen(&mut self, ctx: &egui::Context) {
+        egui::Area::new(Id::unique("start")).order(Order::Middle).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            framed().show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Battlemap Generator").size(22.0).color(BAR_TEXT));
+                    ui.add_space(10.0);
+                    if self.settings.roots.is_empty() {
+                        ui.label("Start by adding your library folder: the one holding your 'terrain' and 'icons' folders.");
+                        if ui.button("Add library folder…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().set_title("Choose a library folder").pick_folder() {
+                                self.settings.roots.push(LibraryRoot { path, kind: RootKind::Auto });
+                                self.rescan();
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                    if ui.add_sized(vec2(200.0, 28.0), egui::Button::new("New map   Ctrl+N")).clicked() {
+                        self.request(Pending::New);
+                    }
+                    if ui.add_sized(vec2(200.0, 28.0), egui::Button::new("Open map…   Ctrl+O")).clicked() {
+                        self.request(Pending::Open(None));
+                    }
+                    let recent: Vec<PathBuf> = self.settings.recent.iter().take(6).cloned().collect();
+                    if !recent.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Recent").weak());
+                        for p in recent {
+                            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            if ui.link(name).on_hover_text(p.display().to_string()).clicked() {
+                                self.request(Pending::Open(Some(p)));
+                            }
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if ui.small_button("Menu (Esc)").clicked() {
+                        self.menu_open = true;
+                    }
+                });
+            });
+        });
     }
 }

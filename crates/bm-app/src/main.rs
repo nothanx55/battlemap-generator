@@ -10,7 +10,7 @@ mod app;
 mod canvas;
 mod render;
 mod textures;
-mod browser;
+mod picker;
 mod thumbs;
 
 /// Set once the first frame has been drawn. A crash before that is treated as a graphics

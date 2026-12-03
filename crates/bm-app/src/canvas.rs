@@ -23,15 +23,55 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// Tool, name, shortcut key.
     pub const ALL: [(Tool, &'static str, &'static str); 7] = [
-        (Tool::Select, "Select", "V - click an icon to select it, drag to move it.\nQ/E or Ctrl+wheel rotates, Alt+wheel resizes, Delete removes."),
-        (Tool::Floor, "Floor", "B - paint the selected terrain.\nRight-click picks up the terrain under the cursor."),
-        (Tool::Fill, "Fill", "G - fill an area of the same terrain and height. Walls stop the fill.\nRight-click picks up the terrain under the cursor."),
-        (Tool::Rect, "Rectangle", "R - drag out a rectangle of the selected terrain.\nRight-click picks up the terrain under the cursor."),
-        (Tool::Wall, "Walls", "W - drag along square edges to build walls with the selected terrain.\nRight-drag removes walls."),
-        (Tool::Elevation, "Elevation", "H - raise or lower the ground under the brush, whatever its terrain.\nRight-click does the opposite. Ctrl+Plus / Ctrl+Minus also work with any tool."),
-        (Tool::Icon, "Icon", "I - click to place the selected icon.\nQ/E or Ctrl+wheel rotates, Alt+wheel resizes, right-click resets."),
+        (Tool::Select, "Select", "V"),
+        (Tool::Floor, "Paint", "B"),
+        (Tool::Fill, "Bucket fill", "F"),
+        (Tool::Rect, "Rectangle", "R"),
+        (Tool::Wall, "Walls", "E"),
+        (Tool::Elevation, "Elevation", "H"),
+        (Tool::Icon, "Put icon", "I"),
     ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| t.1)
+    }
+
+    /// Short help shown in the corner panel for this tool.
+    pub fn hints(self) -> &'static [&'static str] {
+        match self {
+            Tool::Select => &[
+                "Click an icon to select it, drag to move it",
+                "X: rotate · Ctrl+wheel: rotate · Alt+wheel: resize",
+                "M / Shift+M: mirror · < >: under / over walls",
+                "Shift+S: shadow on/off · Delete: remove",
+            ],
+            Tool::Floor | Tool::Rect | Tool::Fill => &[
+                "Right click: pick terrain or icon under cursor",
+                "1-5 or [ ]: brush size · T: choose terrain",
+                "Ctrl +/-: raise / lower ground under cursor",
+            ],
+            Tool::Wall => &[
+                "Drag along square edges to build walls",
+                "Right drag: remove walls · D: delete wall under cursor",
+                "T: choose wall terrain",
+            ],
+            Tool::Elevation => &[
+                "Raises or lowers ground whatever its terrain",
+                "Right click: the opposite · 1-5: brush size",
+                "Ctrl +/-: raise / lower under cursor",
+            ],
+            Tool::Icon => &[
+                "Click to place · Right click: pick icon under cursor",
+                "Ctrl+right click: pick up a placed icon",
+                "X: rotate (Shift+X: step) · Ctrl+wheel: rotate",
+                "Alt+wheel: resize · M / Shift+M: mirror",
+                "< >: under / over walls · Shift+S: shadow · G: snap",
+                "Delete: remove icon under cursor · I: choose icon",
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +95,8 @@ pub struct Env<'a> {
 pub struct Output {
     /// Terrain picked up with the right mouse button.
     pub picked_terrain: Option<u32>,
+    /// Icon type picked up with the right mouse button.
+    pub picked_icon: Option<u32>,
     pub changed: bool,
     /// Square under the cursor and its height.
     pub hover: Option<(i32, i32, i8)>,
@@ -74,6 +116,15 @@ pub struct Canvas {
     /// Rotation and size for the next placed icon (None = automatic).
     pub ghost_angle: f32,
     pub ghost_scale: Option<f32>,
+    pub ghost_mirror_x: bool,
+    pub ghost_mirror_y: bool,
+    pub ghost_above_walls: bool,
+    pub ghost_glow: bool,
+    /// Degrees turned by X.
+    pub rotate_step: f32,
+    /// Set while a window covers the map, so keys and clicks do not reach it.
+    pub locked: bool,
+    ctrl_held: bool,
     zoom: f32,
     pan: Vec2,
     fitted: bool,
@@ -111,6 +162,13 @@ impl Default for Canvas {
             selected_icon: None,
             ghost_angle: 0.0,
             ghost_scale: None,
+            ghost_mirror_x: false,
+            ghost_mirror_y: false,
+            ghost_above_walls: true,
+            ghost_glow: true,
+            rotate_step: 15.0,
+            locked: false,
+            ctrl_held: false,
             zoom: 32.0,
             pan: Vec2::ZERO,
             fitted: false,
@@ -208,36 +266,40 @@ impl Canvas {
         }
     }
 
-    // ------------------------------------------------------------------ toolbar
+    // ------------------------------------------------------------------ panel
 
-    pub fn toolbar(&mut self, ui: &mut egui::Ui) {
-        for (t, label, tip) in Tool::ALL {
-            ui.selectable_value(&mut self.tool, t, label).on_hover_text(tip);
-        }
-        ui.separator();
-        ui.checkbox(&mut self.show_grid, "Grid");
-    }
-
-    /// Options for the current tool (brush size etc.).
+    /// Options for the current tool, shown in the corner panel.
     pub fn tool_options(&mut self, ui: &mut egui::Ui) {
         if matches!(self.tool, Tool::Floor | Tool::Elevation) {
-            ui.label("Brush:").on_hover_text("[ and ] change the size");
-            for s in BRUSH_SIZES {
-                ui.selectable_value(&mut self.brush, s, s.to_string());
-            }
+            ui.horizontal(|ui| {
+                ui.label("Brush");
+                for s in BRUSH_SIZES {
+                    ui.selectable_value(&mut self.brush, s, s.to_string());
+                }
+            });
         }
         if self.tool == Tool::Elevation {
-            ui.separator();
-            ui.selectable_value(&mut self.elevation_mode, ElevationMode::Raise, "Raise");
-            ui.selectable_value(&mut self.elevation_mode, ElevationMode::Lower, "Lower");
-            ui.selectable_value(&mut self.elevation_mode, ElevationMode::Set, "Set to")
-                .on_hover_text("Paint an exact height. Right-click picks up the height under the cursor.");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.elevation_mode, ElevationMode::Raise, "Raise");
+                ui.selectable_value(&mut self.elevation_mode, ElevationMode::Lower, "Lower");
+                ui.selectable_value(&mut self.elevation_mode, ElevationMode::Set, "Set to")
+                    .on_hover_text("Paint an exact height. Right-click picks up the height under the cursor.");
+            });
             if self.elevation_mode == ElevationMode::Set {
-                ui.add(egui::Slider::new(&mut self.set_level, MIN_ELEVATION..=MAX_ELEVATION));
+                ui.add(egui::Slider::new(&mut self.set_level, MIN_ELEVATION..=MAX_ELEVATION).text("height"));
             }
         }
+        if self.tool == Tool::Icon {
+            let size = self.ghost_scale.map_or("auto".to_string(), |s| format!("{s:.2}"));
+            let mut flags = Vec::new();
+            if self.ghost_mirror_x { flags.push("mirrored"); }
+            if self.ghost_mirror_y { flags.push("flipped"); }
+            flags.push(if self.ghost_above_walls { "over walls" } else { "under walls" });
+            if !self.ghost_glow { flags.push("no shadow"); }
+            ui.label(egui::RichText::new(format!("angle {:.0}° · size {size} · {}", self.ghost_angle, flags.join(" · "))).small());
+        }
         if matches!(self.tool, Tool::Icon | Tool::Select) {
-            ui.checkbox(&mut self.snap, "Snap to half squares");
+            ui.checkbox(&mut self.snap, "Snap to half squares (G)");
         }
     }
 
@@ -371,7 +433,8 @@ impl Canvas {
                         let scale = self.ghost_scale.unwrap_or_else(|| Self::auto_scale(env, id));
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
-                            mirror_x: false, mirror_y: false, above_walls: true, glow: true,
+                            mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow,
                         };
                         self.draw_icon(&painter, env, Some(id), &ghost, origin, 0.6);
                     }
@@ -460,75 +523,153 @@ impl Canvas {
     ) {
         let pi = self.plane;
         let typing = ui.ctx().egui_wants_keyboard_input();
+        self.ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let hover = resp.hover_pos().map(|p| ((p - origin) / self.zoom).to_pos2());
 
         // Keyboard shortcuts.
-        if !typing {
-            let keys = ui.input(|i| {
-                let plain = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+        if !typing && !self.locked {
+            struct Keys {
+                tool: Option<Tool>,
+                brush: Option<i32>,
+                rotate: bool,
+                step: bool,
+                mirror: bool,
+                flip: bool,
+                under: bool,
+                over: bool,
+                shadow: bool,
+                snap: bool,
+                grid: bool,
+                del: bool,
+                del_wall: bool,
+                smaller: bool,
+                bigger: bool,
+                up: bool,
+                down: bool,
+            }
+            let k = ui.input(|i| {
+                let m = i.modifiers;
+                let ctrl = m.ctrl || m.command;
+                let plain = !ctrl && !m.alt && !m.shift;
                 let mut tool = None;
                 for (k, t) in [
                     (Key::V, Tool::Select),
                     (Key::B, Tool::Floor),
-                    (Key::G, Tool::Fill),
+                    (Key::F, Tool::Fill),
                     (Key::R, Tool::Rect),
+                    (Key::E, Tool::Wall),
                     (Key::W, Tool::Wall),
                     (Key::H, Tool::Elevation),
-                    (Key::I, Tool::Icon),
                 ] {
                     if plain && i.key_pressed(k) {
                         tool = Some(t);
                     }
                 }
-                let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                (
-                    tool,
-                    plain && i.key_pressed(Key::Q),
-                    plain && i.key_pressed(Key::E),
-                    i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                    i.key_pressed(Key::OpenBracket),
-                    i.key_pressed(Key::CloseBracket),
-                    ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
-                    ctrl && i.key_pressed(Key::Minus),
-                    i.key_pressed(Key::Escape),
-                )
-            });
-            let (tool, q, e, del, smaller, bigger, up, down, esc) = keys;
-            if let Some(t) = tool {
-                self.tool = t;
-            }
-            if q {
-                self.rotate(-15.0, env);
-            }
-            if e {
-                self.rotate(15.0, env);
-            }
-            let bi = BRUSH_SIZES.iter().position(|&b| b == self.brush).unwrap_or(0);
-            if smaller {
-                self.brush = BRUSH_SIZES[bi.saturating_sub(1)];
-            }
-            if bigger {
-                self.brush = BRUSH_SIZES[(bi + 1).min(BRUSH_SIZES.len() - 1)];
-            }
-            if esc {
-                self.selected_icon = None;
-            }
-            if del && self.tool == Tool::Select {
-                if let Some(i) = self.selected_icon.take() {
-                    if i < map.planes[pi].icons.len() {
-                        history.record(pi, &map.planes[pi]);
-                        map.planes[pi].icons.remove(i);
-                        out.changed = true;
+                let mut brush = None;
+                for (k, b) in [(Key::Num1, 1), (Key::Num2, 2), (Key::Num3, 3), (Key::Num4, 5), (Key::Num5, 9)] {
+                    if plain && i.key_pressed(k) {
+                        brush = Some(b);
                     }
                 }
+                let typed = |c: &str| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == c));
+                Keys {
+                    tool,
+                    brush,
+                    rotate: plain && i.key_pressed(Key::X),
+                    step: m.shift && !ctrl && i.key_pressed(Key::X),
+                    mirror: plain && i.key_pressed(Key::M),
+                    flip: m.shift && !ctrl && i.key_pressed(Key::M),
+                    under: typed("<") || (plain && i.key_pressed(Key::Comma)),
+                    over: typed(">") || (plain && i.key_pressed(Key::Period)),
+                    shadow: m.shift && !ctrl && i.key_pressed(Key::S),
+                    snap: plain && i.key_pressed(Key::G),
+                    grid: m.shift && !ctrl && i.key_pressed(Key::G),
+                    del: i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                    del_wall: plain && i.key_pressed(Key::D),
+                    smaller: i.key_pressed(Key::OpenBracket),
+                    bigger: i.key_pressed(Key::CloseBracket),
+                    up: (ctrl || plain) && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                    down: (ctrl || plain) && i.key_pressed(Key::Minus),
+                }
+            });
+            if let Some(t) = k.tool {
+                self.tool = t;
             }
-            // Ctrl+Plus / Ctrl+Minus: raise or lower the ground under the brush.
-            if (up || down) && self.stroke.is_none() {
+            if let Some(b) = k.brush {
+                self.brush = b;
+            }
+            if k.rotate {
+                self.rotate(self.rotate_step, env);
+            }
+            if k.step {
+                self.rotate_step = match self.rotate_step as i32 {
+                    15 => 45.0,
+                    45 => 90.0,
+                    _ => 15.0,
+                };
+            }
+            if k.snap {
+                self.snap = !self.snap;
+            }
+            if k.grid {
+                self.show_grid = !self.show_grid;
+            }
+            let bi = BRUSH_SIZES.iter().position(|&b| b == self.brush).unwrap_or(0);
+            if k.smaller {
+                self.brush = BRUSH_SIZES[bi.saturating_sub(1)];
+            }
+            if k.bigger {
+                self.brush = BRUSH_SIZES[(bi + 1).min(BRUSH_SIZES.len() - 1)];
+            }
+            // Icon flags: for the icon about to be placed, or the selected one.
+            if k.mirror || k.flip || k.under || k.over || k.shadow {
+                let sel = self.selected_icon.filter(|&i| self.tool == Tool::Select && i < map.planes[pi].icons.len());
+                if let Some(i) = sel {
+                    history.record(pi, &map.planes[pi]);
+                    let ic = &mut map.planes[pi].icons[i];
+                    ic.mirror_x ^= k.mirror;
+                    ic.mirror_y ^= k.flip;
+                    if k.under { ic.above_walls = false; }
+                    if k.over { ic.above_walls = true; }
+                    ic.glow ^= k.shadow;
+                    history.discard_if_unchanged(map);
+                    out.changed = true;
+                } else {
+                    self.ghost_mirror_x ^= k.mirror;
+                    self.ghost_mirror_y ^= k.flip;
+                    if k.under { self.ghost_above_walls = false; }
+                    if k.over { self.ghost_above_walls = true; }
+                    self.ghost_glow ^= k.shadow;
+                }
+            }
+            if k.del {
+                // The selected icon, or else the icon under the cursor.
+                let target = self.selected_icon.filter(|_| self.tool == Tool::Select).or_else(|| {
+                    let h = hover?;
+                    let (resolved, icon_tex, assets) = (&self.resolved_icons, &*env.icon_tex, env.assets);
+                    map.planes[pi].icon_at(h.x, h.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()))
+                });
+                if let Some(i) = target.filter(|&i| i < map.planes[pi].icons.len()) {
+                    history.record(pi, &map.planes[pi]);
+                    map.planes[pi].icons.remove(i);
+                    self.selected_icon = None;
+                    out.changed = true;
+                }
+            }
+            if k.del_wall {
+                if let Some(e) = hover.and_then(|h| map.planes[pi].nearest_edge(h.x, h.y, 0.5)) {
+                    history.record(pi, &map.planes[pi]);
+                    out.changed |= map.planes[pi].set_wall(e, NONE);
+                    history.discard_if_unchanged(map);
+                }
+            }
+            // Plus / Minus: raise or lower the ground under the brush.
+            if (k.up || k.down) && self.stroke.is_none() {
                 if let Some(h) = hover {
                     history.record(pi, &map.planes[pi]);
                     let mut any = false;
                     for (x, y) in brush_cells(h.x.floor() as i32, h.y.floor() as i32, self.brush) {
-                        any |= map.planes[pi].raise(x, y, if up { 1 } else { -1 });
+                        any |= map.planes[pi].raise(x, y, if k.up { 1 } else { -1 });
                     }
                     history.discard_if_unchanged(map);
                     out.changed |= any;
@@ -562,7 +703,7 @@ impl Canvas {
         let pos = latest.map(|p| ((p - origin) / self.zoom).to_pos2());
 
         // Start a new action.
-        if self.stroke.is_none() && resp.hovered() && !(space && !typing) && (p_pressed || s_pressed) {
+        if self.stroke.is_none() && !self.locked && resp.hovered() && !(space && !typing) && (p_pressed || s_pressed) {
             if let Some(p) = pos {
                 let button = if p_pressed { PointerButton::Primary } else { PointerButton::Secondary };
                 self.begin(button, p, map, history, env, out);
@@ -619,14 +760,44 @@ impl Canvas {
         let assets = env.assets;
         let active_terrain = env.active_terrain;
         let terrain_paint = |map: &mut Map| active_terrain.map(|id| map.terrain_index(asset_ref(&assets[id as usize])));
-        match self.tool {
-            Tool::Floor | Tool::Fill | Tool::Rect if !primary => {
-                // Eyedropper.
-                if map.planes[pi].contains(cx, cy) {
-                    let t = map.planes[pi].floor_at(cx as u32, cy as u32);
-                    out.picked_terrain = map.terrain_palette.get(t as usize).and_then(|r| env.index.find(AssetKind::Terrain, r));
+        // Right click picks what is under the cursor (except where it has its own meaning).
+        let picks = !primary && !matches!(self.tool, Tool::Wall) && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
+        if picks {
+            let ctrl = self.ctrl_held;
+            let (resolved, icon_tex) = (&self.resolved_icons, &*env.icon_tex);
+            let hit = map.planes[pi].icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()));
+            if let Some(i) = hit {
+                if ctrl {
+                    // Pick up the icon itself: select it and move it with the mouse.
+                    self.tool = Tool::Select;
+                    self.selected_icon = Some(i);
+                    let ic = &map.planes[pi].icons[i];
+                    s.icon_offset = vec2(ic.x - p.x, ic.y - p.y);
+                    s.button = PointerButton::Secondary;
+                    history.record(pi, &map.planes[pi]);
+                    self.stroke = Some(s);
+                } else {
+                    let ic = &map.planes[pi].icons[i];
+                    out.picked_icon = self.resolved_icons.get(ic.icon as usize).copied().flatten();
+                    self.ghost_angle = ic.angle;
+                    self.ghost_mirror_x = ic.mirror_x;
+                    self.ghost_mirror_y = ic.mirror_y;
                 }
+                return;
             }
+            if self.tool == Tool::Elevation {
+                if map.planes[pi].contains(cx, cy) {
+                    self.set_level = map.planes[pi].elevation_at(cx as u32, cy as u32);
+                }
+                return;
+            }
+            if map.planes[pi].contains(cx, cy) {
+                let t = map.planes[pi].floor_at(cx as u32, cy as u32);
+                out.picked_terrain = map.terrain_palette.get(t as usize).and_then(|r| env.index.find(AssetKind::Terrain, r));
+            }
+            return;
+        }
+        match self.tool {
             Tool::Floor | Tool::Rect => {
                 let Some(t) = terrain_paint(map) else { return };
                 s.paint = t;
@@ -652,22 +823,11 @@ impl Canvas {
                 self.stroke = Some(s);
             }
             Tool::Elevation => {
-                if !primary && self.elevation_mode == ElevationMode::Set {
-                    if map.planes[pi].contains(cx, cy) {
-                        self.set_level = map.planes[pi].elevation_at(cx as u32, cy as u32);
-                    }
-                    return;
-                }
                 history.record(pi, &map.planes[pi]);
                 self.apply(&mut s, p, map);
                 self.stroke = Some(s);
             }
             Tool::Icon => {
-                if !primary {
-                    self.ghost_angle = 0.0;
-                    self.ghost_scale = None;
-                    return;
-                }
                 let Some(id) = env.active_icon else { return };
                 let scale = self.ghost_scale.unwrap_or_else(|| Self::auto_scale(env, id));
                 let icon = map.icon_index(asset_ref(&env.assets[id as usize]));
@@ -675,7 +835,8 @@ impl Canvas {
                 history.record(pi, &map.planes[pi]);
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
-                    mirror_x: false, mirror_y: false, above_walls: true, glow: true,
+                    mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow,
                 });
                 out.changed = true;
             }
