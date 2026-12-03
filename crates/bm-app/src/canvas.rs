@@ -259,8 +259,10 @@ fn tex_info(cache: &mut TextureCache, assets: &[Asset], roots: &[LibraryRoot], i
 }
 
 /// How many squares one copy of a texture covers (64 pixels per square).
-fn repeat(original: [u32; 2]) -> (u32, u32) {
-    ((original[0] / 64).max(1), (original[1] / 64).max(1))
+/// Squares covered by one copy of a picture, at `pps` pixels per square (at least one).
+fn repeat(original: [u32; 2], pps: u16) -> (f32, f32) {
+    let pps = pps.max(1) as f32;
+    ((original[0] as f32 / pps).round().max(1.0), (original[1] as f32 / pps).round().max(1.0))
 }
 
 const LOADING: Color32 = Color32::from_gray(55);
@@ -1207,14 +1209,14 @@ impl Canvas {
         // Sharpest copy that the current zoom can show (screen pixels per pixel of the original).
         let tex = id.and_then(|id| {
             let t = env.terrain_tex.get(id, || asset_path(env.roots, &env.assets[id as usize]))?;
-            let per_square = t.original[0] as f32 / repeat(t.original).0 as f32;
+            let per_square = t.original[0] as f32 / repeat(t.original, attrs.px_per_square).0;
             Some((t.for_scale(screen_px_per_square / per_square.max(1.0)), t.original))
         });
         let missing = id.is_none_or(|id| env.terrain_tex.failed(id));
-        let (rw, rh) = tex.map_or((1, 1), |(_, o)| repeat(o));
+        let (rw, rh) = tex.map_or((1.0, 1.0), |(_, o)| repeat(o, attrs.px_per_square));
         Look {
             tex: tex.map(|(t, _)| t),
-            repeat: (rw as f32, rh as f32),
+            repeat: (rw, rh),
             placeholder: if missing { MISSING } else { LOADING },
             straightness: attrs.straightness,
             fuzziness: attrs.fuzziness,
@@ -1363,18 +1365,24 @@ impl Canvas {
             Shape::mesh(m)
         };
         if ic.glow && alpha >= 1.0 {
-            // Soft dark glow: a few faint, slightly shifted copies in black, mostly below the icon.
-            let r = 0.035 * self.zoom;
-            let base = vec2(0.012, 0.028) * self.zoom;
-            for k in 0..6 {
-                let a = k as f32 * std::f32::consts::TAU / 6.0;
-                let off = base + vec2(a.cos(), a.sin()) * r;
-                if let Shape::Mesh(mut m) = quad(1.0, Color32::from_black_alpha(17)) {
-                    let m = std::sync::Arc::make_mut(&mut m);
-                    m.translate(off);
-                    painter.add(Shape::mesh(m.clone()));
+            // Shadow in two parts, each built from copies of the icon in black: a tight, dark
+            // contact shadow that hugs its outline (so it sits on the ground instead of floating
+            // over it), and a wider, soft shadow falling down and to the right.
+            let z = self.zoom;
+            let ring = |count: usize, centre: Vec2, radius: f32, a: u8| {
+                for k in 0..count {
+                    let ang = k as f32 * std::f32::consts::TAU / count as f32 + 0.3;
+                    let off = (centre + vec2(ang.cos(), ang.sin()) * radius) * z;
+                    if let Shape::Mesh(mut m) = quad(1.0, Color32::from_black_alpha(a)) {
+                        let m = std::sync::Arc::make_mut(&mut m);
+                        m.translate(off);
+                        painter.add(Shape::mesh(m.clone()));
+                    }
                 }
-            }
+            };
+            ring(8, vec2(0.03, 0.055), 0.07, 9);
+            ring(8, vec2(0.02, 0.035), 0.04, 13);
+            ring(6, vec2(0.006, 0.012), 0.014, 24);
         }
         painter.add(quad(1.0, Color32::from_white_alpha((alpha * 255.0) as u8)));
     }

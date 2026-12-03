@@ -573,6 +573,22 @@ fn fmt_sq(v: f32) -> String {
     }
 }
 
+/// "Pixels per square" of a terrain picture. Returns true if it changed.
+pub fn px_per_square_ui(ui: &mut egui::Ui, v: &mut u16) -> bool {
+    let tip = "How many pixels of the picture make one square. 64 is normal (as in Floorplan Generator). \
+               For a picture enlarged 2× or 4× to look sharper, use 128 or 256 so it keeps its size on the map. \
+               Lower numbers make the pattern bigger, higher numbers smaller.";
+    let mut c = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(vec2(78.0, 18.0), egui::Label::new("Px / square")).on_hover_text(tip);
+        c |= ui.add(egui::DragValue::new(v).range(8..=2048).speed(1.0)).on_hover_text(tip).changed();
+        for p in [64u16, 128, 256, 512] {
+            c |= ui.selectable_value(v, p, p.to_string()).on_hover_text(tip).changed();
+        }
+    });
+    c
+}
+
 /// Settings of one asset. Returns true if anything changed.
 pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]) -> bool {
     let mut changed = false;
@@ -593,6 +609,7 @@ pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]
                 .add(egui::Slider::new(&mut t.fuzziness, 1..=4).text("Fuzziness"))
                 .on_hover_text("How soft the blend into other floors is (1 = crisp, 4 = very soft)")
                 .changed();
+            changed |= px_per_square_ui(ui, &mut t.px_per_square);
             changed |= ui.checkbox(&mut t.black_border, "Black border").changed();
             changed |= ui.checkbox(&mut t.never_shaded, "Never shaded").changed();
             changed |= ui.checkbox(&mut t.casts_no_shadow, "Casts no shadow").changed();

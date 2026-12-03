@@ -1040,6 +1040,7 @@ impl BattlemapApp {
                 };
                 changed |= row(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, ["Ragged", "Rough", "Slight", "Straight"]);
                 changed |= row(ui, "Blend", "How softly it fades into neighbouring floors", &mut t.fuzziness, ["Crisp", "Soft", "Softer", "Softest"]);
+                changed |= crate::picker::px_per_square_ui(ui, &mut t.px_per_square);
                 ui.horizontal_wrapped(|ui| {
                     changed |= ui.checkbox(&mut t.wall, "Wall").on_hover_text("Squares of it stand high and cast shadows; listed under Walls").changed();
                     changed |= ui.checkbox(&mut t.black_border, "Black border").changed();

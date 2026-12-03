@@ -24,6 +24,14 @@ pub struct TerrainAttrs {
     pub never_shaded: bool,
     pub casts_no_shadow: bool,
     pub reduced_wall_shade: bool,
+    /// How many pixels of the picture make one square (64 as in Floorplan Generator). A picture
+    /// enlarged 4 times keeps its size on the map with 256.
+    #[serde(default = "default_px_per_square")]
+    pub px_per_square: u16,
+}
+
+fn default_px_per_square() -> u16 {
+    64
 }
 
 impl Default for TerrainAttrs {
@@ -36,6 +44,7 @@ impl Default for TerrainAttrs {
             never_shaded: false,
             casts_no_shadow: false,
             reduced_wall_shade: false,
+            px_per_square: 64,
         }
     }
 }
