@@ -51,7 +51,7 @@ impl GenerateDialog {
             .frame(frame)
             .collapsible(true)
             .resizable(false)
-            .anchor(Align2::LEFT_BOTTOM, vec2(12.0, -40.0))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-12.0, -40.0))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_width(360.0);
@@ -74,15 +74,6 @@ impl GenerateDialog {
                 self.generate_ui(ui, &mut action);
                 ui.separator();
                 self.rooms_ui(ui, &mut action);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save scheme").clicked() {
-                        action = Some(SchemeAction::Save { save_as: false });
-                    }
-                    if ui.button("Save as…").clicked() {
-                        action = Some(SchemeAction::Save { save_as: true });
-                    }
-                });
             });
         if !open {
             if self.dirty {
@@ -118,8 +109,21 @@ impl GenerateDialog {
 
     fn rooms_ui(&mut self, ui: &mut egui::Ui, action: &mut Option<SchemeAction>) {
         let n = self.scheme.rooms.len();
-        ui.label(RichText::new(format!("Rooms ({n})")).color(crate::picker::BAR_TEXT));
-        egui::ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Rooms ({n})")).color(crate::picker::BAR_TEXT)).on_hover_text(
+                "A room's empty squares are not part of it. Mark its keys with the Room markers tool (K): \
+                 the generator puts a room where one of its keys meets a Foundation key with the same number.",
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Save as…").clicked() {
+                    *action = Some(SchemeAction::Save { save_as: true });
+                }
+                if ui.button("Save scheme").clicked() {
+                    *action = Some(SchemeAction::Save { save_as: false });
+                }
+            });
+        });
+        egui::ScrollArea::vertical().max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
             for (i, r) in self.scheme.rooms.iter().enumerate() {
                 let keys: Vec<String> = {
                     let mut k: Vec<u32> = r.markers.iter().filter(|m| m.kind != MarkerKind::Blocked).map(|m| m.number).collect();
@@ -229,14 +233,6 @@ impl GenerateDialog {
             ui.label("×");
             ui.add(egui::DragValue::new(&mut self.new_size.1).range(1..=500));
         });
-        ui.label(
-            RichText::new(
-                "A room's empty squares are not part of it. Mark its keys with the Room markers tool (K): \
-                 the generator puts a room where one of its keys meets a Foundation key with the same number.",
-            )
-            .small()
-            .weak(),
-        );
     }
 
     fn swap(&mut self, a: usize, b: usize) {

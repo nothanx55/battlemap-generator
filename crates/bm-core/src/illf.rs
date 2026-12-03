@@ -243,7 +243,7 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
                 above_walls: flags & FLAG_OVER_WALLS != 0,
                 glow: flags & FLAG_NO_SHADOW == 0,
                 layer: 0,
-                chance: 100,
+                chance: 100, id: 0, link: None,
             });
         }
     }

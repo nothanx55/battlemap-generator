@@ -59,6 +59,25 @@ pub struct IconInstance {
     /// (rooms of schemes only; always 100 on ordinary maps).
     #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
     pub chance: u8,
+    /// Stable number of the icon within its map, given when another icon links to it (0 = none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: u32,
+    /// Scheme rooms: the icon may only appear if another icon appears (or does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<IconLink>,
+}
+
+/// A condition on another icon of the same room (see `IconInstance::link`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconLink {
+    /// `id` of the other icon.
+    pub to: u32,
+    /// true: only if the other icon appears; false: only if it does not.
+    pub when_present: bool,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 fn hundred() -> u8 {
@@ -100,6 +119,14 @@ pub enum Edge {
 }
 
 impl Plane {
+    /// The icon's stable number, giving it one if it has none yet.
+    pub fn icon_id(&mut self, i: usize) -> u32 {
+        if self.icons[i].id == 0 {
+            self.icons[i].id = self.icons.iter().map(|ic| ic.id).max().unwrap_or(0) + 1;
+        }
+        self.icons[i].id
+    }
+
     pub fn new(name: &str, width: u32, height: u32, floor: u16) -> Self {
         let n = (width * height) as usize;
         Self {
@@ -447,7 +474,7 @@ mod tests {
         let mut p = Plane::new("p", 10, 10, NONE);
         p.icons.push(IconInstance {
             icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
-            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None,
         });
         // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
         let size = |_| (4.0, 1.0);

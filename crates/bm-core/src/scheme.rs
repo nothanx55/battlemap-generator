@@ -10,6 +10,8 @@
 
 use crate::illf::{self, Reader};
 use crate::map::{AssetRef, Edge, IconInstance, Map, NONE};
+#[cfg(test)]
+use crate::map::IconLink;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +262,7 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
                 above_walls: flags & illf::FLAG_OVER_WALLS != 0,
                 glow: flags & illf::FLAG_NO_SHADOW == 0,
                 layer: 0,
-                chance: chance.min(100) as u8,
+                chance: chance.min(100) as u8, id: 0, link: None,
             });
         }
         if r.u16()? != 0xFFB3 {
@@ -393,6 +395,38 @@ fn turn(room: &Room, quarter: u32) -> Turned {
     t
 }
 
+/// Which icons of a room appear: each by its chance, once its link (if any) is satisfied.
+/// A link to an icon that is not there is ignored; icons linked in a circle do not appear.
+pub fn decide_icons(icons: &[IconInstance], rng: &mut Rng) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum S {
+        Unknown,
+        Busy,
+        Done(bool),
+    }
+    fn resolve(i: usize, icons: &[IconInstance], state: &mut [S], rng: &mut Rng) -> bool {
+        match state[i] {
+            S::Done(v) => return v,
+            S::Busy => return false,
+            S::Unknown => {}
+        }
+        state[i] = S::Busy;
+        let ok = match icons[i].link {
+            None => true,
+            Some(l) => match icons.iter().position(|ic| ic.id != 0 && ic.id == l.to) {
+                None => true,
+                Some(j) => resolve(j, icons, state, rng) == l.when_present,
+            },
+        };
+        let roll = rng.below(100) as u8;
+        let v = ok && roll < icons[i].chance;
+        state[i] = S::Done(v);
+        v
+    }
+    let mut state = vec![S::Unknown; icons.len()];
+    (0..icons.len()).map(|i| resolve(i, icons, &mut state, rng)).collect()
+}
+
 pub struct GenerateReport {
     pub placed: usize,
     pub sockets: usize,
@@ -495,12 +529,12 @@ pub fn generate(scheme: &Scheme, seed: u64) -> Result<(Map, GenerateReport), Str
                 };
                 map.planes[0].set_wall(e, i);
             }
-            for ic in &t.icons {
-                if (rng.below(100) as u8) >= ic.chance {
-                    continue;
-                }
+            let shown = decide_icons(&t.icons, &mut rng);
+            for (ic, _) in t.icons.iter().zip(shown).filter(|(_, on)| *on) {
                 let mut ic = ic.clone();
                 ic.chance = 100;
+                ic.id = 0;
+                ic.link = None;
                 let r = room.map.icon_palette[ic.icon as usize].clone();
                 ic.icon = map.icon_index(r);
                 ic.x += ox as f32;
@@ -545,6 +579,38 @@ mod tests {
         assert_eq!(p.floor_at(4, 3), stone);
         assert_eq!(p.floor_at(6, 5), stone);
         assert_ne!(p.floor_at(15, 15), stone);
+    }
+
+    #[test]
+    fn linked_icons_follow_their_condition() {
+        let ic = |id: u32, chance: u8, link: Option<IconLink>| IconInstance {
+            icon: 0, x: 0.0, y: 0.0, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false,
+            above_walls: false, glow: true, layer: 0, chance, id, link,
+        };
+        let icons = vec![
+            ic(1, 50, None),
+            // Appears whenever icon 1 does.
+            ic(2, 100, Some(IconLink { to: 1, when_present: true })),
+            // Appears whenever icon 1 does not.
+            ic(3, 100, Some(IconLink { to: 1, when_present: false })),
+            // Linked in a circle: never.
+            ic(4, 100, Some(IconLink { to: 5, when_present: true })),
+            ic(5, 100, Some(IconLink { to: 4, when_present: true })),
+            // Link to a missing icon: just its chance.
+            ic(6, 100, Some(IconLink { to: 99, when_present: true })),
+        ];
+        let mut rng = Rng::new(3);
+        let (mut seen_on, mut seen_off) = (false, false);
+        for _ in 0..200 {
+            let v = decide_icons(&icons, &mut rng);
+            assert_eq!(v[1], v[0]);
+            assert_eq!(v[2], !v[0]);
+            assert!(!v[3] && !v[4]);
+            assert!(v[5]);
+            seen_on |= v[0];
+            seen_off |= !v[0];
+        }
+        assert!(seen_on && seen_off);
     }
 
     #[test]

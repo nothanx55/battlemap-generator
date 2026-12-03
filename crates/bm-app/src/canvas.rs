@@ -4,7 +4,7 @@ use crate::render::{Detail, Look, MapRenderer};
 use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
-use bm_core::map::{Edge, History, IconInstance, Map, MAX_ELEVATION, MIN_ELEVATION, NONE};
+use bm_core::map::{Edge, History, IconInstance, IconLink, Map, MAX_ELEVATION, MIN_ELEVATION, NONE};
 use bm_core::scheme::{Marker, MarkerKind};
 use eframe::egui::{
     self, epaint::Vertex, pos2, vec2, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureId,
@@ -169,6 +169,8 @@ pub struct Canvas {
     pub markers: Option<Vec<Marker>>,
     pub marker_kind: MarkerKind,
     pub marker_number: u32,
+    /// Waiting for a click on the icon that the icon with this index should depend on.
+    pub linking: Option<(usize, bool)>,
     ctrl_held: bool,
     shift_held: bool,
     zoom: f32,
@@ -221,6 +223,7 @@ impl Default for Canvas {
             markers: None,
             marker_kind: MarkerKind::Key,
             marker_number: 1,
+            linking: None,
             ctrl_held: false,
             shift_held: false,
             zoom: 32.0,
@@ -406,7 +409,13 @@ impl Canvas {
 
     /// Settings of the selected icon on the map. Returns true if something changed.
     pub fn selection_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History) -> bool {
-        let Some(i) = self.selected_icon else { return false };
+        let Some(i) = self.selected_icon else {
+            self.linking = None;
+            return false;
+        };
+        if self.linking.is_some_and(|(s, _)| s != i) || self.tool != Tool::Select {
+            self.linking = None;
+        }
         let pi = self.plane;
         let Some(before) = map.planes.get(pi).cloned() else { return false };
         if i >= map.planes[pi].icons.len() {
@@ -436,13 +445,18 @@ impl Canvas {
             changed |= ui.selectable_value(&mut ic.layer, 1, "Over all icons").changed();
         });
         changed |= ui.checkbox(&mut ic.glow, "Dark glow around it").changed();
+        let mut link_action = None;
         if self.markers.is_some() {
             ui.horizontal(|ui| {
                 ui.label("Chance to appear");
                 changed |= ui.add(egui::Slider::new(&mut ic.chance, 0..=100).suffix("%")).changed();
             })
             .response
-            .on_hover_text("When the generator uses this room");
+            .on_hover_text("When the generator uses this room (and the link below, if any, allows it)");
+            link_action = Some(());
+        }
+        if link_action.is_some() {
+            changed |= self.link_ui(ui, map, i);
         }
         let (mut front, mut back, mut delete) = (false, false, false);
         ui.horizontal(|ui| {
@@ -468,6 +482,76 @@ impl Canvas {
         }
         if changed {
             history.record(pi, &before);
+        }
+        changed
+    }
+
+    /// The "Linked to" part of the selected icon's settings (scheme rooms only).
+    fn link_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, i: usize) -> bool {
+        let pi = self.plane;
+        let mut changed = false;
+        let name_of = |map: &Map, idx: usize| -> String {
+            let ic = &map.planes[pi].icons[idx];
+            map.icon_palette.get(ic.icon as usize).map_or("icon".into(), |r| r.file_stem().to_string())
+        };
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Link to another icon").color(crate::picker::BAR_TEXT));
+        let link = map.planes[pi].icons[i].link;
+        let target = link.and_then(|l| map.planes[pi].icons.iter().position(|ic| ic.id != 0 && ic.id == l.to));
+        match (link, target) {
+            (Some(l), Some(t)) => {
+                let other = name_of(map, t);
+                let mut when = l.when_present;
+                ui.horizontal(|ui| {
+                    ui.label("Only if");
+                    ui.label(egui::RichText::new(&other).strong());
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui.radio_value(&mut when, true, "appears").changed();
+                    changed |= ui.radio_value(&mut when, false, "does not appear").changed();
+                });
+                if let Some(l) = &mut map.planes[pi].icons[i].link {
+                    l.when_present = when;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Show it").clicked() {
+                        self.selected_icon = Some(t);
+                    }
+                    if ui.button("Remove link").clicked() {
+                        map.planes[pi].icons[i].link = None;
+                        changed = true;
+                    }
+                });
+            }
+            (Some(_), None) => {
+                ui.label(egui::RichText::new("Linked to an icon that is no longer in this room (the link is ignored).").small());
+                if ui.button("Remove link").clicked() {
+                    map.planes[pi].icons[i].link = None;
+                    changed = true;
+                }
+            }
+            (None, _) => {
+                if self.linking.is_some_and(|(s, _)| s == i) {
+                    ui.label(egui::RichText::new("Now click the other icon on the map (right click: cancel).").color(Color32::from_rgb(240, 200, 110)));
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button("Only if… appears").on_hover_text("Then click the other icon on the map. This icon can only appear when that one does.").clicked() {
+                            self.linking = Some((i, true));
+                        }
+                        if ui.button("Only if… does not").on_hover_text("Then click the other icon on the map. This icon can only appear when that one does not (one or the other).").clicked() {
+                            self.linking = Some((i, false));
+                        }
+                    });
+                }
+            }
+        }
+        // Icons that depend on this one.
+        let my_id = map.planes[pi].icons[i].id;
+        if my_id != 0 {
+            let n = map.planes[pi].icons.iter().filter(|ic| ic.link.is_some_and(|l| l.to == my_id)).count();
+            if n > 0 {
+                ui.label(egui::RichText::new(format!("{n} other icon{} depend{} on this one.", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" })).small());
+            }
         }
         changed
     }
@@ -550,7 +634,7 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None,
                         };
                         self.draw_icon(&painter, env, Some(id), &ghost, origin, 0.6);
                     }
@@ -1012,7 +1096,7 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None,
                 });
                 out.placed = Some((id, scale));
                 out.changed = true;
@@ -1020,11 +1104,23 @@ impl Canvas {
             Tool::Markers => {}
             Tool::Select => {
                 if !primary {
+                    self.linking = None;
                     return;
                 }
                 let (resolved, icon_tex) = (&self.resolved_icons, &*env.icon_tex);
                 let hit = map.planes[pi]
                     .icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()));
+                // Finishing a link: the clicked icon becomes the condition of the selected one.
+                if let Some((src, when)) = self.linking.take() {
+                    if let Some(j) = hit.filter(|&j| j != src && src < map.planes[pi].icons.len()) {
+                        history.record(pi, &map.planes[pi]);
+                        let id = map.planes[pi].icon_id(j);
+                        map.planes[pi].icons[src].link = Some(IconLink { to: id, when_present: when });
+                        out.changed = true;
+                    }
+                    self.selected_icon = Some(src);
+                    return;
+                }
                 self.selected_icon = hit;
                 if let Some(i) = hit {
                     let ic = &map.planes[pi].icons[i];
@@ -1186,6 +1282,17 @@ impl Canvas {
 
         if let Some(ms) = self.markers.as_ref().filter(|_| !self.exporting) {
             draw_markers(painter, ms, &to_screen, z);
+            // Icon links: a line from the icon that decides to the icon that depends on it.
+            for ic in &plane.icons {
+                let Some(l) = ic.link else { continue };
+                let Some(t) = plane.icons.iter().find(|o| o.id != 0 && o.id == l.to) else { continue };
+                let col = if l.when_present { Color32::from_rgb(110, 220, 120) } else { Color32::from_rgb(240, 100, 90) };
+                let (a, b) = (to_screen(t.x, t.y), to_screen(ic.x, ic.y));
+                painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(160)));
+                painter.line_segment([a, b], Stroke::new(1.5, col));
+                painter.circle_filled(a, 3.5, col);
+                painter.circle(b, 5.0, Color32::from_black_alpha(120), Stroke::new(1.5, col));
+            }
         }
 
         painter.rect_stroke(map_rect, 0.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
