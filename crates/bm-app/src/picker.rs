@@ -614,6 +614,10 @@ pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]
             changed |= ui.checkbox(&mut t.never_shaded, "Never shaded").changed();
             changed |= ui.checkbox(&mut t.casts_no_shadow, "Casts no shadow").changed();
             changed |= ui.checkbox(&mut t.reduced_wall_shade, "Reduced wall shade").changed();
+            changed |= ui
+                .checkbox(&mut t.turn_on_vertical_walls, "Turn on vertical walls")
+                .on_hover_text("As a wall, vertical walls show the picture turned a quarter, so planks or rows of stones run along every wall")
+                .changed();
         }
         Attrs::Icon(i) => {
             ui.horizontal(|ui| {

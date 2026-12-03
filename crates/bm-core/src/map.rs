@@ -21,6 +21,61 @@ pub struct AssetRef {
     /// the picture again after it was renamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<u32>,
+    /// How a terrain picture is laid down (see `Turn`). The same file turned another way is
+    /// another palette entry.
+    #[serde(default, skip_serializing_if = "Turn::is_none")]
+    pub turn: Turn,
+}
+
+/// Orientation of a terrain picture on the map: quarter turns clockwise (0-3), then
+/// mirrored left-right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Turn(pub u8);
+
+impl Turn {
+    const MIRROR: u8 = 4;
+
+    pub fn is_none(&self) -> bool {
+        self.0 & 7 == 0
+    }
+    pub fn quarters(self) -> u8 {
+        self.0 & 3
+    }
+    pub fn mirrored(self) -> bool {
+        self.0 & Self::MIRROR != 0
+    }
+    fn make(quarters: u8, mirrored: bool) -> Self {
+        Turn((quarters & 3) | if mirrored { Self::MIRROR } else { 0 })
+    }
+    /// Turned a quarter further clockwise (as seen on the map).
+    pub fn turned(self) -> Self {
+        // A mirrored picture turns the other way underneath the mirror.
+        Self::make(if self.mirrored() { self.quarters() + 3 } else { self.quarters() + 1 }, self.mirrored())
+    }
+    /// Mirrored left-right (as seen on the map).
+    pub fn mirror(self) -> Self {
+        Self::make(self.quarters(), !self.mirrored())
+    }
+    /// Flipped top-bottom (as seen on the map): a mirror plus a half turn.
+    pub fn flip(self) -> Self {
+        Self::make(self.quarters() + 2, !self.mirrored())
+    }
+    /// Short description for the user, e.g. "turned 90° · mirrored".
+    pub fn describe(self) -> String {
+        let t = self;
+        let mut parts = Vec::new();
+        if t.quarters() != 0 {
+            parts.push(format!("turned {}°", t.quarters() as u32 * 90));
+        }
+        if t.mirrored() {
+            parts.push("mirrored".to_string());
+        }
+        if parts.is_empty() {
+            "as is".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
 }
 
 impl AssetRef {
@@ -420,10 +475,31 @@ fn swap(from: &mut Vec<(usize, Plane)>, to: &mut Vec<(usize, Plane)>, map: &mut 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turns() {
+        let id = Turn::default();
+        // Four quarter turns, two mirrors or two flips get back to the start.
+        assert_eq!(id.turned().turned().turned().turned(), id);
+        assert_eq!(id.turned().mirror().mirror(), id.turned());
+        assert_eq!(id.turned().flip().flip(), id.turned());
+        // Mirror then flip is a half turn.
+        assert_eq!(id.mirror().flip(), id.turned().turned());
+        // All 8 orientations are reachable and distinct.
+        let mut all = std::collections::HashSet::new();
+        let mut t = id;
+        for _ in 0..4 {
+            all.insert(t);
+            all.insert(t.mirror());
+            t = t.turned();
+        }
+        assert_eq!(all.len(), 8);
+        assert!(id.is_none() && !id.mirror().is_none());
+    }
+
     use super::*;
 
     fn r(p: &str) -> AssetRef {
-        AssetRef { path: p.into(), content: None }
+        AssetRef { path: p.into(), content: None, turn: Default::default() }
     }
 
     #[test]

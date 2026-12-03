@@ -28,6 +28,10 @@ pub struct TerrainAttrs {
     /// enlarged 4 times keeps its size on the map with 256.
     #[serde(default = "default_px_per_square")]
     pub px_per_square: u16,
+    /// Walls: vertical walls show the picture turned a quarter, so lengthwise patterns (planks,
+    /// stones in rows) run along every wall.
+    #[serde(default)]
+    pub turn_on_vertical_walls: bool,
 }
 
 fn default_px_per_square() -> u16 {
@@ -45,6 +49,7 @@ impl Default for TerrainAttrs {
             casts_no_shadow: false,
             reduced_wall_shade: false,
             px_per_square: 64,
+            turn_on_vertical_walls: false,
         }
     }
 }

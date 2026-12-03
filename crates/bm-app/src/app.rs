@@ -1045,6 +1045,10 @@ impl BattlemapApp {
                     changed |= ui.checkbox(&mut t.wall, "Wall").on_hover_text("Squares of it stand high and cast shadows; listed under Walls").changed();
                     changed |= ui.checkbox(&mut t.black_border, "Black border").changed();
                     changed |= ui.checkbox(&mut t.casts_no_shadow, "No shadow").on_hover_text("Casts no shadow when higher than its neighbours").changed();
+                    changed |= ui
+                        .checkbox(&mut t.turn_on_vertical_walls, "Turn on vertical walls")
+                        .on_hover_text("As a wall, vertical walls show the picture turned a quarter, so planks or rows of stones run along every wall")
+                        .changed();
                 });
             });
         if changed {

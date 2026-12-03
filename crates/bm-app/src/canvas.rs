@@ -4,7 +4,7 @@ use crate::render::{Detail, Look, MapRenderer};
 use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
-use bm_core::map::{Edge, History, IconInstance, IconLink, Map, MAX_ELEVATION, MIN_ELEVATION, NONE};
+use bm_core::map::{AssetRef, Edge, History, IconInstance, IconLink, Map, Turn, MAX_ELEVATION, MIN_ELEVATION, NONE};
 use bm_core::scheme::{Marker, MarkerKind};
 use eframe::egui::{
     self, epaint::Vertex, pos2, vec2, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureId,
@@ -56,12 +56,14 @@ impl Tool {
                 "Right click: pick terrain (and its height) or icon",
                 "1-5 or [ ]: brush size · T: choose terrain",
                 "Ctrl +/-: raise / lower ground under cursor",
+                "X: turn terrain · M / Shift+M: mirror / flip it",
             ],
             Tool::Wall => &[
                 "Drag along square edges to build walls",
                 "Right click: pick the wall under the cursor",
                 "D: delete the wall under the cursor",
                 "T: choose wall terrain",
+                "X: turn its picture · M / Shift+M: mirror / flip it",
             ],
             Tool::Elevation => &[
                 "Raises or lowers ground whatever its terrain",
@@ -154,6 +156,8 @@ pub struct Canvas {
     pub ghost_scale: Option<f32>,
     pub ghost_mirror_x: bool,
     pub ghost_mirror_y: bool,
+    /// How terrain is laid down when painting (turned / mirrored).
+    pub terrain_turn: Turn,
     pub ghost_above_walls: bool,
     pub ghost_glow: bool,
     pub ghost_layer: i8,
@@ -180,6 +184,8 @@ pub struct Canvas {
     pending_rotate: f32,
     pending_scale: f32,
     resolved_terrain: Vec<Option<u32>>,
+    /// Orientation of each terrain palette entry.
+    terrain_turns: Vec<Turn>,
     resolved_icons: Vec<Option<u32>>,
     resolved_key: (usize, usize, usize),
     renderer: MapRenderer,
@@ -213,6 +219,7 @@ impl Default for Canvas {
             ghost_scale: None,
             ghost_mirror_x: false,
             ghost_mirror_y: false,
+            terrain_turn: Turn::default(),
             ghost_above_walls: false,
             ghost_glow: true,
             ghost_layer: 0,
@@ -233,6 +240,7 @@ impl Default for Canvas {
             pending_rotate: 0.0,
             pending_scale: 1.0,
             resolved_terrain: Vec::new(),
+            terrain_turns: Vec::new(),
             resolved_icons: Vec::new(),
             resolved_key: (usize::MAX, 0, 0),
             renderer: MapRenderer::default(),
@@ -306,6 +314,7 @@ impl Canvas {
             return;
         }
         self.resolved_key = key;
+        self.terrain_turns = map.terrain_palette.iter().map(|r| r.turn).collect();
         self.resolved_terrain = map.terrain_palette.iter().map(|r| env.index.find(AssetKind::Terrain, r)).collect();
         self.resolved_icons = map.icon_palette.iter().map(|r| env.index.find(AssetKind::Icon, r)).collect();
     }
@@ -339,6 +348,23 @@ impl Canvas {
 
     /// Options for the current tool, shown in the corner panel.
     pub fn tool_options(&mut self, ui: &mut egui::Ui) {
+        if matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Wall) {
+            ui.horizontal(|ui| {
+                ui.label(format!("Terrain: {}", self.terrain_turn.describe()));
+                if ui.small_button("Turn").on_hover_text("Turn a quarter clockwise (X)").clicked() {
+                    self.terrain_turn = self.terrain_turn.turned();
+                }
+                if ui.small_button("Mirror").on_hover_text("Mirror left-right (M)").clicked() {
+                    self.terrain_turn = self.terrain_turn.mirror();
+                }
+                if ui.small_button("Flip").on_hover_text("Flip top-bottom (Shift+M)").clicked() {
+                    self.terrain_turn = self.terrain_turn.flip();
+                }
+                if !self.terrain_turn.is_none() && ui.small_button("Reset").clicked() {
+                    self.terrain_turn = Turn::default();
+                }
+            });
+        }
         if matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect) {
             ui.horizontal(|ui| {
                 let mut on = self.paint_level.is_some();
@@ -809,7 +835,18 @@ impl Canvas {
             if let Some(b) = k.brush {
                 self.brush = b;
             }
-            if k.rotate {
+            let terrain_tool = matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Wall);
+            if terrain_tool && (k.rotate || k.mirror || k.flip) {
+                if k.rotate {
+                    self.terrain_turn = self.terrain_turn.turned();
+                }
+                if k.mirror {
+                    self.terrain_turn = self.terrain_turn.mirror();
+                }
+                if k.flip {
+                    self.terrain_turn = self.terrain_turn.flip();
+                }
+            } else if k.rotate {
                 self.rotate(self.rotate_step, env);
             }
             if k.step {
@@ -835,7 +872,7 @@ impl Canvas {
             // Icon flags: for the icon about to be placed, or the selected one.
             // U / O toggle between "under / over all icons" and normal.
             let layer = |cur: i8| if k.bottom { if cur == -1 { 0 } else { -1 } } else if k.top { if cur == 1 { 0 } else { 1 } } else { cur };
-            if k.mirror || k.flip || k.under || k.over || k.shadow || k.bottom || k.top {
+            if (!terrain_tool && (k.mirror || k.flip)) || k.under || k.over || k.shadow || k.bottom || k.top {
                 let sel = self.selected_icon.filter(|&i| self.tool == Tool::Select && i < map.planes[pi].icons.len());
                 if let Some(i) = sel {
                     history.record(pi, &map.planes[pi]);
@@ -999,7 +1036,8 @@ impl Canvas {
         };
         let assets = env.assets;
         let active_terrain = env.active_terrain;
-        let terrain_paint = |map: &mut Map| active_terrain.map(|id| map.terrain_index(asset_ref(&assets[id as usize])));
+        let turn = self.terrain_turn;
+        let terrain_paint = |map: &mut Map| active_terrain.map(|id| map.terrain_index(AssetRef { turn, ..asset_ref(&assets[id as usize]) }));
         // Right click picks what is under the cursor (except where it has its own meaning).
         let picks = !primary && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
         if picks {
@@ -1048,6 +1086,7 @@ impl Canvas {
                     let t = map.planes[pi].wall(e);
                     if t != NONE {
                         out.picked_terrain = find(map, t);
+                        self.terrain_turn = map.terrain_palette.get(t as usize).map_or_else(Turn::default, |r| r.turn);
                         return;
                     }
                 }
@@ -1055,6 +1094,9 @@ impl Canvas {
             if map.planes[pi].contains(cx, cy) {
                 let t = map.planes[pi].floor_at(cx as u32, cy as u32);
                 out.picked_terrain = find(map, t);
+                if let Some(r) = map.terrain_palette.get(t as usize) {
+                    self.terrain_turn = r.turn;
+                }
                 if self.tool != Tool::Wall {
                     self.paint_level = Some(map.planes[pi].elevation_at(cx as u32, cy as u32));
                 }
@@ -1223,6 +1265,8 @@ impl Canvas {
             wall: attrs.wall,
             casts_no_shadow: attrs.casts_no_shadow,
             black_border: attrs.black_border,
+            turn: self.terrain_turns.get(t as usize).copied().unwrap_or_default(),
+            turn_on_vertical_walls: attrs.turn_on_vertical_walls,
         }
     }
 

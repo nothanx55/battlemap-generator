@@ -130,11 +130,11 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
         }
         let i = v as usize;
         Some(if i < builtin {
-            (AssetRef { path: format!("{}/{}.tga", illf::BUILTIN_FOLDER, illf::BUILTIN.get(i).copied().unwrap_or("unknown")), content: None }, 0)
+            (AssetRef { path: format!("{}/{}.tga", illf::BUILTIN_FOLDER, illf::BUILTIN.get(i).copied().unwrap_or("unknown")), content: None, turn: Default::default() }, 0)
         } else if let Some((p, e)) = table.get(i - builtin) {
-            (AssetRef { path: p.clone(), content: None }, *e)
+            (AssetRef { path: p.clone(), content: None, turn: Default::default() }, *e)
         } else {
-            (AssetRef { path: format!("unknown terrain {i}"), content: None }, 0)
+            (AssetRef { path: format!("unknown terrain {i}"), content: None, turn: Default::default() }, 0)
         })
     };
 
@@ -246,7 +246,7 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
             if name.is_empty() {
                 continue;
             }
-            let icon = map.icon_index(AssetRef { path: format!("{name}.png"), content: (content != 0).then_some(content) });
+            let icon = map.icon_index(AssetRef { path: format!("{name}.png"), content: (content != 0).then_some(content), turn: Default::default() });
             let (mirror_x, mirror_y) = (flags & illf::FLAG_MIRROR_X != 0, flags & illf::FLAG_MIRROR_Y != 0);
             let raw_angle = illf::fixed(&f[12..18]);
             let angle = if mirror_x != mirror_y { -raw_angle } else { raw_angle };
@@ -562,12 +562,12 @@ mod tests {
     #[test]
     fn rooms_sit_on_matching_sockets() {
         let mut f = room("base", 20, 20, Rarity::Foundation);
-        let g = f.map.terrain_index(AssetRef { path: "grass.png".into(), content: None });
+        let g = f.map.terrain_index(AssetRef { path: "grass.png".into(), content: None, turn: Default::default() });
         f.map.planes[0].floor.iter_mut().for_each(|t| *t = g);
         f.markers.push(Marker { x: 5, y: 5, kind: MarkerKind::Key, number: 3 });
         f.markers.push(Marker { x: 15, y: 15, kind: MarkerKind::Key, number: 9 });
         let mut r = room("hut", 3, 3, Rarity::Common);
-        let s = r.map.terrain_index(AssetRef { path: "stone.png".into(), content: None });
+        let s = r.map.terrain_index(AssetRef { path: "stone.png".into(), content: None, turn: Default::default() });
         r.map.planes[0].floor.iter_mut().for_each(|t| *t = s);
         r.markers.push(Marker { x: 1, y: 2, kind: MarkerKind::Key, number: 3 });
         let scheme = Scheme { version: 1, rooms: vec![f, r] };
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn turning_keeps_walls_on_the_room() {
         let mut r = room("r", 4, 2, Rarity::Common);
-        let s = r.map.terrain_index(AssetRef { path: "s.png".into(), content: None });
+        let s = r.map.terrain_index(AssetRef { path: "s.png".into(), content: None, turn: Default::default() });
         r.map.planes[0].set_wall(Edge::V { x: 0, y: 0 }, s);
         r.map.planes[0].set_wall(Edge::H { x: 3, y: 2 }, s);
         let t = turn(&r, 1);

@@ -6,7 +6,7 @@
 //! Every frame the visible blocks are only moved and scaled onto the screen, which keeps big
 //! maps fast even on weak hardware.
 
-use bm_core::map::{Edge, Plane, NONE};
+use bm_core::map::{Edge, Plane, Turn, NONE};
 use eframe::egui::{epaint::Vertex, ColorImage, Context, TextureHandle, TextureOptions, epaint::WHITE_UV, pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -31,6 +31,11 @@ pub struct Look {
     pub wall: bool,
     pub casts_no_shadow: bool,
     pub black_border: bool,
+    /// How the picture is laid down (turned / mirrored).
+    pub turn: Turn,
+    /// Walls only: vertical walls show the picture turned a quarter, so its grain runs along
+    /// the wall.
+    pub turn_on_vertical_walls: bool,
 }
 
 impl Look {
@@ -40,6 +45,7 @@ impl Look {
         self.repeat.1.to_bits().hash(h);
         self.placeholder.hash(h);
         (self.straightness, self.fuzziness, self.wall, self.casts_no_shadow, self.black_border).hash(h);
+        (self.turn, self.turn_on_vertical_walls).hash(h);
     }
 }
 
@@ -489,7 +495,15 @@ impl Layers {
 }
 
 fn world_uv(look: &Look, p: Pos2) -> Pos2 {
-    pos2(p.x / look.repeat.0, p.y / look.repeat.1)
+    // Undo the picture's orientation: mirror back, then turn back.
+    let mut q = p;
+    if look.turn.mirrored() {
+        q.x = -q.x;
+    }
+    for _ in 0..look.turn.quarters() {
+        q = pos2(q.y, -q.x);
+    }
+    pos2(q.x / look.repeat.0, q.y / look.repeat.1)
 }
 
 /// Adds a band between two curves offset from a line: point i is `base[i] + n * d0[i]` to
@@ -581,8 +595,13 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             let r = Rect::from_min_size(pos2(x as f32, y as f32), vec2(1.0, 1.0));
             match s.look {
                 Some(l @ Look { tex: Some(tex), .. }) => {
-                    let uv = Rect::from_min_max(world_uv(&l, r.min), world_uv(&l, r.max));
-                    base.mesh(s.t, tex).add_rect_with_uv(r, uv, Color32::WHITE);
+                    // Each corner gets its own picture position, so turned pictures work too.
+                    let m = base.mesh(s.t, tex);
+                    let i = m.vertices.len() as u32;
+                    for p in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
+                        m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::WHITE });
+                    }
+                    m.indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
                 }
                 Some(l) => flat.add_colored_rect(r, l.placeholder),
                 None => flat.add_colored_rect(r, Color32::from_rgb(110, 40, 60)),
@@ -851,8 +870,12 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         let look = looks.get(t as usize).copied().flatten();
         let shape = shape_of(vertical, t, r);
         match look {
-            // The picture lies the same way on all walls, so joints always match up.
-            Some(l @ Look { tex: Some(tex), .. }) => shape.fill(walls.mesh(t, tex), &|p| world_uv(&l, p), WALL_TINT),
+            // The picture lies the same way on all walls, so joints always match up (unless the
+            // terrain asks for it to be turned on vertical walls, e.g. for planks).
+            Some(l @ Look { tex: Some(tex), .. }) => {
+                let l = if vertical && l.turn_on_vertical_walls { Look { turn: l.turn.turned(), ..l } } else { l };
+                shape.fill(walls.mesh(t, tex), &|p| world_uv(&l, p), WALL_TINT)
+            }
             Some(l) => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), l.placeholder),
             None => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), Color32::from_rgb(110, 40, 60)),
         }

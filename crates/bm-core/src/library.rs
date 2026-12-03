@@ -145,7 +145,7 @@ mod tests {
 pub fn asset_ref(a: &Asset) -> crate::map::AssetRef {
     let file = a.rel_path.rsplit('/').next().unwrap_or(&a.rel_path);
     let path = if a.category.is_empty() { file.to_string() } else { format!("{}/{}", a.category, file) };
-    crate::map::AssetRef { path, content: None }
+    crate::map::AssetRef { path, content: None, turn: Default::default() }
 }
 
 /// Finds assets for map references: by exact library-relative path first, then by
