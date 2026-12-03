@@ -153,6 +153,8 @@ pub struct Canvas {
     pub rotate_step: f32,
     /// Set while a window covers the map, so keys and clicks do not reach it.
     pub locked: bool,
+    /// Set while exporting: no input, no cursor preview, no selection outline.
+    pub exporting: bool,
     ctrl_held: bool,
     shift_held: bool,
     zoom: f32,
@@ -201,6 +203,7 @@ impl Default for Canvas {
             paint_level: None,
             rotate_step: 15.0,
             locked: false,
+            exporting: false,
             ctrl_held: false,
             shift_held: false,
             zoom: 32.0,
@@ -252,6 +255,16 @@ impl Canvas {
         self.selected_icon = None;
         self.stroke = None;
         self.resolved_key = (usize::MAX, 0, 0);
+    }
+
+    pub fn view(&self) -> (f32, Vec2) {
+        (self.zoom, self.pan)
+    }
+
+    pub fn set_view(&mut self, zoom: f32, pan: Vec2) {
+        self.zoom = zoom;
+        self.pan = pan;
+        self.fitted = true;
     }
 
     /// Call after the library changes, so map references are looked up again.
@@ -436,8 +449,10 @@ impl Canvas {
             self.fitted = true;
         }
 
-        self.handle_view_input(ui, &resp, rect, env);
-        self.handle_edit_input(ui, &resp, map, history, env, rect.min + self.pan, &mut out);
+        if !self.exporting {
+            self.handle_view_input(ui, &resp, rect, env);
+            self.handle_edit_input(ui, &resp, map, history, env, rect.min + self.pan, &mut out);
+        }
         self.resolve(map, env);
         let origin = rect.min + self.pan;
         let zoom = self.zoom;
@@ -446,7 +461,7 @@ impl Canvas {
         self.draw(&painter, rect, map, env, origin);
 
         // Hover info and tool preview.
-        if let Some(h) = resp.hover_pos().map(|p| (p - origin) / zoom) {
+        if let Some(h) = resp.hover_pos().filter(|_| !self.exporting).map(|p| (p - origin) / zoom) {
             let (cx, cy) = (h.x.floor() as i32, h.y.floor() as i32);
             let plane = &map.planes[self.plane];
             if plane.contains(cx, cy) {
@@ -1094,7 +1109,7 @@ impl Canvas {
         }
 
         // Selection outline.
-        if let Some(ic) = self.selected_icon.and_then(|i| plane.icons.get(i)) {
+        if let Some(ic) = self.selected_icon.filter(|_| !self.exporting).and_then(|i| plane.icons.get(i)) {
             let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
             let (w, h) = Self::icon_size(env.icon_tex, env.assets, a);
             let pts = self.icon_corners(ic, w, h, origin, 1.0).to_vec();
@@ -1116,8 +1131,8 @@ impl Canvas {
             // each one image pixel wide at 64 pixels per square (never thinner than a screen pixel).
             let px = 1.0 / painter.ctx().pixels_per_point();
             let w = (z / 64.0).clamp(px, 1.5_f32.max(px));
-            let dark = Color32::from_rgba_unmultiplied(70, 70, 70, (125.0 * fade) as u8);
-            let light = Color32::from_rgba_unmultiplied(185, 185, 185, (110.0 * fade) as u8);
+            let dark = Color32::from_rgba_unmultiplied(82, 82, 82, (125.0 * fade) as u8);
+            let light = Color32::from_rgba_unmultiplied(185, 185, 185, (88.0 * fade) as u8);
             for x in x0..=x1 {
                 let sx = to_screen(x as f32, 0.0).x;
                 painter.rect_filled(Rect::from_min_max(pos2(sx - w, top), pos2(sx, bottom)), 0.0, dark);

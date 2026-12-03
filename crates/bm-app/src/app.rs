@@ -153,6 +153,8 @@ pub struct BattlemapApp {
     hide_ui: bool,
     renaming_plane: Option<String>,
     missing: crate::missing::Missing,
+    export_opts: crate::export::ExportOptions,
+    export_job: Option<crate::export::ExportJob>,
 }
 
 /// The see-through panel style used for everything that floats over the map.
@@ -258,6 +260,8 @@ impl BattlemapApp {
             hide_ui: false,
             renaming_plane: None,
             missing: Default::default(),
+            export_opts: Default::default(),
+            export_job: None,
         };
         app.picker.order = app.settings.folder_order.clone();
         app.canvas.show_grid = app.settings.show_grid;
@@ -524,6 +528,10 @@ impl BattlemapApp {
                 if ui.add_enabled(has_doc, egui::Button::new("Missing images…")).on_hover_text("Replace images this map uses that are not in your library").clicked() {
                     self.menu_open = false;
                     self.missing.open = true;
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Export as PNG…")).on_hover_text("Save the map as one picture").clicked() {
+                    self.menu_open = false;
+                    self.export_opts.open = true;
                 }
                 section(ui, "Edit");
                 let (can_undo, can_redo) = self.doc.as_ref().map_or((false, false), |d| (d.history.can_undo(), d.history.can_redo()));
@@ -1167,6 +1175,10 @@ impl eframe::App for BattlemapApp {
         if self.quit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if self.export_job.is_some() {
+            self.export_frame(&ctx, ui);
+            return;
+        }
         self.global_keys(&ctx);
         let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
         if !modal {
@@ -1280,6 +1292,24 @@ impl eframe::App for BattlemapApp {
                 None => {}
             }
         }
+        if let Some(doc) = &self.doc {
+            let plane = &doc.map.planes[self.canvas.plane.min(doc.map.planes.len() - 1)];
+            let name = doc
+                .path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .or_else(|| doc.imported_from.clone())
+                .unwrap_or_else(|| "map".into());
+            if let Some(crate::export::ExportWindowAction::Start(path)) = self.export_opts.ui(&ctx, framed(), (plane.width, plane.height), &name) {
+                let (zoom, pan) = self.canvas.view();
+                let restore = (zoom, pan, self.canvas.show_grid, self.hide_ui);
+                match crate::export::ExportJob::new(path, &self.export_opts, (plane.width, plane.height), restore) {
+                    Ok(job) => self.export_job = Some(job),
+                    Err(e) => self.message = Some(e),
+                }
+            }
+        }
         self.menu_window(&ctx);
         self.help_window(&ctx);
         self.dialogs(&ctx);
@@ -1288,6 +1318,49 @@ impl eframe::App for BattlemapApp {
 }
 
 impl BattlemapApp {
+    /// One frame of a running export: only the map is drawn, one piece at a time.
+    fn export_frame(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let cancel = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let busy = self.terrain_tex.loading() || self.icon_tex.loading();
+        let Some(job) = &mut self.export_job else { return };
+        let step = if cancel { crate::export::Step::Finished(Err("Export cancelled.".into())) } else { job.step(ctx, busy) };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(job.progress()));
+        self.title.clear();
+        match step {
+            crate::export::Step::Draw { zoom, pan } => {
+                self.canvas.set_view(zoom, pan);
+                self.canvas.show_grid = job.grid;
+                self.canvas.exporting = true;
+            }
+            crate::export::Step::Saving => {}
+            crate::export::Step::Finished(result) => {
+                let (zoom, pan, grid, _) = job.restore;
+                self.canvas.set_view(zoom, pan);
+                self.canvas.show_grid = grid;
+                self.canvas.exporting = false;
+                self.export_job = None;
+                self.message = Some(match result {
+                    Ok(path) => format!("Exported to {}", path.display()),
+                    Err(e) => e,
+                });
+                return;
+            }
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(18))).show(ui, |ui| {
+            let Some(doc) = &mut self.doc else { return };
+            let mut env = Env {
+                assets: &self.assets,
+                roots: &self.settings.roots,
+                index: &self.index,
+                terrain_tex: &mut self.terrain_tex,
+                icon_tex: &mut self.icon_tex,
+                active_terrain: self.active_terrain,
+                active_icon: self.active_icon,
+            };
+            self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
+        });
+    }
+
     /// Shown when no map is open.
     fn start_screen(&mut self, ctx: &egui::Context) {
         egui::Area::new(Id::unique("start")).order(Order::Middle).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
