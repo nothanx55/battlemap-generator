@@ -4,6 +4,8 @@
 use eframe::egui;
 
 mod app;
+mod canvas;
+mod textures;
 mod browser;
 mod thumbs;
 

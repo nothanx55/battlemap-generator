@@ -1,0 +1,416 @@
+//! The map: squares with floor textures, an elevation layer, thin walls on square
+//! edges, and placed icons. A map can hold several planes (e.g. separate floors of a
+//! building).
+//!
+//! Coordinates are in squares. Square (x, y) covers [x, x+1] × [y, y+1].
+
+use serde::{Deserialize, Serialize};
+
+/// No terrain / no wall.
+pub const NONE: u16 = u16::MAX;
+pub const MIN_ELEVATION: i8 = -3;
+pub const MAX_ELEVATION: i8 = 3;
+
+/// Reference to an asset file, stored relative to the library so maps survive moving
+/// folders. Resolved by `path` first (folder/file inside `terrain` or `icons`), then by
+/// file name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AssetRef {
+    pub path: String,
+}
+
+impl AssetRef {
+    pub fn file_stem(&self) -> &str {
+        let file = self.path.rsplit('/').next().unwrap_or(&self.path);
+        file.rsplit_once('.').map_or(file, |(s, _)| s)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IconInstance {
+    /// Index into `Map::icon_palette`.
+    pub icon: u16,
+    /// Centre position, in squares.
+    pub x: f32,
+    pub y: f32,
+    /// Degrees, clockwise.
+    pub angle: f32,
+    /// 1.0 = the image's natural size at 64 pixels per square.
+    pub scale: f32,
+    #[serde(default)]
+    pub mirror_x: bool,
+    #[serde(default)]
+    pub mirror_y: bool,
+    /// Drawn above walls (true) or below them (false).
+    #[serde(default = "yes")]
+    pub above_walls: bool,
+    /// Soft dark glow around the icon.
+    #[serde(default = "yes")]
+    pub glow: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plane {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Floor terrain per square (index into `Map::terrain_palette`), row by row.
+    pub floor: Vec<u16>,
+    /// Elevation per square, −3..=3.
+    pub elevation: Vec<i8>,
+    /// Wall on the west edge of each square; `(width + 1) * height` entries
+    /// (the extra column is the east edge of the last square).
+    pub walls_v: Vec<u16>,
+    /// Wall on the north edge of each square; `width * (height + 1)` entries.
+    pub walls_h: Vec<u16>,
+    pub icons: Vec<IconInstance>,
+}
+
+/// Which edge of a square.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// Vertical edge at x, between squares (x-1, y) and (x, y). x in 0..=width.
+    V { x: u32, y: u32 },
+    /// Horizontal edge at y, between squares (x, y-1) and (x, y). y in 0..=height.
+    H { x: u32, y: u32 },
+}
+
+impl Plane {
+    pub fn new(name: &str, width: u32, height: u32, floor: u16) -> Self {
+        let n = (width * height) as usize;
+        Self {
+            name: name.to_string(),
+            width,
+            height,
+            floor: vec![floor; n],
+            elevation: vec![0; n],
+            walls_v: vec![NONE; ((width + 1) * height) as usize],
+            walls_h: vec![NONE; (width * (height + 1)) as usize],
+            icons: Vec::new(),
+        }
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height
+    }
+
+    fn idx(&self, x: u32, y: u32) -> usize {
+        (y * self.width + x) as usize
+    }
+
+    pub fn floor_at(&self, x: u32, y: u32) -> u16 {
+        self.floor[self.idx(x, y)]
+    }
+
+    pub fn elevation_at(&self, x: u32, y: u32) -> i8 {
+        self.elevation[self.idx(x, y)]
+    }
+
+    pub fn set_floor(&mut self, x: i32, y: i32, t: u16) -> bool {
+        if !self.contains(x, y) {
+            return false;
+        }
+        let i = self.idx(x as u32, y as u32);
+        let changed = self.floor[i] != t;
+        self.floor[i] = t;
+        changed
+    }
+
+    /// Adds `delta` to the elevation, clamped to −3..=3.
+    pub fn raise(&mut self, x: i32, y: i32, delta: i8) -> bool {
+        if !self.contains(x, y) {
+            return false;
+        }
+        let i = self.idx(x as u32, y as u32);
+        let new = (self.elevation[i] + delta).clamp(MIN_ELEVATION, MAX_ELEVATION);
+        let changed = new != self.elevation[i];
+        self.elevation[i] = new;
+        changed
+    }
+
+    pub fn set_elevation(&mut self, x: i32, y: i32, level: i8) -> bool {
+        if !self.contains(x, y) {
+            return false;
+        }
+        let i = self.idx(x as u32, y as u32);
+        let level = level.clamp(MIN_ELEVATION, MAX_ELEVATION);
+        let changed = level != self.elevation[i];
+        self.elevation[i] = level;
+        changed
+    }
+
+    pub fn wall(&self, e: Edge) -> u16 {
+        match e {
+            Edge::V { x, y } if x <= self.width && y < self.height => self.walls_v[(y * (self.width + 1) + x) as usize],
+            Edge::H { x, y } if x < self.width && y <= self.height => self.walls_h[(y * self.width + x) as usize],
+            _ => NONE,
+        }
+    }
+
+    pub fn set_wall(&mut self, e: Edge, t: u16) -> bool {
+        let slot = match e {
+            Edge::V { x, y } if x <= self.width && y < self.height => &mut self.walls_v[(y * (self.width + 1) + x) as usize],
+            Edge::H { x, y } if x < self.width && y <= self.height => &mut self.walls_h[(y * self.width + x) as usize],
+            _ => return false,
+        };
+        let changed = *slot != t;
+        *slot = t;
+        changed
+    }
+
+    /// The edge closest to a point (in squares), if within `max_dist` squares of it.
+    pub fn nearest_edge(&self, px: f32, py: f32, max_dist: f32) -> Option<Edge> {
+        let (fx, fy) = (px.round(), py.round());
+        let dv = (px - fx).abs();
+        let dh = (py - fy).abs();
+        let e = if dv < dh {
+            Edge::V { x: fx.max(0.0) as u32, y: py.floor().max(0.0) as u32 }
+        } else {
+            Edge::H { x: px.floor().max(0.0) as u32, y: fy.max(0.0) as u32 }
+        };
+        let ok = match e {
+            Edge::V { x, y } => x <= self.width && y < self.height,
+            Edge::H { x, y } => x < self.width && y <= self.height,
+        };
+        (ok && dv.min(dh) <= max_dist).then_some(e)
+    }
+
+    /// Fills the connected area of squares with the same floor *and* elevation as (x, y).
+    /// Walls on edges stop the fill. Returns the number of squares changed.
+    pub fn bucket_fill(&mut self, x: i32, y: i32, t: u16) -> usize {
+        if !self.contains(x, y) {
+            return 0;
+        }
+        let start = self.idx(x as u32, y as u32);
+        let (target, level) = (self.floor[start], self.elevation[start]);
+        if target == t {
+            return 0;
+        }
+        let mut stack = vec![(x as u32, y as u32)];
+        let mut n = 0;
+        while let Some((cx, cy)) = stack.pop() {
+            let i = self.idx(cx, cy);
+            if self.floor[i] != target || self.elevation[i] != level {
+                continue;
+            }
+            self.floor[i] = t;
+            n += 1;
+            if cx > 0 && self.wall(Edge::V { x: cx, y: cy }) == NONE {
+                stack.push((cx - 1, cy));
+            }
+            if cx + 1 < self.width && self.wall(Edge::V { x: cx + 1, y: cy }) == NONE {
+                stack.push((cx + 1, cy));
+            }
+            if cy > 0 && self.wall(Edge::H { x: cx, y: cy }) == NONE {
+                stack.push((cx, cy - 1));
+            }
+            if cy + 1 < self.height && self.wall(Edge::H { x: cx, y: cy + 1 }) == NONE {
+                stack.push((cx, cy + 1));
+            }
+        }
+        n
+    }
+
+    /// Index of the topmost icon whose footprint contains the point, if any.
+    /// `size_of` gives an icon's size in squares at scale 1.
+    pub fn icon_at(&self, px: f32, py: f32, size_of: impl Fn(u16) -> (f32, f32)) -> Option<usize> {
+        self.icons.iter().enumerate().rev().find_map(|(i, ic)| {
+            let (w, h) = size_of(ic.icon);
+            let (w, h) = (w * ic.scale, h * ic.scale);
+            // Rotate the point into the icon's frame.
+            let (s, c) = (-ic.angle).to_radians().sin_cos();
+            let (dx, dy) = (px - ic.x, py - ic.y);
+            let (lx, ly) = (dx * c - dy * s, dx * s + dy * c);
+            (lx.abs() <= w / 2.0 && ly.abs() <= h / 2.0).then_some(i)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Map {
+    /// File format version, for future upgrades.
+    pub version: u32,
+    pub terrain_palette: Vec<AssetRef>,
+    pub icon_palette: Vec<AssetRef>,
+    pub planes: Vec<Plane>,
+}
+
+pub const FORMAT_VERSION: u32 = 1;
+
+impl Map {
+    pub fn new(width: u32, height: u32, base: Option<AssetRef>) -> Self {
+        let mut m = Map { version: FORMAT_VERSION, terrain_palette: Vec::new(), icon_palette: Vec::new(), planes: Vec::new() };
+        let floor = base.map_or(NONE, |r| m.terrain_index(r));
+        m.planes.push(Plane::new("Ground", width, height, floor));
+        m
+    }
+
+    /// Palette index for a terrain, adding it if new.
+    pub fn terrain_index(&mut self, r: AssetRef) -> u16 {
+        index_of(&mut self.terrain_palette, r)
+    }
+
+    pub fn icon_index(&mut self, r: AssetRef) -> u16 {
+        index_of(&mut self.icon_palette, r)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("map serialises")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let m: Map = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if m.version > FORMAT_VERSION {
+            return Err(format!("This map was made with a newer version (format {}).", m.version));
+        }
+        for p in &m.planes {
+            let n = (p.width * p.height) as usize;
+            if p.floor.len() != n
+                || p.elevation.len() != n
+                || p.walls_v.len() != ((p.width + 1) * p.height) as usize
+                || p.walls_h.len() != (p.width * (p.height + 1)) as usize
+            {
+                return Err(format!("Plane '{}' is damaged (wrong size).", p.name));
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn index_of(palette: &mut Vec<AssetRef>, r: AssetRef) -> u16 {
+    if let Some(i) = palette.iter().position(|p| *p == r) {
+        return i as u16;
+    }
+    palette.push(r);
+    (palette.len() - 1) as u16
+}
+
+/// Undo/redo by keeping copies of the plane before each action. Planes are small
+/// (a 100 × 100 map is about 60 KB), so this is simple and reliable.
+#[derive(Default)]
+pub struct History {
+    undo: Vec<(usize, Plane)>,
+    redo: Vec<(usize, Plane)>,
+    pub limit: usize,
+}
+
+impl History {
+    pub fn new(limit: usize) -> Self {
+        Self { undo: Vec::new(), redo: Vec::new(), limit }
+    }
+
+    /// Call before changing a plane.
+    pub fn record(&mut self, plane_index: usize, before: &Plane) {
+        self.undo.push((plane_index, before.clone()));
+        if self.undo.len() > self.limit {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Drops the last record if the action turned out to change nothing.
+    pub fn discard_if_unchanged(&mut self, map: &Map) {
+        if let Some((i, p)) = self.undo.last() {
+            if map.planes.get(*i) == Some(p) {
+                self.undo.pop();
+            }
+        }
+    }
+
+    pub fn undo(&mut self, map: &mut Map) -> bool {
+        swap(&mut self.undo, &mut self.redo, map)
+    }
+
+    pub fn redo(&mut self, map: &mut Map) -> bool {
+        swap(&mut self.redo, &mut self.undo, map)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+fn swap(from: &mut Vec<(usize, Plane)>, to: &mut Vec<(usize, Plane)>, map: &mut Map) -> bool {
+    let Some((i, plane)) = from.pop() else { return false };
+    let Some(slot) = map.planes.get_mut(i) else { return false };
+    to.push((i, std::mem::replace(slot, plane)));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(p: &str) -> AssetRef {
+        AssetRef { path: p.into() }
+    }
+
+    #[test]
+    fn paint_fill_and_walls() {
+        let mut m = Map::new(6, 4, Some(r("Floors/Dirt.png")));
+        let stone = m.terrain_index(r("Floors/Stone.png"));
+        let wall = m.terrain_index(r("Walls/Brick__w.png"));
+        assert_eq!(m.terrain_index(r("Floors/Stone.png")), stone);
+        let p = &mut m.planes[0];
+        // A wall line at x = 3 splits the map in two; the fill must stop there.
+        for y in 0..4 {
+            p.set_wall(Edge::V { x: 3, y }, wall);
+        }
+        assert_eq!(p.bucket_fill(0, 0, stone), 12);
+        assert_eq!(p.floor_at(2, 3), stone);
+        assert_eq!(p.floor_at(3, 0), 0);
+        // Elevation is separate from the floor and also bounds the fill.
+        assert!(p.raise(4, 0, 5));
+        assert_eq!(p.elevation_at(4, 0), MAX_ELEVATION);
+        assert_eq!(p.bucket_fill(5, 0, stone), 11);
+        assert_eq!(p.floor_at(4, 0), 0);
+        assert_eq!(p.nearest_edge(3.05, 1.5, 0.2), Some(Edge::V { x: 3, y: 1 }));
+        assert_eq!(p.nearest_edge(1.5, 4.0, 0.2), Some(Edge::H { x: 1, y: 4 }));
+        assert_eq!(p.nearest_edge(1.5, 1.5, 0.2), None);
+    }
+
+    #[test]
+    fn undo_redo_and_save() {
+        let mut m = Map::new(3, 3, None);
+        let t = m.terrain_index(r("a.png"));
+        let mut h = History::new(10);
+        h.record(0, &m.planes[0]);
+        m.planes[0].set_floor(1, 1, t);
+        let after = m.clone();
+        assert!(h.undo(&mut m));
+        assert_eq!(m.planes[0].floor_at(1, 1), NONE);
+        assert!(h.redo(&mut m));
+        assert_eq!(m, after);
+        h.record(0, &m.planes[0]);
+        h.discard_if_unchanged(&m);
+        assert!(h.can_undo());
+        let back = Map::from_json(&m.to_json()).unwrap();
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn icon_hit_test_respects_rotation() {
+        let mut p = Plane::new("p", 10, 10, NONE);
+        p.icons.push(IconInstance {
+            icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true,
+        });
+        // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
+        let size = |_| (4.0, 1.0);
+        assert_eq!(p.icon_at(5.0, 6.5, size), Some(0));
+        assert_eq!(p.icon_at(6.5, 5.0, size), None);
+    }
+}

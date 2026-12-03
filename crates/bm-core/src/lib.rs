@@ -2,4 +2,5 @@
 
 pub mod assets;
 pub mod library;
+pub mod map;
 pub mod thumbs;

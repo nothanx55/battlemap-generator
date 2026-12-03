@@ -140,3 +140,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The library-relative reference stored in map files: `category/file.png`.
+pub fn asset_ref(a: &Asset) -> crate::map::AssetRef {
+    let file = a.rel_path.rsplit('/').next().unwrap_or(&a.rel_path);
+    let path = if a.category.is_empty() { file.to_string() } else { format!("{}/{}", a.category, file) };
+    crate::map::AssetRef { path }
+}
+
+/// Finds assets for map references: by exact library-relative path first, then by
+/// file name (so maps still work after files are moved to another folder).
+#[derive(Default)]
+pub struct AssetIndex {
+    by_path: std::collections::HashMap<(AssetKind, String), u32>,
+    by_stem: std::collections::HashMap<(AssetKind, String), u32>,
+}
+
+impl AssetIndex {
+    pub fn build(assets: &[Asset]) -> Self {
+        let mut ix = Self::default();
+        for (i, a) in assets.iter().enumerate() {
+            let r = asset_ref(a);
+            ix.by_stem.entry((a.kind, r.file_stem().to_lowercase())).or_insert(i as u32);
+            ix.by_path.entry((a.kind, r.path.to_lowercase())).or_insert(i as u32);
+        }
+        ix
+    }
+
+    pub fn find(&self, kind: AssetKind, r: &crate::map::AssetRef) -> Option<u32> {
+        self.by_path
+            .get(&(kind, r.path.to_lowercase()))
+            .or_else(|| self.by_stem.get(&(kind, r.file_stem().to_lowercase())))
+            .copied()
+    }
+}
