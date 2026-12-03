@@ -12,7 +12,6 @@ Goal: maps that look like Floorplan Generator's, at full asset resolution.
   - **Straightness 1–4**: how far the border may wander from the grid line (4 = perfectly straight, for tiles, roads and floors inside buildings).
   - **Fuzziness 1–4**: how soft the transition is (1 = crisp, 4 = wide and soft).
   - The noise is seeded by map position, so a map always looks identical each time it is opened or exported.
-- **Priority**: when two floors meet, the one with higher priority "grows over" the other (e.g. grass over dirt). Adjustable per texture.
 
 ### 1.2 Walls
 - Walls sit on the edges between squares (thin walls) or fill whole squares (thick walls), as now. Diagonal walls and cut corners are supported.
@@ -27,9 +26,14 @@ Goal: maps that look like Floorplan Generator's, at full asset resolution.
 - **Shadow strength**: 0–100, default 65. **Wall light glow**: 0–100, default 50. Both are adjustable per map.
 - Shadows are computed once per map region and cached. They redraw only when walls change, not on every frame.
 
-### 1.4 Elevation ("cliffs")
-- Several levels per map, like the old program's planes.
-- Where a higher level meets a lower one, the app draws a cliff edge: a darkened ledge on the high side and a cast shadow on the low side. The upper level can be shown as a black void, as in Konoso Undercity, or with its own floor.
+### 1.4 Elevation and planes (two separate things)
+- **Elevation** (−3 to +3) is a height per square.
+  - Where heights differ, the app draws cliff edges, and lower ground is shaded darker and higher ground brighter, as in the original.
+  - In the old program, height was tied to the floor type, so changing it meant re-picking the texture square by square. Here it is its own layer:
+    - an **elevation brush** (any brush size, or a rectangle) raises or lowers everything under it, whatever the floor;
+    - textures are never touched.
+  - **Elevation also works in scheme rooms and foundations**, so the generator can produce raised plazas, sunken pits, hills and so on.
+- **Planes** are separate whole maps stored in one file, such as an upper floor of a building (Konoso Palace has two). They get a plane list with add, rename, reorder and switch.
 
 ### 1.5 Placed objects (icons)
 - Drawn at their **original resolution**, scaled smoothly on screen and never shrunk to 64 px per square in exports.
@@ -57,8 +61,12 @@ Goal: maps that look like Floorplan Generator's, at full asset resolution.
 Same model as now, so existing schemes keep working:
 - **Foundation**: one per scheme. It sets the map size, the background floor and the starting keys.
 - **Keys**: each key *n* spawns a room carrying key *n*, aligned on it. Rooms can carry more keys, so generation spreads outward.
-- **High-priority keys** win when rooms would overlap. **Unique keys** never link to the same room twice.
-- **Rarity**: Common, Uncommon, Rare, plus the Unique variants (at most once per map). The weights will be adjustable.
+- **High-priority keys** always get their room: they are placed first, so nothing can crowd them out. **Unique keys** never link to the same room twice.
+- **Rarity**: Common, Uncommon, Rare, plus the Unique variants (at most once per map).
+  - **Fixed**: in the old program, Uncommon felt like a ~5% chance and Rare almost never appeared, so in practice only Common rooms spawned.
+  - New defaults are relative weights: Common 100, Uncommon 60, Rare 25. So an Uncommon room is a bit less likely than a Common one, not twenty times less.
+  - The weights are adjustable per scheme, and any room can be given its own custom weight.
+  - The room list shows each room's actual chance as a percentage next to its name.
 - **Unique number**: only one room per number per map.
 - **Rotation and mirroring** are automatic unless a room is rotation immune.
 - **Blocked squares** stay clear. Optionally, the app can add a margin around every room automatically.
@@ -84,9 +92,12 @@ Same model as now, so existing schemes keep working:
 3. **The look**: blending, wall shadows, cliffs, icon glow, quality presets.
 4. **Importer** for .illf and .doer.
 5. **Scheme editor and generator.**
-6. **Extras**: VTT wall export (Foundry, Universal VTT), printing, black-and-white mode.
+6. **Foundry VTT wall export** (high priority). Walls first:
+   - Doors are left as open gaps by default, so you can draw animated doors in Foundry yourself.
+   - Automatic door export comes later, as an option.
+7. **Extras**: Universal VTT export, printing, black-and-white mode.
 
-## 6. Open questions
-- Export resolution default (pixels per square)?
-- Which virtual tabletop, if any? It decides how early wall/door export is needed.
-- Rarity weights: keep the old program's (to be measured) or new adjustable defaults?
+## 6. Decisions
+- Default export resolution: **64 px per square**, adjustable per export.
+- Virtual tabletop: **Foundry**. Wall export is critical; door export comes later.
+- Rarity: **new adjustable weights** (see section 3), not the old odds.

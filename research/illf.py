@@ -8,7 +8,8 @@ Format notes (reverse-engineered from the user's own saved maps, for import):
       u16 terrain index, 4 x u16 edge terrains (0xFFFF = none), u16 count,
       then count x 8-byte "special" entries.
   * Cell terrain value v: v < builtin_count -> BUILTIN[v]; else terrains[v - builtin_count].
-  * Terrain table: entries of (name text, path text, i32, i32 flags, i32 variant).
+  * Terrain table: entries of (name text, path text, i32, i32 flags, i32 elevation -3..+3).
+      The same texture appears once per elevation it is used at.
       flags: 1 = wall, 4/8/1024 = straightness 2/3/4, 256 = fuzziness 1.
   * Icons: i32 last index (-1 = none), then per icon: i32 library index, name text, 36 bytes:
       0  x (6-byte fixed 32.16), 6 y (same), 12 angle in degrees (same),
@@ -57,7 +58,7 @@ def read(path):
         tn, o = _text(r, o)
         tp, o = _text(r, o)
         a, flags, variant = struct.unpack_from('<iii', r, o)
-        terrains.append(dict(name=tn, path=tp, flags=flags, variant=variant, a=a))
+        terrains.append(dict(name=tn, path=tp, flags=flags, elevation=variant, a=a))
         o += 12
     count, = struct.unpack_from('<i', r, o)
     if not -1 <= count <= 200000: raise ValueError('bad icon count %d' % count)

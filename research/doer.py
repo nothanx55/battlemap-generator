@@ -38,7 +38,7 @@ def read(path):
     for _ in range(total - nb):
         tn, o = _text(r, o); tp, o = _text(r, o)
         a, flags, variant = struct.unpack_from('<iii', r, o); o += 12
-        terrains.append(dict(name=tn, path=tp, flags=flags, variant=variant))
+        terrains.append(dict(name=tn, path=tp, flags=flags, elevation=variant))
     nrooms, = struct.unpack_from('<i', r, o); o += 4
     rooms = []
     for _ in range(nrooms + 1):
