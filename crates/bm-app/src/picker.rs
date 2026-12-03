@@ -19,17 +19,36 @@ pub enum PickerEvent {
     Picked(u32),
     /// The settings of this asset were changed (save them).
     Changed(u32),
+    /// The user reordered folders (save `Picker::order`).
+    OrderChanged,
 }
 
+/// One folder in the tree, in display order (parents before their children).
 struct Group {
+    /// Full folder path, e.g. "(A) DESIGN SPACE/(A) Furniture - Low Class".
     name: String,
+    /// Last part of the path, shown on the bar.
+    label: String,
+    /// Path of the parent folder ("" at the top).
+    parent: String,
+    depth: usize,
     items: Vec<u32>,
     walls: Vec<u32>,
+    /// Items in this folder and all folders inside it.
+    total: usize,
+}
+
+enum Move {
+    Up,
+    Down,
+    Top,
+    Bottom,
+    Alphabetical,
 }
 
 enum Row {
     Header(usize),
-    Walls,
+    Walls(usize),
     Cells { group: usize, walls: bool, start: usize },
 }
 
@@ -49,6 +68,13 @@ pub struct Picker {
     pub editing: Option<u32>,
     /// Shown instead of the usual hint, e.g. what is being replaced.
     note: Option<String>,
+    /// The user's folder order: "T:" or "I:" + parent path -> child folder names in order.
+    /// Folders not listed follow in natural (alphabetical) order.
+    pub order: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn order_key(kind: AssetKind, parent: &str) -> String {
+    format!("{}:{parent}", if kind == AssetKind::Terrain { "T" } else { "I" })
 }
 
 impl Picker {
@@ -104,23 +130,111 @@ impl Picker {
             .filter(|&i| assets[i as usize].kind == kind)
             .filter(|&i| words.iter().all(|w| self.keys.get(i as usize).is_some_and(|k| k.contains(w.as_str()))))
             .collect();
-        ids.sort_by(|&a, &b| {
-            let (a, b) = (&assets[a as usize], &assets[b as usize]);
-            natural_cmp(&a.category, &b.category).then_with(|| natural_cmp(&a.name, &b.name))
-        });
-        self.groups.clear();
+        ids.sort_by(|&a, &b| natural_cmp(&assets[a as usize].name, &assets[b as usize].name));
+        // Items per folder.
+        let mut folders: std::collections::HashMap<String, (Vec<u32>, Vec<u32>)> = std::collections::HashMap::new();
         for id in ids {
             let a = &assets[id as usize];
             let name = if a.category.is_empty() { "(no folder)".to_string() } else { a.category.clone() };
-            if self.groups.last().is_none_or(|g| g.name != name) {
-                self.groups.push(Group { name, items: Vec::new(), walls: Vec::new() });
-            }
-            let g = self.groups.last_mut().expect("just pushed");
+            let e = folders.entry(name).or_default();
             match &a.attrs {
-                Attrs::Terrain(t) if t.wall => g.walls.push(id),
-                _ => g.items.push(id),
+                Attrs::Terrain(t) if t.wall => e.1.push(id),
+                _ => e.0.push(id),
             }
         }
+        // Every folder and the folders above it.
+        let mut children: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut known: HashSet<String> = HashSet::new();
+        for path in folders.keys() {
+            let mut p = path.clone();
+            loop {
+                if !known.insert(p.clone()) {
+                    break;
+                }
+                let parent = p.rsplit_once('/').map_or(String::new(), |(a, _)| a.to_string());
+                children.entry(parent.clone()).or_default().push(p.clone());
+                if parent.is_empty() {
+                    break;
+                }
+                p = parent;
+            }
+        }
+        // Siblings: the user's order first, then natural order.
+        for (parent, list) in children.iter_mut() {
+            let custom = self.order.get(&order_key(kind, parent));
+            let label = |p: &String| p.rsplit('/').next().unwrap_or(p).to_string();
+            list.sort_by(|a, b| {
+                let pos = |p: &String| custom.and_then(|c| c.iter().position(|n| *n == label(p))).unwrap_or(usize::MAX);
+                pos(a).cmp(&pos(b)).then_with(|| natural_cmp(&label(a), &label(b)))
+            });
+        }
+        self.groups.clear();
+        fn walk(
+            path: &str,
+            depth: usize,
+            children: &std::collections::HashMap<String, Vec<String>>,
+            folders: &mut std::collections::HashMap<String, (Vec<u32>, Vec<u32>)>,
+            out: &mut Vec<Group>,
+        ) -> usize {
+            let at = out.len();
+            let (items, walls) = folders.remove(path).unwrap_or_default();
+            let mut total = items.len() + walls.len();
+            out.push(Group {
+                name: path.to_string(),
+                label: path.rsplit('/').next().unwrap_or(path).to_string(),
+                parent: path.rsplit_once('/').map_or(String::new(), |(a, _)| a.to_string()),
+                depth,
+                items,
+                walls,
+                total: 0,
+            });
+            for c in children.get(path).map(|v| v.as_slice()).unwrap_or(&[]) {
+                total += walk(c, depth + 1, children, folders, out);
+            }
+            out[at].total = total;
+            total
+        }
+        for top in children.get("").cloned().unwrap_or_default() {
+            walk(&top, 0, &children, &mut folders, &mut self.groups);
+        }
+    }
+
+    /// Moves a folder among its siblings and remembers the new order.
+    fn move_group(&mut self, kind: AssetKind, gi: usize, how: Move) {
+        let parent = self.groups[gi].parent.clone();
+        let depth = self.groups[gi].depth;
+        let mut sib: Vec<String> =
+            self.groups.iter().filter(|g| g.depth == depth && g.parent == parent).map(|g| g.label.clone()).collect();
+        let Some(i) = sib.iter().position(|n| *n == self.groups[gi].label) else { return };
+        let key = order_key(kind, &parent);
+        match how {
+            Move::Up if i > 0 => sib.swap(i, i - 1),
+            Move::Down if i + 1 < sib.len() => sib.swap(i, i + 1),
+            Move::Top => {
+                let n = sib.remove(i);
+                sib.insert(0, n);
+            }
+            Move::Bottom => {
+                let n = sib.remove(i);
+                sib.push(n);
+            }
+            Move::Alphabetical => {
+                self.order.remove(&key);
+                self.groups_for = None;
+                return;
+            }
+            _ => return,
+        }
+        // Keep folders hidden by a search in their old places.
+        if let Some(old) = self.order.get(&key) {
+            for n in old {
+                if !sib.contains(n) {
+                    sib.push(n.clone());
+                }
+            }
+        }
+        self.order.insert(key, sib);
+        self.groups_for = None;
     }
 
     fn is_open_group(&self, kind: AssetKind, name: &str) -> bool {
@@ -214,19 +328,33 @@ impl Picker {
                     };
                     ui.add_space(4.0);
                     self.regroup(kind, assets);
-                    let cols = ((ui.available_width() / cell_w).floor() as usize).max(1);
+                    let cols_at = |depth: usize, avail: f32| (((avail - depth as f32 * 18.0) / cell_w).floor() as usize).max(1);
+                    let avail = ui.available_width();
                     // Rows to draw, with their heights.
                     let mut rows: Vec<(Row, f32)> = Vec::new();
+                    // Folders inside a closed folder are hidden.
+                    let mut closed_at: Option<usize> = None;
                     for (gi, g) in self.groups.iter().enumerate() {
-                        rows.push((Row::Header(gi), HEADER_H + 4.0));
-                        if !self.is_open_group(kind, &g.name) {
+                        if let Some(d) = closed_at {
+                            if g.depth > d {
+                                continue;
+                            }
+                            closed_at = None;
+                        }
+                        if g.total == 0 {
                             continue;
                         }
+                        rows.push((Row::Header(gi), HEADER_H + 4.0));
+                        if !self.is_open_group(kind, &g.name) {
+                            closed_at = Some(g.depth);
+                            continue;
+                        }
+                        let cols = cols_at(g.depth, avail);
                         for start in (0..g.items.len()).step_by(cols) {
                             rows.push((Row::Cells { group: gi, walls: false, start }, cell_h));
                         }
                         if !g.walls.is_empty() {
-                            rows.push((Row::Walls, SUB_H + 2.0));
+                            rows.push((Row::Walls(gi), SUB_H + 2.0));
                             for start in (0..g.walls.len()).step_by(cols) {
                                 rows.push((Row::Cells { group: gi, walls: true, start }, cell_h));
                             }
@@ -238,6 +366,7 @@ impl Picker {
                     }
                     let total: f32 = rows.iter().map(|r| r.1).sum();
                     let mut toggle: Option<String> = None;
+                    let mut moving: Option<(usize, Move)> = None;
                     egui::ScrollArea::vertical().id_salt(("picker_scroll", kind == AssetKind::Icon)).auto_shrink([false, false]).show_viewport(
                         ui,
                         |ui, viewport| {
@@ -255,28 +384,66 @@ impl Picker {
                                 match row {
                                     Row::Header(gi) => {
                                         let g = &self.groups[*gi];
-                                        let bar = Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(w, HEADER_H));
+                                        let indent = g.depth as f32 * 18.0;
+                                        let bar = Rect::from_min_size(r.min + vec2(indent, 2.0), vec2(w - indent, HEADER_H));
                                         let resp = ui.interact(bar, Id::unique(("grp", &g.name)), Sense::click());
-                                        let fill = if resp.hovered() { BAR.gamma_multiply(1.25) } else { BAR };
+                                        // Deeper folders get darker bars.
+                                        let base = BAR.gamma_multiply(1.0 - 0.22 * (g.depth.min(3) as f32));
+                                        let fill = if resp.hovered() { base.gamma_multiply(1.3) } else { base };
                                         ui.painter().rect_filled(bar, 2.0, fill);
                                         let open = self.is_open_group(kind, &g.name);
-                                        let n = g.items.len() + g.walls.len();
-                                        let label = format!("{}  {}   ({n})", if open { "−" } else { "+" }, g.name);
-                                        ui.painter().text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), BAR_TEXT);
-                                        if resp.clicked() {
+                                        let label = format!("{}  {}   ({})", if open { "−" } else { "+" }, g.label, g.total);
+                                        let size = if g.depth == 0 { 14.0 } else { 13.0 };
+                                        ui.painter().text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(size), BAR_TEXT);
+                                        // Up / down arrows on hover to reorder; more in the right-click menu.
+                                        let mut arrow_hit = false;
+                                        let click_pos = ui.input(|i| i.pointer.interact_pos());
+                                        for (k, up) in [(0, true), (1, false)] {
+                                            let c = pos2(bar.right() - 16.0 - 24.0 * k as f32, bar.center().y);
+                                            let hit = Rect::from_center_size(c, vec2(22.0, HEADER_H));
+                                            let over = click_pos.is_some_and(|p| hit.contains(p));
+                                            if resp.hovered() {
+                                                let col = if over { Color32::WHITE } else { BAR_TEXT.gamma_multiply(0.8) };
+                                                let (d, s) = (if up { -1.0 } else { 1.0 }, 5.0);
+                                                let pts = vec![c + vec2(-s, -d * s * 0.6), c + vec2(s, -d * s * 0.6), c + vec2(0.0, d * s * 0.8)];
+                                                ui.painter().add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+                                            }
+                                            if resp.clicked() && over {
+                                                moving = Some((*gi, if up { Move::Up } else { Move::Down }));
+                                                arrow_hit = true;
+                                            }
+                                        }
+                                        if resp.clicked() && !arrow_hit {
                                             toggle = Some(g.name.clone());
                                         }
+                                        let resp = resp.on_hover_text_at_pointer("Click to open or close. Arrows or right-click: change the order.");
+                                        resp.context_menu(|ui| {
+                                            for (t, m) in [
+                                                ("Move up", Move::Up),
+                                                ("Move down", Move::Down),
+                                                ("Move to the top", Move::Top),
+                                                ("Move to the bottom", Move::Bottom),
+                                                ("Sort these folders A-Z again", Move::Alphabetical),
+                                            ] {
+                                                if ui.button(t).clicked() {
+                                                    moving = Some((*gi, m));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                     }
-                                    Row::Walls => {
-                                        let bar = Rect::from_min_size(r.min + vec2(0.0, 1.0), vec2(w, SUB_H));
+                                    Row::Walls(gi) => {
+                                        let indent = self.groups[*gi].depth as f32 * 18.0 + 18.0;
+                                        let bar = Rect::from_min_size(r.min + vec2(indent, 1.0), vec2(w - indent, SUB_H));
                                         ui.painter().rect_filled(bar, 2.0, Color32::from_rgba_unmultiplied(112, 96, 52, 70));
                                         ui.painter().text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "Walls", FontId::proportional(13.0), BAR_TEXT);
                                     }
                                     Row::Cells { group, walls, start } => {
                                         let g = &self.groups[*group];
                                         let list = if *walls { &g.walls } else { &g.items };
-                                        for (c, &id) in list.iter().skip(*start).take(cols).enumerate() {
-                                            let cell = Rect::from_min_size(r.min + vec2(c as f32 * cell_w, 0.0), vec2(cell_w, cell_h));
+                                        let indent = g.depth as f32 * 18.0;
+                                        for (c, &id) in list.iter().skip(*start).take(cols_at(g.depth, avail)).enumerate() {
+                                            let cell = Rect::from_min_size(r.min + vec2(indent + c as f32 * cell_w, 0.0), vec2(cell_w, cell_h));
                                             let resp = ui.interact(cell, Id::unique(("cell", id)), Sense::click());
                                             let a = &assets[id as usize];
                                             let img = Rect::from_min_size(cell.min + vec2((cell_w - thumb.x) / 2.0, 2.0), thumb);
@@ -318,6 +485,10 @@ impl Picker {
                     );
                     if let Some(name) = toggle {
                         self.toggle_group(kind, &name);
+                    }
+                    if let Some((gi, how)) = moving {
+                        self.move_group(kind, gi, how);
+                        event = Some(PickerEvent::OrderChanged);
                     }
                 });
                 window_rect = resp.response.rect;

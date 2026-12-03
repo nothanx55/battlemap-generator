@@ -110,6 +110,23 @@ pub struct Output {
     pub hover: Option<(i32, i32, i8)>,
 }
 
+/// How grid lines look.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GridStyle {
+    /// true: engraved lines like Floorplan Generator's (a dark line with a light line beside it).
+    pub beveled: bool,
+    /// Colour and width (in screen pixels) of the simple style.
+    pub color: [u8; 4],
+    pub width: f32,
+}
+
+impl Default for GridStyle {
+    fn default() -> Self {
+        Self { beveled: true, color: [0, 0, 0, 90], width: 1.0 }
+    }
+}
+
 pub const BRUSH_SIZES: [i32; 5] = [1, 2, 3, 5, 9];
 
 pub struct Canvas {
@@ -118,6 +135,7 @@ pub struct Canvas {
     pub elevation_mode: ElevationMode,
     pub set_level: i8,
     pub show_grid: bool,
+    pub grid_style: GridStyle,
     pub snap: bool,
     pub plane: usize,
     pub selected_icon: Option<usize>,
@@ -169,6 +187,7 @@ impl Default for Canvas {
             elevation_mode: ElevationMode::Raise,
             set_level: 1,
             show_grid: true,
+            grid_style: GridStyle::default(),
             snap: false,
             plane: 0,
             selected_icon: None,
@@ -1053,13 +1072,7 @@ impl Canvas {
         self.renderer.draw_floors(painter, &frame);
 
         if self.show_grid && z >= 6.0 {
-            let c = Stroke::new(1.0, Color32::from_black_alpha(if z >= 20.0 { 60 } else { 35 }));
-            for x in x0..=x1 {
-                painter.line_segment([to_screen(x as f32, y0 as f32), to_screen(x as f32, y1 as f32)], c);
-            }
-            for y in y0..=y1 {
-                painter.line_segment([to_screen(x0 as f32, y as f32), to_screen(x1 as f32, y as f32)], c);
-            }
+            self.draw_grid(painter, (x0, x1, y0, y1), &to_screen);
         }
 
         // Icons below walls, walls, then the other icons.
@@ -1089,6 +1102,42 @@ impl Canvas {
         }
 
         painter.rect_stroke(map_rect, 0.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
+    }
+
+    /// Grid lines over the floors.
+    fn draw_grid(&self, painter: &egui::Painter, (x0, x1, y0, y1): (u32, u32, u32, u32), to_screen: &dyn Fn(f32, f32) -> Pos2) {
+        let z = self.zoom;
+        // Fade the grid out when zoomed far out, so it never turns into a grey haze.
+        let fade = ((z - 6.0) / 14.0).clamp(0.0, 1.0);
+        let (top, bottom) = (to_screen(0.0, y0 as f32).y, to_screen(0.0, y1 as f32).y);
+        let (left, right) = (to_screen(x0 as f32, 0.0).x, to_screen(x1 as f32, 0.0).x);
+        if self.grid_style.beveled {
+            // Floorplan Generator's look: a dark line, and a light line just below / right of it,
+            // each one image pixel wide at 64 pixels per square (never thinner than a screen pixel).
+            let px = 1.0 / painter.ctx().pixels_per_point();
+            let w = (z / 64.0).clamp(px, 1.5_f32.max(px));
+            let dark = Color32::from_rgba_unmultiplied(70, 70, 70, (125.0 * fade) as u8);
+            let light = Color32::from_rgba_unmultiplied(185, 185, 185, (110.0 * fade) as u8);
+            for x in x0..=x1 {
+                let sx = to_screen(x as f32, 0.0).x;
+                painter.rect_filled(Rect::from_min_max(pos2(sx - w, top), pos2(sx, bottom)), 0.0, dark);
+                painter.rect_filled(Rect::from_min_max(pos2(sx, top), pos2(sx + w, bottom)), 0.0, light);
+            }
+            for y in y0..=y1 {
+                let sy = to_screen(0.0, y as f32).y;
+                painter.rect_filled(Rect::from_min_max(pos2(left, sy - w), pos2(right, sy)), 0.0, dark);
+                painter.rect_filled(Rect::from_min_max(pos2(left, sy), pos2(right, sy + w)), 0.0, light);
+            }
+        } else {
+            let [r, g, b, a] = self.grid_style.color;
+            let c = Stroke::new(self.grid_style.width, Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * fade) as u8));
+            for x in x0..=x1 {
+                painter.line_segment([to_screen(x as f32, y0 as f32), to_screen(x as f32, y1 as f32)], c);
+            }
+            for y in y0..=y1 {
+                painter.line_segment([to_screen(x0 as f32, y as f32), to_screen(x1 as f32, y as f32)], c);
+            }
+        }
     }
 
     fn icon_corners(&self, ic: &IconInstance, w: f32, h: f32, origin: Pos2, grow: f32) -> [Pos2; 4] {

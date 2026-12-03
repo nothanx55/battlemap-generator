@@ -50,6 +50,10 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Last size each icon was placed at, keyed like `overrides`.
     pub icon_sizes: BTreeMap<String, f32>,
+    /// The user's order of library folders (see `Picker::order`).
+    pub folder_order: BTreeMap<String, Vec<String>>,
+    pub show_grid: bool,
+    pub grid: crate::canvas::GridStyle,
 }
 
 impl Settings {
@@ -86,6 +90,9 @@ impl Default for Settings {
             texture_budget_mb: 768,
             recent: Vec::new(),
             icon_sizes: BTreeMap::new(),
+            folder_order: BTreeMap::new(),
+            show_grid: true,
+            grid: Default::default(),
         }
     }
 }
@@ -252,6 +259,9 @@ impl BattlemapApp {
             renaming_plane: None,
             missing: Default::default(),
         };
+        app.picker.order = app.settings.folder_order.clone();
+        app.canvas.show_grid = app.settings.show_grid;
+        app.canvas.grid_style = app.settings.grid;
         app.rescan();
         if let Some(p) = open {
             app.open_map(p);
@@ -527,6 +537,8 @@ impl BattlemapApp {
                 });
                 section(ui, "Library folders");
                 self.library_settings(ui);
+                section(ui, "Grid");
+                self.grid_settings(ui);
                 section(ui, "Graphics");
                 ui.collapsing("Quality, memory and compatibility", |ui| self.graphics_settings(ui));
                 section(ui, "Help");
@@ -652,7 +664,6 @@ impl BattlemapApp {
             self.icon_tex.budget_bytes = mb * 1024 * 1024 / 2;
             self.settings.save();
         }
-        ui.checkbox(&mut self.canvas.show_grid, "Grid");
         ui.separator();
         let mut gl = crate::opengl_preferred();
         if ui
@@ -664,6 +675,33 @@ impl BattlemapApp {
         }
         if crate::opengl_active() {
             ui.label(egui::RichText::new("Currently running in compatibility mode.").weak());
+        }
+    }
+
+    fn grid_settings(&mut self, ui: &mut egui::Ui) {
+        let before = (self.canvas.show_grid, self.canvas.grid_style);
+        ui.checkbox(&mut self.canvas.show_grid, "Show the grid   Shift+G");
+        let g = &mut self.canvas.grid_style;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut g.beveled, true, "Beveled (Floorplan Generator style)");
+            ui.radio_value(&mut g.beveled, false, "Simple line");
+        });
+        if !g.beveled {
+            ui.horizontal(|ui| {
+                ui.label("Colour");
+                let mut c = Color32::from_rgba_unmultiplied(g.color[0], g.color[1], g.color[2], g.color[3]);
+                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::OnlyBlend).changed() {
+                    g.color = c.to_srgba_unmultiplied();
+                }
+                ui.add_space(12.0);
+                ui.label("Width");
+                ui.add(egui::Slider::new(&mut g.width, 0.5..=4.0).step_by(0.25).suffix(" px"));
+            });
+        }
+        if (self.canvas.show_grid, self.canvas.grid_style) != before {
+            self.settings.show_grid = self.canvas.show_grid;
+            self.settings.grid = self.canvas.grid_style;
+            self.settings.save();
         }
     }
 
@@ -1151,6 +1189,10 @@ impl eframe::App for BattlemapApp {
             let out = self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
             doc.dirty |= out.changed;
             self.hover = out.hover;
+            if self.canvas.show_grid != self.settings.show_grid {
+                self.settings.show_grid = self.canvas.show_grid;
+                self.settings.save();
+            }
             if let Some(id) = out.picked_terrain {
                 self.picked(id);
             }
@@ -1195,6 +1237,10 @@ impl eframe::App for BattlemapApp {
                     self.canvas.paint_level = None;
                     self.picked(id);
                 }
+            }
+            Some(PickerEvent::OrderChanged) => {
+                self.settings.folder_order = self.picker.order.clone();
+                self.settings.save();
             }
             Some(PickerEvent::Changed(id)) => {
                 if let Some(asset) = self.assets.get(id as usize) {
