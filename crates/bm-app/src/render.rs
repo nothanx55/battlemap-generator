@@ -1014,10 +1014,10 @@ impl WallShape {
 const SHADOW_RES: usize = 32;
 /// How far the wall shadow reaches, in squares.
 const SHADOW_REACH: f32 = 0.3;
-const SHADOW_ALPHA: f32 = 150.0;
+const SHADOW_ALPHA: f32 = 120.0;
 /// A narrow, darker shadow right at the foot of the wall.
 const CONTACT_REACH: f32 = 0.07;
-const CONTACT_ALPHA: f32 = 75.0;
+const CONTACT_ALPHA: f32 = 50.0;
 
 /// Soft shadow of the given walls inside `area`: each pixel is as dark as its distance to the
 /// nearest wall says (not the sum of all walls), so joins and corners are not darker.
@@ -1055,7 +1055,7 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
             let s = (d / SHADOW_REACH).min(1.0);
             let k = 1.0 - s * s * (3.0 - 2.0 * s);
             let c = (1.0 - d / CONTACT_REACH).max(0.0);
-            let a = (SHADOW_ALPHA * k * k.sqrt() + CONTACT_ALPHA * c * c).min(235.0) as u8;
+            let a = (SHADOW_ALPHA * k * k.sqrt() + CONTACT_ALPHA * c * c).min(190.0) as u8;
             any |= a > 0;
             Color32::from_black_alpha(a)
         })
