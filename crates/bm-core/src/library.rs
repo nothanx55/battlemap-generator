@@ -154,7 +154,12 @@ pub fn asset_ref(a: &Asset) -> crate::map::AssetRef {
 pub struct AssetIndex {
     by_path: std::collections::HashMap<(AssetKind, String), u32>,
     by_stem: std::collections::HashMap<(AssetKind, String), u32>,
+    /// Lower-case stems in sorted order, for names stored cut short.
+    sorted: Vec<(AssetKind, String, u32)>,
 }
+
+/// Floorplan Generator keeps at most this many characters of an icon's name.
+const CUT_NAME_LEN: usize = 47;
 
 impl AssetIndex {
     pub fn build(assets: &[Asset]) -> Self {
@@ -163,7 +168,9 @@ impl AssetIndex {
             let r = asset_ref(a);
             ix.by_stem.entry((a.kind, r.file_stem().to_lowercase())).or_insert(i as u32);
             ix.by_path.entry((a.kind, r.path.to_lowercase())).or_insert(i as u32);
+            ix.sorted.push((a.kind, r.file_stem().to_lowercase(), i as u32));
         }
+        ix.sorted.sort();
         ix
     }
 
@@ -172,5 +179,15 @@ impl AssetIndex {
             .get(&(kind, r.path.to_lowercase()))
             .or_else(|| self.by_stem.get(&(kind, r.file_stem().to_lowercase())))
             .copied()
+            .or_else(|| self.find_cut_name(kind, &r.file_stem().to_lowercase()))
+    }
+
+    /// A name that was cut short when saved: the first library file whose name starts with it.
+    fn find_cut_name(&self, kind: AssetKind, stem: &str) -> Option<u32> {
+        if stem.chars().count() < CUT_NAME_LEN {
+            return None;
+        }
+        let start = self.sorted.partition_point(|(k, s, _)| (*k, s.as_str()) < (kind, stem));
+        self.sorted[start..].iter().take_while(|(k, s, _)| *k == kind && s.starts_with(stem)).map(|e| e.2).next()
     }
 }

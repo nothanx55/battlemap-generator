@@ -47,12 +47,23 @@ pub struct Picker {
     groups_for: Option<(AssetKind, String, usize)>,
     /// Asset whose settings window is open.
     pub editing: Option<u32>,
+    /// Shown instead of the usual hint, e.g. what is being replaced.
+    note: Option<String>,
 }
 
 impl Picker {
     pub fn show(&mut self, kind: AssetKind) {
         self.open = Some(kind);
         self.focus_search = true;
+        self.note = None;
+    }
+
+    /// Opens the picker to choose a replacement, with the search prefilled.
+    pub fn show_for_replacement(&mut self, kind: AssetKind, note: String, search: String) {
+        self.show(kind);
+        self.note = Some(note);
+        self.search = search;
+        self.groups_for = None;
     }
 
     pub fn close(&mut self) {
@@ -193,11 +204,14 @@ impl Picker {
                             }
                         });
                     });
-                    ui.label(
-                        egui::RichText::new("Click to choose. Right-click for its settings (borders, wall, shadow…).")
-                            .small()
-                            .weak(),
-                    );
+                    match &self.note {
+                        Some(n) => ui.label(egui::RichText::new(n).color(Color32::from_rgb(230, 200, 130))),
+                        None => ui.label(
+                            egui::RichText::new("Click to choose. Right-click for its settings (borders, wall, shadow…).")
+                                .small()
+                                .weak(),
+                        ),
+                    };
                     ui.add_space(4.0);
                     self.regroup(kind, assets);
                     let cols = ((ui.available_width() / cell_w).floor() as usize).max(1);

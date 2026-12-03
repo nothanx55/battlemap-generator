@@ -105,6 +105,8 @@ struct Doc {
     path: Option<PathBuf>,
     dirty: bool,
     history: History,
+    /// Name of the Floorplan Generator map this was imported from (for the first save).
+    imported_from: Option<String>,
 }
 
 /// Something waiting for "discard unsaved changes?".
@@ -143,6 +145,7 @@ pub struct BattlemapApp {
     help_open: bool,
     hide_ui: bool,
     renaming_plane: Option<String>,
+    missing: crate::missing::Missing,
 }
 
 /// The see-through panel style used for everything that floats over the map.
@@ -247,6 +250,7 @@ impl BattlemapApp {
             help_open: false,
             hide_ui: false,
             renaming_plane: None,
+            missing: Default::default(),
         };
         app.rescan();
         if let Some(p) = open {
@@ -319,7 +323,12 @@ impl BattlemapApp {
             Pending::New => self.new_dialog = Some(NewMapDialog { width: 30, height: 20 }),
             Pending::Open(Some(path)) => self.open_map(path),
             Pending::Open(None) => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Battlemap", &["bmap"]).set_title("Open map").pick_file() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Maps", &["bmap", "illf"])
+                    .add_filter("Battlemap", &["bmap"])
+                    .add_filter("Floorplan Generator map", &["illf"])
+                    .set_title("Open or import a map")
+                    .pick_file() {
                     self.open_map(path);
                 }
             }
@@ -330,16 +339,41 @@ impl BattlemapApp {
     }
 
     fn set_doc(&mut self, map: Map, path: Option<PathBuf>) {
-        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200) });
+        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None });
         self.canvas.reset_view();
     }
 
     fn open_map(&mut self, path: PathBuf) {
+        let is_illf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("illf"));
+        if is_illf {
+            // Floorplan Generator map: converted into a new, unsaved map (the original is never changed).
+            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| bm_core::illf::import(&b)) {
+                Ok((map, report)) => {
+                    self.remember(&path);
+                    self.set_doc(map, None);
+                    if let Some(doc) = &mut self.doc {
+                        doc.dirty = true;
+                        doc.imported_from = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+                    }
+                    let mut notes = Vec::new();
+                    if report.diagonal_walls > 0 {
+                        notes.push(format!("{} diagonal wall pieces were left out (diagonal walls are not supported yet).", report.diagonal_walls));
+                    }
+                    if !notes.is_empty() {
+                        self.message = Some(format!("Imported from Floorplan Generator.\n\n{}", notes.join("\n")));
+                    }
+                    self.missing.check_after_open();
+                }
+                Err(e) => self.message = Some(format!("Could not import {}:\n{e}", path.display())),
+            }
+            return;
+        }
         let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Map::from_json(&t));
         match result {
             Ok(map) => {
                 self.remember(&path);
                 self.set_doc(map, Some(path));
+                self.missing.check_after_open();
             }
             Err(e) => self.message = Some(format!("Could not open {}:\n{e}", path.display())),
         }
@@ -361,7 +395,7 @@ impl BattlemapApp {
                 let Some(mut p) = rfd::FileDialog::new()
                     .add_filter("Battlemap", &["bmap"])
                     .set_title("Save map")
-                    .set_file_name("map.bmap")
+                    .set_file_name(format!("{}.bmap", doc.imported_from.as_deref().unwrap_or("map")))
                     .save_file()
                 else {
                     return false;
@@ -453,7 +487,7 @@ impl BattlemapApp {
                     self.menu_open = false;
                     self.request(Pending::New);
                 }
-                if ui.button("Open map…   Ctrl+O").clicked() {
+                if ui.button("Open or import map…   Ctrl+O").on_hover_text("Battlemap maps (.bmap) and Floorplan Generator maps (.illf)").clicked() {
                     self.menu_open = false;
                     self.request(Pending::Open(None));
                 }
@@ -476,6 +510,10 @@ impl BattlemapApp {
                             }
                         }
                     });
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Missing images…")).on_hover_text("Replace images this map uses that are not in your library").clicked() {
+                    self.menu_open = false;
+                    self.missing.open = true;
                 }
                 section(ui, "Edit");
                 let (can_undo, can_redo) = self.doc.as_ref().map_or((false, false), |d| (d.history.can_undo(), d.history.can_redo()));
@@ -875,7 +913,8 @@ impl BattlemapApp {
         if parts.is_empty() && !busy {
             return;
         }
-        egui::Area::new(Id::unique("status_line")).order(Order::Middle).anchor(Align2::LEFT_BOTTOM, vec2(8.0, -8.0)).interactable(false).show(ctx, |ui| {
+        let mut open_missing = false;
+        egui::Area::new(Id::unique("status_line")).order(Order::Middle).anchor(Align2::LEFT_BOTTOM, vec2(8.0, -8.0)).show(ctx, |ui| {
             glass().inner_margin(5).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if busy {
@@ -886,14 +925,23 @@ impl BattlemapApp {
                             ui.label(egui::RichText::new("·").weak());
                         }
                         let rt = egui::RichText::new(t).small();
-                        ui.label(match c {
-                            Some(c) => rt.color(*c),
-                            None => rt,
-                        });
+                        match c {
+                            Some(c) => {
+                                if ui.add(egui::Label::new(rt.color(*c).underline()).sense(egui::Sense::click())).on_hover_text("Show and replace them").clicked() {
+                                    open_missing = true;
+                                }
+                            }
+                            None => {
+                                ui.label(rt);
+                            }
+                        }
                     }
                 });
             });
         });
+        if open_missing {
+            self.missing.open = true;
+        }
     }
 
     fn picked(&mut self, id: u32) {
@@ -938,6 +986,8 @@ impl BattlemapApp {
                 self.picker.close();
             } else if self.help_open {
                 self.help_open = false;
+            } else if self.missing.open {
+                self.missing.open = false;
             } else if self.menu_open {
                 self.menu_open = false;
             } else if modal {
@@ -1037,7 +1087,10 @@ impl BattlemapApp {
         let title = match &self.doc {
             None => "Battlemap Generator".to_string(),
             Some(d) => {
-                let name = d.path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
+                let name = d.path.as_ref().and_then(|p| p.file_name()).map_or_else(
+                    || d.imported_from.as_ref().map_or("Untitled".into(), |n| format!("{n} (imported)")),
+                    |n| n.to_string_lossy().into_owned(),
+                );
                 format!("{}{} - Battlemap Generator", if d.dirty { "*" } else { "" }, name)
             }
         };
@@ -1081,7 +1134,7 @@ impl eframe::App for BattlemapApp {
         if !modal {
             self.shortcuts(&ctx);
         }
-        self.canvas.locked = modal || self.menu_open || self.help_open || self.picker.open.is_some();
+        self.canvas.locked = modal || self.menu_open || self.help_open || self.picker.open.is_some() || self.missing.open;
 
         // The map fills the whole window; everything else floats over it.
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(18))).show(ui, |ui| {
@@ -1130,8 +1183,18 @@ impl eframe::App for BattlemapApp {
         }
         match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex) {
             Some(PickerEvent::Picked(id)) => {
-                self.canvas.paint_level = None;
-                self.picked(id);
+                if let Some((kind, slot)) = self.missing.replacing.take() {
+                    if let (Some(doc), Some(asset)) = (&mut self.doc, self.assets.get(id as usize)) {
+                        if asset.kind == kind {
+                            crate::missing::replace(&mut doc.map, kind, slot, asset, self.missing.size_factor());
+                            doc.dirty = true;
+                            self.canvas.library_changed();
+                        }
+                    }
+                } else {
+                    self.canvas.paint_level = None;
+                    self.picked(id);
+                }
             }
             Some(PickerEvent::Changed(id)) => {
                 if let Some(asset) = self.assets.get(id as usize) {
@@ -1142,6 +1205,34 @@ impl eframe::App for BattlemapApp {
                 }
             }
             None => {}
+        }
+        // Closing the picker without choosing cancels a replacement.
+        if self.missing.replacing.is_some() && self.picker.open.is_none() {
+            self.missing.replacing = None;
+        }
+        self.missing.maybe_open(self.doc.as_ref().map(|d| &d.map), &self.index, self.scan_rx.is_none());
+        if let Some(doc) = &mut self.doc {
+            match self.missing.ui(&ctx, &doc.map, &self.index, framed()) {
+                Some(crate::missing::MissingAction::Replace(kind, _, name)) => {
+                    let hint = crate::missing::search_hint(&name);
+                    self.picker.show_for_replacement(kind, format!("Choose a replacement for \"{name}\"."), hint);
+                }
+                Some(crate::missing::MissingAction::RemoveIcons(slot)) => {
+                    crate::missing::remove_icons(&mut doc.map, slot);
+                    doc.history.clear();
+                    doc.dirty = true;
+                }
+                Some(crate::missing::MissingAction::AddFolder) => {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Floorplan Generator's data folder").pick_folder() {
+                        if !self.settings.roots.iter().any(|r| r.path == path) {
+                            self.settings.roots.push(LibraryRoot { path, kind: RootKind::Terrain });
+                            self.missing.check_after_open();
+                            self.rescan();
+                        }
+                    }
+                }
+                None => {}
+            }
         }
         self.menu_window(&ctx);
         self.help_window(&ctx);
