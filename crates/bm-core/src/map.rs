@@ -17,6 +17,10 @@ pub const MAX_ELEVATION: i8 = 5;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AssetRef {
     pub path: String,
+    /// Floorplan Generator's fingerprint of the file's bytes (imported maps), used to find
+    /// the picture again after it was renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<u32>,
 }
 
 impl AssetRef {
@@ -380,7 +384,7 @@ mod tests {
     use super::*;
 
     fn r(p: &str) -> AssetRef {
-        AssetRef { path: p.into() }
+        AssetRef { path: p.into(), content: None }
     }
 
     #[test]

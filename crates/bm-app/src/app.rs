@@ -1270,6 +1270,18 @@ impl eframe::App for BattlemapApp {
         }
         self.missing.maybe_open(self.doc.as_ref().map(|d| &d.map), &self.index, self.scan_rx.is_none());
         if let Some(doc) = &mut self.doc {
+            if self.missing.open && self.scan_rx.is_none() {
+                let cache = directories::ProjectDirs::from("", "", "BattlemapGenerator")
+                    .map(|d| d.cache_dir().join("fingerprints.json"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("BattlemapGenerator/fingerprints.json"));
+                self.missing.start_search(&doc.map, &self.index, &self.assets, &self.settings.roots, cache);
+            }
+            if self.missing.poll(&mut doc.map, &self.index, &self.assets) {
+                doc.dirty = true;
+                self.canvas.library_changed();
+            }
+        }
+        if let Some(doc) = &mut self.doc {
             match self.missing.ui(&ctx, &doc.map, &self.index, framed()) {
                 Some(crate::missing::MissingAction::Replace(kind, _, name)) => {
                     let hint = crate::missing::search_hint(&name);

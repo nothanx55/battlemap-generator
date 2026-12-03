@@ -176,7 +176,7 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
         } else {
             (format!("unknown terrain {i}"), 0)
         };
-        let s = (map.terrain_index(AssetRef { path }), e);
+        let s = (map.terrain_index(AssetRef { path, content: None }), e);
         slot_of.insert(v, s);
         s
     };
@@ -219,7 +219,8 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
         }
         let flags = u32::from_le_bytes(f[28..32].try_into().unwrap());
         let scale = u16::from_le_bytes([f[18], f[19]]) as f32 / 65536.0;
-        let icon = map.icon_index(AssetRef { path: format!("{name}.png") });
+        let content = u32::from_le_bytes(f[24..28].try_into().unwrap());
+        let icon = map.icon_index(AssetRef { path: format!("{name}.png"), content: (content != 0).then_some(content) });
         // Floorplan Generator turns the picture clockwise by the angle and then mirrors it on
         // screen; we mirror the picture first and then turn it. Mirroring one way only reverses
         // the turn (checked against its own exports).

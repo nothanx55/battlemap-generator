@@ -2,9 +2,14 @@
 //! library, and lets the user pick a replacement for each (or remove missing icons).
 
 use bm_core::assets::AssetKind;
-use bm_core::library::{asset_ref, AssetIndex};
+use bm_core::assets::Asset;
+use bm_core::library::{asset_ref, AssetIndex, LibraryRoot};
 use bm_core::map::Map;
+use crossbeam_channel::Receiver;
 use eframe::egui::{self, vec2, Align2, Color32, RichText};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub struct MissingItem {
     pub kind: AssetKind,
@@ -25,6 +30,18 @@ pub struct Missing {
     pub replacing: Option<(AssetKind, u16)>,
     /// Size multiplier for replacement icons (1 = same size number as before).
     size_factor: f32,
+    /// Looking through the library for renamed icons.
+    search: Option<Search>,
+    /// Fingerprints already looked for, so a search is not repeated.
+    searched: HashSet<u32>,
+    /// Icons found again by the last search.
+    pub found: Option<usize>,
+}
+
+struct Search {
+    rx: Receiver<HashMap<u32, u32>>,
+    done: Arc<AtomicUsize>,
+    total: usize,
 }
 
 pub enum MissingAction {
@@ -39,6 +56,51 @@ impl Missing {
         self.pending_check = true;
         self.open = false;
         self.replacing = None;
+        self.found = None;
+        self.searched.clear();
+    }
+
+    /// Starts looking for missing icons by their content, if the map knows their fingerprints.
+    pub fn start_search(&mut self, map: &Map, index: &AssetIndex, assets: &[Asset], roots: &[LibraryRoot], cache_file: std::path::PathBuf) {
+        if self.search.is_some() {
+            return;
+        }
+        let wanted: HashSet<u32> = list(map, index)
+            .iter()
+            .filter(|i| i.kind == AssetKind::Icon)
+            .filter_map(|i| map.icon_palette.get(i.slot as usize).and_then(|r| r.content))
+            .filter(|c| !self.searched.contains(c))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        self.searched.extend(&wanted);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let done = Arc::new(AtomicUsize::new(0));
+        let total = assets.iter().filter(|a| a.kind == AssetKind::Icon).count();
+        let (assets, roots, d) = (assets.to_vec(), roots.to_vec(), done.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(bm_core::fingerprint::find_icons(&assets, &roots, &wanted, &cache_file, &d));
+        });
+        self.search = Some(Search { rx, done, total });
+    }
+
+    /// Call every frame: when the search is over, points missing icons at the pictures found.
+    /// Returns true when the map changed.
+    pub fn poll(&mut self, map: &mut Map, index: &AssetIndex, assets: &[Asset]) -> bool {
+        let Some(s) = &self.search else { return false };
+        let Ok(found) = s.rx.try_recv() else { return false };
+        self.search = None;
+        let mut n = 0;
+        for it in list(map, index).into_iter().filter(|i| i.kind == AssetKind::Icon) {
+            let content = map.icon_palette.get(it.slot as usize).and_then(|r| r.content);
+            if let Some(asset) = content.and_then(|c| found.get(&c)).and_then(|&id| assets.get(id as usize)) {
+                replace(map, AssetKind::Icon, it.slot, asset, 1.0);
+                n += 1;
+            }
+        }
+        self.found = Some(n);
+        n > 0
     }
 
     /// Call every frame; opens the window when a freshly opened map has missing images.
@@ -85,6 +147,25 @@ impl Missing {
                     if items.len() == 1 { "" } else { "s" },
                     if items.len() == 1 { "is" } else { "are" },
                 ));
+                if let Some(s) = &self.search {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!(
+                            "Looking through your icons for renamed files… {} of {}",
+                            s.done.load(Ordering::Relaxed),
+                            s.total
+                        ));
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                } else if let Some(n) = self.found.filter(|&n| n > 0) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!(
+                        "Found {n} icon{} that had been renamed or moved, and linked {} again.",
+                        if n == 1 { "" } else { "s" },
+                        if n == 1 { "it" } else { "them" }
+                    )).color(Color32::from_rgb(150, 210, 140)));
+                }
                 if items.iter().any(|i| i.folder == bm_core::illf::BUILTIN_FOLDER) {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
