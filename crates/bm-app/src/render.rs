@@ -806,21 +806,23 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     // Vertical pieces first, so horizontal ones cover the corners: always the same order,
     // so nothing flickers.
     pieces.sort_by_key(|p| !p.0);
+    let mut wall_shade = Mesh::default();
+    let segs = detail.segments();
     for &(vertical, t, r) in &pieces {
         mark(&mut used, t);
-        match looks.get(t as usize).copied().flatten() {
+        let look = looks.get(t as usize).copied().flatten();
+        let shape = WallShape::new(plane, vertical, r, look.map_or(4, |l| l.straightness), segs);
+        match look {
             Some(l @ Look { tex: Some(tex), .. }) => {
-                let m = walls.mesh(t, tex);
-                let start = m.vertices.len() as u32;
-                for p in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
-                    // Vertical walls use the texture turned by 90 degrees, so it is never stretched.
-                    let uv = if vertical { pos2(p.y / l.repeat.0, p.x / l.repeat.1) } else { world_uv(&l, p) };
-                    m.vertices.push(Vertex { pos: p, uv, color: Color32::WHITE });
-                }
-                m.indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+                // Vertical walls use the texture turned by 90 degrees, so it is never stretched.
+                let uv = |p: Pos2| if vertical { pos2(p.y / l.repeat.0, p.x / l.repeat.1) } else { world_uv(&l, p) };
+                shape.fill(walls.mesh(t, tex), &uv, WALL_TINT);
             }
-            Some(l) => wall_flat.add_colored_rect(r, l.placeholder),
-            None => wall_flat.add_colored_rect(r, Color32::from_rgb(110, 40, 60)),
+            Some(l) => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), l.placeholder),
+            None => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), Color32::from_rgb(110, 40, 60)),
+        }
+        if detail != Detail::Low {
+            shape.shade_edges(&mut wall_shade);
         }
     }
     // A wall piece order that puts all vertical pieces of every texture first would need one mesh
@@ -829,6 +831,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     base_v.push(flat);
     let mut walls_v = walls.into_vec();
     walls_v.push(wall_flat);
+    walls_v.push(wall_shade);
     Block {
         used: used.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i as u16).collect(),
         base: base_v,
@@ -867,11 +870,154 @@ fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, 
     pieces
 }
 
+/// Walls are drawn a little darker than their picture, so the light middle and the shaded
+/// sides read as a rounded, solid top.
+const WALL_TINT: Color32 = Color32::from_rgb(232, 230, 226);
+/// How far the darkening on a wall's sides reaches in (squares), and how dark it gets.
+const WALL_EDGE_SHADE: f32 = 0.1;
+const WALL_EDGE_ALPHA: f32 = 175.0;
+
+/// Outline of one wall piece: its two long sides follow the wall's line with a slight,
+/// natural wobble (none at all for Straight walls, apart from a hint of texture).
+struct WallShape {
+    vertical: bool,
+    /// Positions along the wall (x for horizontal walls, y for vertical ones).
+    t: Vec<f32>,
+    /// Across the wall: where the first (top / left) and second (bottom / right) side lie.
+    side0: Vec<f32>,
+    side1: Vec<f32>,
+    /// How much each side may be darkened at each point (0 where another wall joins it).
+    mask0: Vec<f32>,
+    mask1: Vec<f32>,
+    /// Whether each end of the piece is a free end (gets its own darkened edge).
+    free_start: bool,
+    free_end: bool,
+}
+
+fn wall_wobble(straightness: u8) -> f32 {
+    match straightness {
+        0 | 1 => 0.04,
+        2 => 0.026,
+        3 => 0.014,
+        _ => 0.0035,
+    }
+}
+
+impl WallShape {
+    fn new(plane: &Plane, vertical: bool, r: Rect, straightness: u8, segs: usize) -> Self {
+        let h = WALL_HALF;
+        let (t0, t1, c) = if vertical { (r.min.y, r.max.y, r.center().x) } else { (r.min.x, r.max.x, r.center().y) };
+        // Pieces that end against another wall reach a little into it, so wobbles never open a gap.
+        let amp = wall_wobble(straightness);
+        let n = ((t1 - t0) * segs as f32).ceil().max(1.0) as usize;
+        let t: Vec<f32> = (0..=n).map(|i| t0 + (t1 - t0) * i as f32 / n as f32).collect();
+        // Noise in map coordinates, so neighbouring pieces of the same wall line up.
+        let line = c.round() as i32 as u32;
+        let seed = hash32(line.wrapping_mul(2).wrapping_add(vertical as u32) ^ 0x3c6e_f372);
+        let wob = |side: u32, t: f32| amp * fractal(seed ^ side.wrapping_mul(0x85eb_ca6b), t * 2.6);
+        let side0: Vec<f32> = t.iter().map(|&t| c - h - wob(1, t)).collect();
+        let side1: Vec<f32> = t.iter().map(|&t| c + h + wob(2, t)).collect();
+        // Where other walls join this one's sides (only horizontal pieces cover joins).
+        let wall = |e: Edge| plane.wall(e) != NONE;
+        let (mut joins0, mut joins1) = (Vec::new(), Vec::new());
+        if !vertical {
+            let y = c.round() as i32;
+            let (xa, xb) = (t0.floor() as i32, t1.ceil() as i32);
+            for x in xa..=xb {
+                if x < 0 || y < 0 {
+                    continue;
+                }
+                let (xu, yu) = (x as u32, y as u32);
+                if yu > 0 && wall(Edge::V { x: xu, y: yu - 1 }) {
+                    joins0.push(x as f32);
+                }
+                if yu < plane.height && wall(Edge::V { x: xu, y: yu }) {
+                    joins1.push(x as f32);
+                }
+            }
+        }
+        let mask = |joins: &[f32]| -> Vec<f32> {
+            t.iter()
+                .map(|&t| joins.iter().fold(1.0f32, |m, &j| m.min(smooth(((t - j).abs() - h) / WALL_EDGE_SHADE))))
+                .collect()
+        };
+        let (mask0, mask1) = (mask(&joins0), mask(&joins1));
+        // Ends that stick out past a grid point are free ends (or the outside of a corner).
+        // Vertical pieces that stop against a horizontal wall end just after a grid point.
+        let (free_start, free_end) = if vertical {
+            (t0.round() - t0 > 1e-3, t1 - t1.round() > 1e-3)
+        } else {
+            ((t0 - t0.round()).abs() > 1e-3, (t1 - t1.round()).abs() > 1e-3)
+        };
+        Self { vertical, t, side0, side1, mask0, mask1, free_start, free_end }
+    }
+
+    fn at(&self, t: f32, across: f32) -> Pos2 {
+        if self.vertical { pos2(across, t) } else { pos2(t, across) }
+    }
+
+    fn fill(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, color: Color32) {
+        let start = m.vertices.len() as u32;
+        for i in 0..self.t.len() {
+            for p in [self.at(self.t[i], self.side0[i]), self.at(self.t[i], self.side1[i])] {
+                m.vertices.push(Vertex { pos: p, uv: uv(p), color });
+            }
+        }
+        for i in 0..self.t.len().saturating_sub(1) as u32 {
+            let a = start + i * 2;
+            m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+        }
+    }
+
+    /// Darkens the wall towards its sides (and free ends), for a rounded, solid look.
+    fn shade_edges(&self, m: &mut Mesh) {
+        let w = WALL_EDGE_SHADE;
+        let dark = |k: f32| Color32::from_black_alpha((WALL_EDGE_ALPHA * k) as u8);
+        for (side, mask, inward) in [(&self.side0, &self.mask0, 1.0f32), (&self.side1, &self.mask1, -1.0f32)] {
+            // Three steps: dark at the edge, easing off towards the middle.
+            for (f0, f1, a0, a1) in [(0.0, 0.2, 1.0, 0.62), (0.2, 0.55, 0.62, 0.26), (0.55, 1.0, 0.26, 0.0)] {
+                let start = m.vertices.len() as u32;
+                for i in 0..self.t.len() {
+                    let p0 = self.at(self.t[i], side[i] + inward * w * f0);
+                    let p1 = self.at(self.t[i], side[i] + inward * w * f1);
+                    m.vertices.push(Vertex { pos: p0, uv: WHITE_UV, color: dark(a0 * mask[i]) });
+                    m.vertices.push(Vertex { pos: p1, uv: WHITE_UV, color: dark(a1 * mask[i]) });
+                }
+                for i in 0..self.t.len().saturating_sub(1) as u32 {
+                    let a = start + i * 2;
+                    m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+                }
+            }
+        }
+        // Free ends: a short darkened cap.
+        let last = self.t.len() - 1;
+        for (free, i, dir) in [(self.free_start, 0usize, 1.0f32), (self.free_end, last, -1.0f32)] {
+            if !free {
+                continue;
+            }
+            let t = self.t[i];
+            let (s0, s1) = (self.side0[i], self.side1[i]);
+            let start = m.vertices.len() as u32;
+            for (dt, a) in [(0.0, 1.0), (w * 0.2, 0.62), (w * 0.55, 0.26), (w, 0.0)] {
+                m.vertices.push(Vertex { pos: self.at(t + dir * dt, s0), uv: WHITE_UV, color: dark(a) });
+                m.vertices.push(Vertex { pos: self.at(t + dir * dt, s1), uv: WHITE_UV, color: dark(a) });
+            }
+            for k in 0..3u32 {
+                let a = start + k * 2;
+                m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+            }
+        }
+    }
+}
+
 /// Shadow pixels per square.
-const SHADOW_RES: usize = 16;
+const SHADOW_RES: usize = 32;
 /// How far the wall shadow reaches, in squares.
-const SHADOW_REACH: f32 = 0.26;
+const SHADOW_REACH: f32 = 0.3;
 const SHADOW_ALPHA: f32 = 150.0;
+/// A narrow, darker shadow right at the foot of the wall.
+const CONTACT_REACH: f32 = 0.07;
+const CONTACT_ALPHA: f32 = 75.0;
 
 /// Soft shadow of the given walls inside `area`: each pixel is as dark as its distance to the
 /// nearest wall says (not the sum of all walls), so joins and corners are not darker.
@@ -908,7 +1054,8 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
         .map(|&d| {
             let s = (d / SHADOW_REACH).min(1.0);
             let k = 1.0 - s * s * (3.0 - 2.0 * s);
-            let a = (SHADOW_ALPHA * k * k.sqrt()) as u8;
+            let c = (1.0 - d / CONTACT_REACH).max(0.0);
+            let a = (SHADOW_ALPHA * k * k.sqrt() + CONTACT_ALPHA * c * c).min(235.0) as u8;
             any |= a > 0;
             Color32::from_black_alpha(a)
         })
