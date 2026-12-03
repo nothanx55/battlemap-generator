@@ -7,7 +7,7 @@
 //! maps fast even on weak hardware.
 
 use bm_core::map::{Edge, Plane, NONE};
-use eframe::egui::{epaint::Vertex, epaint::WHITE_UV, pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2};
+use eframe::egui::{epaint::Vertex, ColorImage, Context, TextureHandle, TextureOptions, epaint::WHITE_UV, pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
@@ -81,7 +81,9 @@ struct Block {
     base: Vec<Mesh>,
     over: Vec<Mesh>,
     shade: Mesh,
-    wall_shade: Mesh,
+    /// Shadow of the edge walls: the area it covers and its picture (uploaded when first drawn).
+    wall_shadow: Option<(Rect, ColorImage)>,
+    wall_shadow_tex: Option<TextureHandle>,
     walls: Vec<Mesh>,
 }
 
@@ -134,6 +136,7 @@ impl MapRenderer {
     /// Makes sure the visible blocks are built and current. `looks[t]` describes terrain t.
     pub fn prepare(
         &mut self,
+        ctx: &Context,
         plane_index: usize,
         plane: &Plane,
         looks: &[Option<Look>],
@@ -160,6 +163,11 @@ impl MapRenderer {
                     block.key = key;
                     block.built = true;
                     block.looks_sig = looks_sig(&block.used, looks);
+                }
+                if block.wall_shadow_tex.is_none() {
+                    if let Some((_, img)) = &block.wall_shadow {
+                        block.wall_shadow_tex = Some(ctx.load_texture(format!("wall-shadow-{bx}-{by}"), img.clone(), TextureOptions::LINEAR));
+                    }
                 }
                 block.last_frame = self.frame;
                 keys.push(id);
@@ -191,7 +199,11 @@ impl MapRenderer {
     pub fn draw_walls(&self, painter: &Painter, f: &Frame) {
         for k in &f.keys {
             if let Some(b) = self.blocks.get(k) {
-                emit(painter, &b.wall_shade, f);
+                if let (Some((area, _)), Some(tex)) = (&b.wall_shadow, &b.wall_shadow_tex) {
+                    let mut m = Mesh::with_texture(tex.id());
+                    m.add_rect_with_uv(*area, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    emit(painter, &m, f);
+                }
             }
         }
         for k in &f.keys {
@@ -392,6 +404,48 @@ fn flat_uv(_: Pos2) -> Pos2 {
     WHITE_UV
 }
 
+/// A rounded corner: at a grid point where one square differs from the other three, that
+/// square's corner is cut off by a curve (a fillet) and given to the other three.
+struct Corner {
+    /// Grid point.
+    p: Pos2,
+    /// Direction from the point into the cut square (each -1 or 1).
+    dir: Vec2,
+    cut: Side,
+    rest: Side,
+    radius: f32,
+}
+
+fn corner_at(plane: &Plane, looks: &[Option<Look>], x: u32, y: u32, detail: Detail) -> Option<Corner> {
+    if detail == Detail::Low || x == 0 || y == 0 || x >= plane.width || y >= plane.height {
+        return None;
+    }
+    // Floors stay straight along edge walls.
+    if [Edge::V { x, y: y - 1 }, Edge::V { x, y }, Edge::H { x: x - 1, y }, Edge::H { x, y }].iter().any(|&e| plane.wall(e) != NONE) {
+        return None;
+    }
+    let cells = [(x - 1, y - 1, -1.0, -1.0), (x, y - 1, 1.0, -1.0), (x - 1, y, -1.0, 1.0), (x, y, 1.0, 1.0)];
+    let sides: Vec<Side> = cells.iter().map(|&(cx, cy, _, _)| Side::of(plane, looks, cx, cy)).collect();
+    for i in 0..4 {
+        let others: Vec<&Side> = (0..4).filter(|&j| j != i).map(|j| &sides[j]).collect();
+        let same = others.iter().all(|o| !differs(o, others[0]));
+        if same && differs(&sides[i], others[0]) {
+            let amp = border_amp(&sides[i], others[0]);
+            if amp == 0.0 {
+                return None;
+            }
+            return Some(Corner {
+                p: pos2(x as f32, y as f32),
+                dir: vec2(cells[i].2, cells[i].3),
+                cut: sides[i],
+                rest: *others[0],
+                radius: 0.14 + amp * 1.3,
+            });
+        }
+    }
+    None
+}
+
 fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: Detail) -> Block {
     let (x0, y0) = (bx * CHUNK, by * CHUNK);
     let (x1, y1) = ((x0 + CHUNK).min(plane.width), (y0 + CHUNK).min(plane.height));
@@ -467,12 +521,17 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     differs(&na, &nb) && (namp - amp).abs() < 1e-4
                 };
                 let (keep_start, keep_end) = (continues(-1), continues(1));
+                // Rounded corners take over the last bit of the edge.
+                let (end_x, end_y) = if vertical { (x, y + 1) } else { (x + 1, y) };
+                let trim_s = if amp > 0.0 { corner_at(plane, looks, x, y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
+                let trim_e = if amp > 0.0 { corner_at(plane, looks, end_x, end_y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
                 let (line, t0) = if vertical { (x, y) } else { (y, x) };
+                let (ta, tb) = (t0 as f32 + trim_s, t0 as f32 + 1.0 - trim_e);
                 let seed = hash32(line.wrapping_mul(2).wrapping_add(vertical as u32) ^ 0xa5a5_1234);
                 let n = if vertical { vec2(1.0, 0.0) } else { vec2(0.0, 1.0) };
                 let pts: Vec<Pos2> = (0..=segs)
                     .map(|i| {
-                        let t = t0 as f32 + i as f32 / segs as f32;
+                        let t = ta + (tb - ta) * i as f32 / segs as f32;
                         if vertical { pos2(x as f32, t) } else { pos2(t, y as f32) }
                     })
                     .collect();
@@ -481,10 +540,10 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                         if amp == 0.0 {
                             return 0.0;
                         }
-                        let u = i as f32 / segs as f32;
-                        let ts = if keep_start { 1.0 } else { smooth(u / 0.45) };
-                        let te = if keep_end { 1.0 } else { smooth((1.0 - u) / 0.45) };
-                        amp * fractal(seed, t0 as f32 + u) * ts.min(te)
+                        let t = ta + (tb - ta) * i as f32 / segs as f32;
+                        let ts = if keep_start { 1.0 } else { smooth((t - ta) / 0.4) };
+                        let te = if keep_end { 1.0 } else { smooth((tb - t) / 0.4) };
+                        amp * fractal(seed, t) * ts.min(te)
                     })
                     .collect();
                 let zero = vec![0.0; o.len()];
@@ -494,9 +553,6 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     let fw = feather(a.look.map_or(1, |l| l.fuzziness).max(b.look.map_or(1, |l| l.fuzziness)));
                     for (side, sign) in [(&a, 1.0f32), (&b, -1.0f32)] {
                         let Some(l @ Look { tex: Some(tex), .. }) = side.look else { continue };
-                        if l.wall {
-                            continue;
-                        }
                         let reach: Vec<f32> = o.iter().map(|v| (v * sign).max(0.0) * sign).collect();
                         let edge: Vec<f32> = reach.iter().map(|r| r + fw * sign).collect();
                         let solid = vec![Color32::WHITE; o.len()];
@@ -537,40 +593,107 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         }
     }
 
-    // Edge walls.
-    let mut walls = Layers::default();
-    let mut wall_flat = Mesh::default();
-    let mut wall_shade = Mesh::default();
-    let h = WALL_HALF;
-    let wall = |e: Edge| -> bool { plane.wall(e) != NONE };
-    let last_x = (x1 == plane.width) as u32;
-    let last_y = (y1 == plane.height) as u32;
-    let mut pieces: Vec<(bool, u16, Rect)> = Vec::new();
-    for y in y0..y1 + last_y {
-        for x in x0..x1 + last_x {
-            // Horizontal: runs through corners (extends over them).
-            let t = plane.wall(Edge::H { x, y });
-            if t != NONE && x < plane.width {
-                let left = if x > 0 && wall(Edge::H { x: x - 1, y }) { 0.0 } else { h };
-                let right = if wall(Edge::H { x: x + 1, y }) { 0.0 } else { h };
-                pieces.push((false, t, Rect::from_min_max(pos2(x as f32 - left, y as f32 - h), pos2(x as f32 + 1.0 + right, y as f32 + h))));
+    // Rounded corners.
+    let arc_segs = (segs / 2).max(4);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let Some(c) = corner_at(plane, looks, x, y, detail) else { continue };
+            let r = c.radius;
+            let centre = c.p + c.dir * r;
+            // From the centre, the curve faces the grid point: angles between -dir.x and -dir.y.
+            let a0 = (0.0f32).atan2(-c.dir.x);
+            let mut a1 = (-c.dir.y).atan2(0.0);
+            if (a1 - a0).abs() > std::f32::consts::PI {
+                a1 += if a1 < a0 { std::f32::consts::TAU } else { -std::f32::consts::TAU };
             }
-            // Vertical: stops against horizontal walls at corners.
-            let t = plane.wall(Edge::V { x, y });
-            if t != NONE && y < plane.height {
-                let touches_h = |px: u32, py: u32| wall(Edge::H { x: px, y: py }) || (px > 0 && wall(Edge::H { x: px - 1, y: py }));
-                let top = if y > 0 && wall(Edge::V { x, y: y - 1 }) { 0.0 } else if touches_h(x, y) { -h } else { h };
-                let bottom = if wall(Edge::V { x, y: y + 1 }) { 0.0 } else if touches_h(x, y + 1) { -h } else { h };
-                pieces.push((true, t, Rect::from_min_max(pos2(x as f32 - h, y as f32 - top), pos2(x as f32 + h, y as f32 + 1.0 + bottom))));
+            let amp = border_amp(&c.cut, &c.rest);
+            let seed = hash32(x.wrapping_mul(7919) ^ y.wrapping_mul(104_729) ^ 0x51ed);
+            let dirs: Vec<Vec2> = (0..=arc_segs).map(|k| {
+                let a = a0 + (a1 - a0) * k as f32 / arc_segs as f32;
+                vec2(a.cos(), a.sin())
+            }).collect();
+            let rho: Vec<f32> = (0..=arc_segs).map(|k| {
+                let s = k as f32 / arc_segs as f32;
+                r + amp * 0.6 * fractal(seed, s * 2.5) * (std::f32::consts::PI * s).sin()
+            }).collect();
+            let arc: Vec<Pos2> = (0..=arc_segs).map(|k| centre + dirs[k] * rho[k]).collect();
+            mark(&mut used, c.cut.t);
+            mark(&mut used, c.rest.t);
+            // The rest's terrain fills the cut-off corner, fading softly into the cut square.
+            if c.cut.t != c.rest.t {
+                if let Some(l @ Look { tex: Some(tex), .. }) = c.rest.look {
+                    let fw = feather(c.cut.look.map_or(1, |l| l.fuzziness).max(l.fuzziness));
+                    let m = over.mesh(c.rest.t, tex);
+                    let start = m.vertices.len() as u32;
+                    m.vertices.push(Vertex { pos: c.p, uv: world_uv(&l, c.p), color: Color32::WHITE });
+                    for p in &arc {
+                        m.vertices.push(Vertex { pos: *p, uv: world_uv(&l, *p), color: Color32::WHITE });
+                    }
+                    for k in 0..arc_segs as u32 {
+                        m.indices.extend_from_slice(&[start, start + 1 + k, start + 2 + k]);
+                    }
+                    let inner: Vec<Pos2> = (0..=arc_segs).map(|k| centre + dirs[k] * (rho[k] - fw).max(0.0)).collect();
+                    let s2 = m.vertices.len() as u32;
+                    for k in 0..=arc_segs {
+                        m.vertices.push(Vertex { pos: arc[k], uv: world_uv(&l, arc[k]), color: Color32::WHITE });
+                        m.vertices.push(Vertex { pos: inner[k], uv: world_uv(&l, inner[k]), color: Color32::TRANSPARENT });
+                    }
+                    for k in 0..arc_segs as u32 {
+                        let a = s2 + k * 2;
+                        m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+                    }
+                }
+            }
+            // Shadow along the curve, on the lower side.
+            if c.cut.height != c.rest.height {
+                let cut_high = c.cut.height > c.rest.height;
+                let high = if cut_high { &c.cut } else { &c.rest };
+                if !high.look.is_some_and(|l| l.casts_no_shadow) {
+                    let diff = (c.cut.height - c.rest.height).abs().clamp(1, 4) as f32;
+                    let width = 0.14 + 0.06 * diff;
+                    let dark = (0.42 + 0.08 * diff).min(0.7);
+                    // Away from the centre = towards the rest (lower when the cut square is high).
+                    let sign = if cut_high { 1.0 } else { -1.0 };
+                    let at = |k: usize, d: f32| centre + dirs[k] * (rho[k] + sign * d).max(0.0);
+                    let c0 = Color32::from_black_alpha((dark * 255.0) as u8);
+                    let c1 = Color32::from_black_alpha((dark * 0.45 * 255.0) as u8);
+                    for (d0, d1, col0, col1) in [(0.0, width * 0.35, c0, c1), (width * 0.35, width, c1, Color32::TRANSPARENT)] {
+                        let s0 = shade.vertices.len() as u32;
+                        for k in 0..=arc_segs {
+                            shade.vertices.push(Vertex { pos: at(k, d0), uv: WHITE_UV, color: col0 });
+                            shade.vertices.push(Vertex { pos: at(k, d1), uv: WHITE_UV, color: col1 });
+                        }
+                        for k in 0..arc_segs as u32 {
+                            let a = s0 + k * 2;
+                            shade.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+                        }
+                    }
+                }
             }
         }
     }
+
+    // Edge walls.
+    let mut walls = Layers::default();
+    let mut wall_flat = Mesh::default();
+    let last_x = (x1 == plane.width) as u32;
+    let last_y = (y1 == plane.height) as u32;
+    let mut pieces = wall_pieces(plane, x0, x1 + last_x, y0, y1 + last_y);
+    // One shadow for all walls together (including those just outside the block), so it is
+    // equally strong everywhere, also where wall pieces meet.
+    let near = wall_pieces(
+        plane,
+        x0.saturating_sub(1),
+        (x1 + 2).min(plane.width + 1),
+        y0.saturating_sub(1),
+        (y1 + 2).min(plane.height + 1),
+    );
+    let wall_shadow = wall_shadow_image(&near, Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32)));
     // Vertical pieces first, so horizontal ones cover the corners: always the same order,
     // so nothing flickers.
     pieces.sort_by_key(|p| !p.0);
     for &(vertical, t, r) in &pieces {
         mark(&mut used, t);
-        ring_shadow(&mut wall_shade, r, 0.18, 150);
         match looks.get(t as usize).copied().flatten() {
             Some(l @ Look { tex: Some(tex), .. }) => {
                 let m = walls.mesh(t, tex);
@@ -597,26 +720,85 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         base: base_v,
         over: over.into_vec(),
         shade,
-        wall_shade,
+        wall_shadow,
         walls: walls_v,
         ..Default::default()
     }
 }
 
-/// A soft shadow around a rectangle: dark at the rectangle, fading out over `width`.
-fn ring_shadow(m: &mut Mesh, r: Rect, width: f32, alpha: u8) {
-    let o = r.expand(width);
-    let inner = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
-    let outer = [o.left_top(), o.right_top(), o.right_bottom(), o.left_bottom()];
-    let start = m.vertices.len() as u32;
-    for p in inner {
-        m.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: Color32::from_black_alpha(alpha) });
+/// The rectangles of the edge walls on the grid lines in `xa..xb` x `ya..yb`.
+fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, u16, Rect)> {
+    let h = WALL_HALF;
+    let wall = |e: Edge| -> bool { plane.wall(e) != NONE };
+    let mut pieces: Vec<(bool, u16, Rect)> = Vec::new();
+    for y in ya..yb {
+        for x in xa..xb {
+            // Horizontal: runs through corners (extends over them).
+            let t = plane.wall(Edge::H { x, y });
+            if t != NONE && x < plane.width {
+                let left = if x > 0 && wall(Edge::H { x: x - 1, y }) { 0.0 } else { h };
+                let right = if wall(Edge::H { x: x + 1, y }) { 0.0 } else { h };
+                pieces.push((false, t, Rect::from_min_max(pos2(x as f32 - left, y as f32 - h), pos2(x as f32 + 1.0 + right, y as f32 + h))));
+            }
+            // Vertical: stops against horizontal walls at corners.
+            let t = plane.wall(Edge::V { x, y });
+            if t != NONE && y < plane.height {
+                let touches_h = |px: u32, py: u32| wall(Edge::H { x: px, y: py }) || (px > 0 && wall(Edge::H { x: px - 1, y: py }));
+                let top = if y > 0 && wall(Edge::V { x, y: y - 1 }) { 0.0 } else if touches_h(x, y) { -h } else { h };
+                let bottom = if wall(Edge::V { x, y: y + 1 }) { 0.0 } else if touches_h(x, y + 1) { -h } else { h };
+                pieces.push((true, t, Rect::from_min_max(pos2(x as f32 - h, y as f32 - top), pos2(x as f32 + h, y as f32 + 1.0 + bottom))));
+            }
+        }
     }
-    for p in outer {
-        m.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: Color32::TRANSPARENT });
-    }
-    for i in 0..4u32 {
-        let j = (i + 1) % 4;
-        m.indices.extend_from_slice(&[start + i, start + j, start + 4 + j, start + i, start + 4 + j, start + 4 + i]);
-    }
+    pieces
 }
+
+/// Shadow pixels per square.
+const SHADOW_RES: usize = 16;
+/// How far the wall shadow reaches, in squares.
+const SHADOW_REACH: f32 = 0.26;
+const SHADOW_ALPHA: f32 = 150.0;
+
+/// Soft shadow of the given walls inside `area`: each pixel is as dark as its distance to the
+/// nearest wall says (not the sum of all walls), so joins and corners are not darker.
+fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, ColorImage)> {
+    if pieces.is_empty() || area.width() <= 0.0 || area.height() <= 0.0 {
+        return None;
+    }
+    let (w, h) = ((area.width() as usize) * SHADOW_RES, (area.height() as usize) * SHADOW_RES);
+    let mut dist = vec![f32::MAX; w * h];
+    let px = 1.0 / SHADOW_RES as f32;
+    for &(_, _, r) in pieces {
+        let reach = r.expand(SHADOW_REACH);
+        let ix0 = (((reach.min.x - area.min.x) / px).floor().max(0.0) as usize).min(w);
+        let ix1 = (((reach.max.x - area.min.x) / px).ceil().max(0.0) as usize).min(w);
+        let iy0 = (((reach.min.y - area.min.y) / px).floor().max(0.0) as usize).min(h);
+        let iy1 = (((reach.max.y - area.min.y) / px).ceil().max(0.0) as usize).min(h);
+        for iy in iy0..iy1 {
+            let py = area.min.y + (iy as f32 + 0.5) * px;
+            let dy = (r.min.y - py).max(py - r.max.y).max(0.0);
+            for ix in ix0..ix1 {
+                let pxx = area.min.x + (ix as f32 + 0.5) * px;
+                let dx = (r.min.x - pxx).max(pxx - r.max.x).max(0.0);
+                let d = (dx * dx + dy * dy).sqrt();
+                let cell = &mut dist[iy * w + ix];
+                if d < *cell {
+                    *cell = d;
+                }
+            }
+        }
+    }
+    let mut any = false;
+    let pixels: Vec<Color32> = dist
+        .iter()
+        .map(|&d| {
+            let s = (d / SHADOW_REACH).min(1.0);
+            let k = 1.0 - s * s * (3.0 - 2.0 * s);
+            let a = (SHADOW_ALPHA * k * k.sqrt()) as u8;
+            any |= a > 0;
+            Color32::from_black_alpha(a)
+        })
+        .collect();
+    any.then(|| (area, ColorImage::new([w, h], pixels)))
+}
+

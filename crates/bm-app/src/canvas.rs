@@ -965,7 +965,7 @@ impl Canvas {
                 *slot = Some(self.look(t, env));
             }
         }
-        let frame = self.renderer.prepare(self.plane, plane, &looks, range, Detail::for_zoom(z), origin, z);
+        let frame = self.renderer.prepare(painter.ctx(), self.plane, plane, &looks, range, Detail::for_zoom(z), origin, z);
         self.renderer.draw_floors(painter, &frame);
 
         if self.show_grid && z >= 6.0 {
