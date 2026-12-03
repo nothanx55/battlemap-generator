@@ -114,6 +114,8 @@ struct Doc {
     history: History,
     /// Name of the Floorplan Generator map this was imported from (for the first save).
     imported_from: Option<String>,
+    /// Made by the generator and not changed since (a new one may replace it without asking).
+    generated: bool,
 }
 
 /// Something waiting for "discard unsaved changes?".
@@ -121,6 +123,7 @@ struct Doc {
 enum Pending {
     New,
     Open(Option<PathBuf>),
+    Generate(u64),
     Quit,
 }
 
@@ -155,6 +158,7 @@ pub struct BattlemapApp {
     missing: crate::missing::Missing,
     export_opts: crate::export::ExportOptions,
     export_job: Option<crate::export::ExportJob>,
+    generator: Option<crate::generate::GenerateDialog>,
 }
 
 /// The see-through panel style used for everything that floats over the map.
@@ -262,6 +266,7 @@ impl BattlemapApp {
             missing: Default::default(),
             export_opts: Default::default(),
             export_job: None,
+            generator: None,
         };
         app.picker.order = app.settings.folder_order.clone();
         app.canvas.show_grid = app.settings.show_grid;
@@ -338,26 +343,61 @@ impl BattlemapApp {
             Pending::Open(Some(path)) => self.open_map(path),
             Pending::Open(None) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Maps", &["bmap", "illf"])
+                    .add_filter("Maps and schemes", &["bmap", "illf", "doer", "bmscheme"])
                     .add_filter("Battlemap", &["bmap"])
                     .add_filter("Floorplan Generator map", &["illf"])
+                    .add_filter("Scheme (for generating maps)", &["bmscheme", "doer"])
                     .set_title("Open or import a map")
                     .pick_file() {
                     self.open_map(path);
                 }
             }
+            Pending::Generate(seed) => self.generate(seed),
             Pending::Quit => {
                 self.quit_confirmed = true;
             }
         }
     }
 
+    /// Makes a new map from the open scheme.
+    fn generate(&mut self, seed: u64) {
+        let Some(g) = &self.generator else { return };
+        match bm_core::scheme::generate(&g.scheme, seed) {
+            Ok((map, _report)) => {
+                let name = format!("{} {seed}", g.name);
+                self.set_doc(map, None);
+                if let Some(doc) = &mut self.doc {
+                    doc.dirty = true;
+                    doc.generated = true;
+                    doc.imported_from = Some(name);
+                }
+                self.missing.check_after_open();
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
+
     fn set_doc(&mut self, map: Map, path: Option<PathBuf>) {
-        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None });
+        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false });
         self.canvas.reset_view();
     }
 
     fn open_map(&mut self, path: PathBuf) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "doer" || ext == "bmscheme" {
+            let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
+                if ext == "doer" { bm_core::scheme::import_doer(&b) } else { bm_core::scheme::Scheme::from_json(&String::from_utf8_lossy(&b)) }
+            });
+            match result {
+                Ok(scheme) => {
+                    self.remember(&path);
+                    let name = path.file_stem().map_or("Scheme".into(), |s| s.to_string_lossy().replace('_', " "));
+                    self.generator = Some(crate::generate::GenerateDialog::new(scheme, name));
+                }
+                Err(e) => self.message = Some(format!("Could not open the scheme {}:\n{e}", path.display())),
+            }
+            return;
+        }
         let is_illf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("illf"));
         if is_illf {
             // Floorplan Generator map: converted into a new, unsaved map (the original is never changed).
@@ -504,6 +544,16 @@ impl BattlemapApp {
                 if ui.button("Open or import map…   Ctrl+O").on_hover_text("Battlemap maps (.bmap) and Floorplan Generator maps (.illf)").clicked() {
                     self.menu_open = false;
                     self.request(Pending::Open(None));
+                }
+                if ui.button("Generate from a scheme…").on_hover_text("Make new maps from a scheme (.bmscheme, or Floorplan Generator's .doer)").clicked() {
+                    self.menu_open = false;
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Scheme", &["bmscheme", "doer"])
+                        .set_title("Choose a scheme")
+                        .pick_file()
+                    {
+                        self.open_map(path);
+                    }
                 }
                 if ui.add_enabled(has_doc, egui::Button::new("Save   Ctrl+S")).clicked() {
                     self.menu_open = false;
@@ -1200,6 +1250,9 @@ impl eframe::App for BattlemapApp {
             };
             let out = self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
             doc.dirty |= out.changed;
+            if out.changed {
+                doc.generated = false;
+            }
             self.hover = out.hover;
             if self.canvas.show_grid != self.settings.show_grid {
                 self.settings.show_grid = self.canvas.show_grid;
@@ -1338,6 +1391,20 @@ impl eframe::App for BattlemapApp {
                         self.export_job = Some(job);
                     }
                     Err(e) => self.message = Some(e),
+                }
+            }
+        }
+        if let Some(g) = &mut self.generator {
+            let mut open = true;
+            let go = g.ui(&ctx, framed(), &mut open);
+            if !open {
+                self.generator = None;
+            }
+            if let Some(seed) = go {
+                if self.doc.as_ref().is_some_and(|d| d.generated) {
+                    self.generate(seed);
+                } else {
+                    self.request(Pending::Generate(seed));
                 }
             }
         }

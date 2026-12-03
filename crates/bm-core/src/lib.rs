@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod library;
+pub mod scheme;
 pub mod map;
 pub mod thumbs;
 pub mod fingerprint;

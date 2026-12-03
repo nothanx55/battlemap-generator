@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod app;
 mod canvas;
 mod export;
+mod generate;
 mod missing;
 mod render;
 mod textures;

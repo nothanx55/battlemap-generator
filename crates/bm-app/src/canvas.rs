@@ -509,7 +509,7 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100,
                         };
                         self.draw_icon(&painter, env, Some(id), &ghost, origin, 0.6);
                     }
@@ -945,7 +945,7 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100,
                 });
                 out.placed = Some((id, scale));
                 out.changed = true;

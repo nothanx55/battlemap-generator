@@ -55,6 +55,18 @@ pub struct IconInstance {
     /// (within its group: below or above walls).
     #[serde(default)]
     pub layer: i8,
+    /// Chance, in percent, that the icon appears when its room is used by the generator
+    /// (rooms of schemes only; always 100 on ordinary maps).
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub chance: u8,
+}
+
+fn hundred() -> u8 {
+    100
+}
+
+fn is_hundred(v: &u8) -> bool {
+    *v == 100
 }
 
 fn yes() -> bool {
@@ -435,7 +447,7 @@ mod tests {
         let mut p = Plane::new("p", 10, 10, NONE);
         p.icons.push(IconInstance {
             icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
-            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100,
         });
         // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
         let size = |_| (4.0, 1.0);

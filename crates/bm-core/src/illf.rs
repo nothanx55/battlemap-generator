@@ -16,7 +16,7 @@
 use crate::map::{AssetRef, Edge, IconInstance, Map, Plane, NONE};
 
 /// Floorplan Generator's built-in terrains, in its internal order.
-const BUILTIN: [&str; 79] = [
+pub(crate) const BUILTIN: [&str; 79] = [
     "mapgrass", "mapshadeland", "mapsavanna", "mapsand", "mapwaste", "mapash", "mapsnow", "mapwater", "mapdeep",
     "mapblacksea", "mapwater", "mapfrozen", "mapcave", "maplava", "mapstone", "mapmarble", "mapchess", "mapcloud",
     "mapflames", "mapvoid", "mapsewer", "mapmurky", "mapstonewall3", "mapwoodfloor", "mapearth", "mapwoodwall",
@@ -33,10 +33,10 @@ const BUILTIN: [&str; 79] = [
 /// Folder name used in references to built-in terrains.
 pub const BUILTIN_FOLDER: &str = "Floorplan Generator built-in";
 
-const FLAG_OVER_WALLS: u32 = 1;
-const FLAG_NO_SHADOW: u32 = 2;
-const FLAG_MIRROR_X: u32 = 8;
-const FLAG_MIRROR_Y: u32 = 16;
+pub(crate) const FLAG_OVER_WALLS: u32 = 1;
+pub(crate) const FLAG_NO_SHADOW: u32 = 2;
+pub(crate) const FLAG_MIRROR_X: u32 = 8;
+pub(crate) const FLAG_MIRROR_Y: u32 = 16;
 
 /// What could not be carried over, for telling the user.
 #[derive(Debug, Default, Clone)]
@@ -45,38 +45,38 @@ pub struct ImportReport {
     pub markers: usize,
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-    o: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) o: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn need(&self, n: usize) -> Result<(), String> {
+    pub(crate) fn need(&self, n: usize) -> Result<(), String> {
         if self.o + n > self.b.len() {
             Err(format!("the file ends early (at byte {})", self.o))
         } else {
             Ok(())
         }
     }
-    fn u16(&mut self) -> Result<u16, String> {
+    pub(crate) fn u16(&mut self) -> Result<u16, String> {
         self.need(2)?;
         let v = u16::from_le_bytes([self.b[self.o], self.b[self.o + 1]]);
         self.o += 2;
         Ok(v)
     }
-    fn i32(&mut self) -> Result<i32, String> {
+    pub(crate) fn i32(&mut self) -> Result<i32, String> {
         self.need(4)?;
         let v = i32::from_le_bytes(self.b[self.o..self.o + 4].try_into().unwrap());
         self.o += 4;
         Ok(v)
     }
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
         self.need(n)?;
         let s = &self.b[self.o..self.o + n];
         self.o += n;
         Ok(s)
     }
-    fn text(&mut self) -> Result<String, String> {
+    pub(crate) fn text(&mut self) -> Result<String, String> {
         let end = self.b[self.o..].iter().position(|&c| c == 0x4F).ok_or("a name is not terminated")?;
         let s: String = self.b[self.o..self.o + end].iter().map(|&c| (c ^ 0x4F) as char).collect();
         self.o += end + 1;
@@ -84,7 +84,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn fixed(b: &[u8]) -> f32 {
+pub(crate) fn fixed(b: &[u8]) -> f32 {
     let mut v = [0u8; 8];
     v[..6].copy_from_slice(&b[..6]);
     if b[5] & 0x80 != 0 {
@@ -102,7 +102,7 @@ struct Cell {
 
 /// The part of a stored texture path after its "terrain" folder, with forward slashes:
 /// "C:\...\illfloor\terrain/(A) Floors/Stone__3.png" -> "(A) Floors/Stone__3.png".
-fn terrain_rel(path: &str) -> String {
+pub(crate) fn terrain_rel(path: &str) -> String {
     let p = path.replace('\\', "/");
     let lower = p.to_lowercase();
     match lower.rfind("/terrain/") {
@@ -243,6 +243,7 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
                 above_walls: flags & FLAG_OVER_WALLS != 0,
                 glow: flags & FLAG_NO_SHADOW == 0,
                 layer: 0,
+                chance: 100,
             });
         }
     }
