@@ -331,20 +331,26 @@ fn feather(fuzziness: u8) -> f32 {
     }
 }
 
-/// Brightness for a height: higher ground a little lighter, lower ground darker (premultiplied).
+/// Brightness change per level of height (lower ground darker, higher ground brighter).
+const HEIGHT_STEP: f32 = 0.08;
+
+/// Darkening of lower ground: a black overlay (premultiplied), the same as multiplying the
+/// colours, so they stay just as saturated.
 fn tint_of(e: i32) -> [f32; 4] {
-    if e > 0 {
-        let a = (e * 8) as f32;
-        [a, a, a, a]
-    } else {
-        [0.0, 0.0, 0.0, (-e * 18) as f32]
-    }
+    [0.0, 0.0, 0.0, (-e).max(0) as f32 * HEIGHT_STEP * 255.0]
+}
+
+/// Brightening of higher ground: the floor's own picture added on top at this strength
+/// (additive), which brightens it without washing it out.
+fn lift_of(e: i32) -> [f32; 4] {
+    let k = e.max(0) as f32 * HEIGHT_STEP * 255.0;
+    [k, k, k, 0.0]
 }
 
 /// Height tint of one square. It is constant inside the square and fades into the neighbours'
 /// tint over a short distance at the borders, so it never shows a hard, straight grid edge (the
 /// rough cliff shadow marks the edge instead).
-fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh) {
+fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> [f32; 4], uv: &dyn Fn(Pos2) -> Pos2) {
     let e = |dx: i32, dy: i32| -> i32 {
         let (nx, ny) = (x as i32 + dx, y as i32 + dy);
         if plane.contains(nx, ny) { plane.elevation_at(nx as u32, ny as u32) as i32 } else { plane.elevation_at(x, y) as i32 }
@@ -381,7 +387,7 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh) {
             if sy != 0 { cells.push((0, sy)); }
             if sx != 0 && sy != 0 { cells.push((sx, sy)); }
             let pos = pos2(x as f32 + fx, y as f32 + fy);
-            m.vertices.push(Vertex { pos, uv: WHITE_UV, color: avg(&cells) });
+            m.vertices.push(Vertex { pos, uv: uv(pos), color: avg(&cells) });
         }
     }
     for j in 0..3u32 {
@@ -397,8 +403,8 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh) {
 /// short distance, so the edge reads as a soft cliff instead of a drawn line.
 fn cliff_profile(diff: i32) -> Vec<(f32, Color32)> {
     let d = diff.abs().clamp(1, 8) as f32;
-    let width = 0.16 + 0.07 * d;
-    let dark = (0.26 + 0.06 * d).min(0.62);
+    let width = 0.18 + 0.075 * d;
+    let dark = (0.32 + 0.07 * d).min(0.72);
     let a = |k: f32| Color32::from_black_alpha((dark * k * 255.0) as u8);
     vec![(-0.07, Color32::TRANSPARENT), (-0.012, Color32::from_white_alpha(14)), (-0.011, a(0.0)), (0.035, a(0.9)), (width * 0.4, a(0.5)), (width, a(0.0))]
 }
@@ -548,6 +554,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     let mut flat = Mesh::default();
     let mut over = Layers::default();
     let mut shade = Mesh::default();
+    let mut lift = Layers::default();
 
     // Plain squares.
     for y in y0..y1 {
@@ -566,7 +573,12 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 Some(l) => flat.add_colored_rect(r, l.placeholder),
                 None => flat.add_colored_rect(r, Color32::from_rgb(110, 40, 60)),
             }
-            height_tint(plane, x, y, &mut shade);
+            height_tint(plane, x, y, &mut shade, tint_of, &|_| WHITE_UV);
+            if let Some(l @ Look { tex: Some(tex), .. }) = s.look {
+                if plane.elevation_at(x, y) > 0 || detail != Detail::Low {
+                    height_tint(plane, x, y, lift.mesh(s.t, tex), lift_of, &|p| world_uv(&l, p));
+                }
+            }
         }
     }
 
@@ -835,7 +847,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     Block {
         used: used.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i as u16).collect(),
         base: base_v,
-        over: over.into_vec(),
+        over: { let mut v = over.into_vec(); v.extend(lift.into_vec()); v },
         shade,
         wall_shadow,
         walls: walls_v,
