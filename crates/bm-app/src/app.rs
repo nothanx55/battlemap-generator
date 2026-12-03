@@ -1,5 +1,6 @@
 //! Main window.
 
+use crate::generate::SchemeAction;
 use crate::canvas::{Canvas, Env, Tool, BRUSH_SIZES};
 use crate::picker::{Picker, PickerEvent, BAR_TEXT, EDGE};
 use crate::textures::TextureCache;
@@ -116,6 +117,8 @@ struct Doc {
     imported_from: Option<String>,
     /// Made by the generator and not changed since (a new one may replace it without asking).
     generated: bool,
+    /// The scheme room shown for editing (index in the open scheme).
+    room: Option<usize>,
 }
 
 /// Something waiting for "discard unsaved changes?".
@@ -124,6 +127,7 @@ enum Pending {
     New,
     Open(Option<PathBuf>),
     Generate(u64),
+    EditRoom(usize),
     Quit,
 }
 
@@ -324,8 +328,9 @@ impl BattlemapApp {
 
     // ------------------------------------------------------------------ files
 
+    /// The open map has unsaved changes (rooms of a scheme count as part of the scheme).
     fn dirty(&self) -> bool {
-        self.doc.as_ref().is_some_and(|d| d.dirty)
+        self.doc.as_ref().is_some_and(|d| d.dirty && d.room.is_none())
     }
 
     /// Runs an action, first asking about unsaved changes if needed.
@@ -353,14 +358,104 @@ impl BattlemapApp {
                 }
             }
             Pending::Generate(seed) => self.generate(seed),
+            Pending::EditRoom(i) => self.edit_room(i),
             Pending::Quit => {
                 self.quit_confirmed = true;
             }
         }
     }
 
+    /// Copies the room being edited back into the scheme.
+    fn store_room(&mut self) {
+        let (Some(doc), Some(g)) = (&mut self.doc, &mut self.generator) else { return };
+        let Some(i) = doc.room else { return };
+        if let Some(r) = g.scheme.rooms.get_mut(i) {
+            r.map = doc.map.clone();
+            if let Some(m) = &self.canvas.markers {
+                r.markers = m.clone();
+            }
+            if doc.dirty {
+                g.dirty = true;
+                doc.dirty = false;
+            }
+        }
+    }
+
+    /// Stores the room being edited (if any) and closes it.
+    fn leave_room(&mut self) {
+        self.store_room();
+        if self.doc.as_ref().is_some_and(|d| d.room.is_some()) {
+            self.doc = None;
+            self.canvas.reset_view();
+        }
+        self.canvas.markers = None;
+        if let Some(g) = &mut self.generator {
+            g.editing = None;
+        }
+    }
+
+    /// Opens a scheme room on the map for editing.
+    fn edit_room(&mut self, i: usize) {
+        self.leave_room();
+        let Some(g) = &mut self.generator else { return };
+        let Some(r) = g.scheme.rooms.get(i) else { return };
+        let (map, markers, name) = (r.map.clone(), r.markers.clone(), r.name.clone());
+        g.editing = Some(i);
+        self.set_doc(map, None);
+        if let Some(doc) = &mut self.doc {
+            doc.room = Some(i);
+            doc.imported_from = Some(name);
+        }
+        self.canvas.markers = Some(markers);
+        self.canvas.tool = Tool::Markers;
+        self.missing.check_after_open();
+    }
+
+    fn scheme_dirty(&self) -> bool {
+        self.generator.as_ref().is_some_and(|g| g.dirty) || self.doc.as_ref().is_some_and(|d| d.room.is_some() && d.dirty)
+    }
+
+    /// Saves the open scheme (as .bmscheme). Returns false if cancelled or failed.
+    fn save_scheme(&mut self, save_as: bool) -> bool {
+        self.store_room();
+        let Some(g) = &mut self.generator else { return true };
+        let path = match (&g.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let Some(mut p) = rfd::FileDialog::new()
+                    .add_filter("Scheme", &["bmscheme"])
+                    .set_title("Save scheme")
+                    .set_file_name(format!("{}.bmscheme", g.name))
+                    .save_file()
+                else {
+                    return false;
+                };
+                if p.extension().is_none() {
+                    p.set_extension("bmscheme");
+                }
+                p
+            }
+        };
+        match write_safely(&path, g.scheme.to_json().as_bytes()) {
+            Ok(()) => {
+                g.path = Some(path.clone());
+                g.dirty = false;
+                if let Some(n) = path.file_stem() {
+                    g.name = n.to_string_lossy().replace('_', " ");
+                }
+                self.remember(&path);
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("Could not save {}:\n{e}", path.display()));
+                false
+            }
+        }
+    }
+
     /// Makes a new map from the open scheme.
     fn generate(&mut self, seed: u64) {
+        self.leave_room();
         let Some(g) = &self.generator else { return };
         match bm_core::scheme::generate(&g.scheme, seed) {
             Ok((map, _report)) => {
@@ -378,7 +473,7 @@ impl BattlemapApp {
     }
 
     fn set_doc(&mut self, map: Map, path: Option<PathBuf>) {
-        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false });
+        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false, room: None });
         self.canvas.reset_view();
     }
 
@@ -392,7 +487,9 @@ impl BattlemapApp {
                 Ok(scheme) => {
                     self.remember(&path);
                     let name = path.file_stem().map_or("Scheme".into(), |s| s.to_string_lossy().replace('_', " "));
-                    self.generator = Some(crate::generate::GenerateDialog::new(scheme, name));
+                    let saved_at = (ext == "bmscheme").then(|| path.clone());
+                    self.leave_room();
+                    self.generator = Some(crate::generate::GenerateDialog::new(scheme, name, saved_at));
                 }
                 Err(e) => self.message = Some(format!("Could not open the scheme {}:\n{e}", path.display())),
             }
@@ -442,6 +539,9 @@ impl BattlemapApp {
 
     /// Saves the map; asks for a file name if it has none (or `save_as`).
     fn save(&mut self, save_as: bool) -> bool {
+        if self.doc.as_ref().is_some_and(|d| d.room.is_some()) {
+            return self.save_scheme(save_as);
+        }
         let Some(doc) = &self.doc else { return false };
         let path = match (&doc.path, save_as) {
             (Some(p), false) => p.clone(),
@@ -905,7 +1005,13 @@ impl BattlemapApp {
                     self.menu_open = true;
                 }
                 ui.add_space(4.0);
+                if self.canvas.tool == Tool::Markers && self.canvas.markers.is_none() {
+                    self.canvas.tool = Tool::Floor;
+                }
                 for (t, name, key) in Tool::ALL {
+                    if t == Tool::Markers && self.canvas.markers.is_none() {
+                        continue;
+                    }
                     if wide(ui, format!("{name}   {key}"), self.canvas.tool == t).clicked() {
                         if t == Tool::Icon && self.active_icon.is_none() {
                             self.picker.show(bm_core::assets::AssetKind::Icon);
@@ -1148,11 +1254,20 @@ impl BattlemapApp {
         }
         if let Some(p) = self.confirm.clone() {
             egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-                ui.label("This map has changes that are not saved.");
+                let quitting = matches!(p, Pending::Quit);
+                ui.label(if quitting && self.scheme_dirty() && !self.dirty() {
+                    "The scheme has changes that are not saved."
+                } else if quitting && self.scheme_dirty() {
+                    "The map and the scheme have changes that are not saved."
+                } else {
+                    "This map has changes that are not saved."
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
                         self.confirm = None;
-                        if self.save(false) {
+                        let map_ok = !self.dirty() || self.save(false);
+                        let scheme_ok = !quitting || !self.scheme_dirty() || self.save_scheme(false);
+                        if map_ok && scheme_ok {
                             self.run(p.clone());
                         }
                     }
@@ -1160,6 +1275,11 @@ impl BattlemapApp {
                         self.confirm = None;
                         if let Some(d) = &mut self.doc {
                             d.dirty = false;
+                        }
+                        if quitting {
+                            if let Some(g) = &mut self.generator {
+                                g.dirty = false;
+                            }
                         }
                         self.run(p.clone());
                     }
@@ -1218,7 +1338,7 @@ impl eframe::App for BattlemapApp {
         self.icon_tex.begin_frame(&ctx);
 
         // Closing the window with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && self.dirty() && !self.quit_confirmed {
+        if ctx.input(|i| i.viewport().close_requested()) && (self.dirty() || self.scheme_dirty()) && !self.quit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Pending::Quit);
         }
@@ -1394,19 +1514,30 @@ impl eframe::App for BattlemapApp {
                 }
             }
         }
-        if let Some(g) = &mut self.generator {
-            let mut open = true;
-            let go = g.ui(&ctx, framed(), &mut open);
-            if !open {
-                self.generator = None;
-            }
-            if let Some(seed) = go {
+        let action = self.generator.as_mut().and_then(|g| g.ui(&ctx, framed()));
+        match action {
+            Some(SchemeAction::Generate(seed)) => {
                 if self.doc.as_ref().is_some_and(|d| d.generated) {
                     self.generate(seed);
                 } else {
                     self.request(Pending::Generate(seed));
                 }
             }
+            Some(SchemeAction::Edit(i)) => self.request(Pending::EditRoom(i)),
+            Some(SchemeAction::DoneEditing) => self.leave_room(),
+            Some(SchemeAction::Save { save_as }) => {
+                self.save_scheme(save_as);
+            }
+            Some(SchemeAction::Close) => {
+                if let Some(d) = &mut self.doc {
+                    if d.room.is_some() {
+                        d.dirty = false;
+                    }
+                }
+                self.leave_room();
+                self.generator = None;
+            }
+            None => {}
         }
         self.menu_window(&ctx);
         self.help_window(&ctx);

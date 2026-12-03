@@ -5,6 +5,7 @@ use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
 use bm_core::map::{Edge, History, IconInstance, Map, MAX_ELEVATION, MIN_ELEVATION, NONE};
+use bm_core::scheme::{Marker, MarkerKind};
 use eframe::egui::{
     self, epaint::Vertex, pos2, vec2, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureId,
     Vec2,
@@ -20,11 +21,13 @@ pub enum Tool {
     Wall,
     Elevation,
     Icon,
+    /// Keys, priority keys and blocked squares of a scheme room.
+    Markers,
 }
 
 impl Tool {
     /// Tool, name, shortcut key.
-    pub const ALL: [(Tool, &'static str, &'static str); 7] = [
+    pub const ALL: [(Tool, &'static str, &'static str); 8] = [
         (Tool::Select, "Select", "V"),
         (Tool::Floor, "Paint", "B"),
         (Tool::Fill, "Bucket fill", "F"),
@@ -32,6 +35,7 @@ impl Tool {
         (Tool::Wall, "Walls", "E"),
         (Tool::Elevation, "Elevation", "H"),
         (Tool::Icon, "Put icon", "I"),
+        (Tool::Markers, "Room markers", "K"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -73,6 +77,12 @@ impl Tool {
                 "< >: under / over walls · U / O: under / over all icons",
                 "Shift+S: shadow · G: snap",
                 "Delete: remove icon under cursor · I: choose icon",
+            ],
+            Tool::Markers => &[
+                "Click or drag: put the chosen marker on squares",
+                "Right click or drag: remove markers",
+                "Keys: where this room may be attached (same number)",
+                "Blocked: nothing else may be placed there",
             ],
         }
     }
@@ -155,6 +165,10 @@ pub struct Canvas {
     pub locked: bool,
     /// Set while exporting: no input, no cursor preview, no selection outline.
     pub exporting: bool,
+    /// Markers of the scheme room being edited (None when editing an ordinary map).
+    pub markers: Option<Vec<Marker>>,
+    pub marker_kind: MarkerKind,
+    pub marker_number: u32,
     ctrl_held: bool,
     shift_held: bool,
     zoom: f32,
@@ -204,6 +218,9 @@ impl Default for Canvas {
             rotate_step: 15.0,
             locked: false,
             exporting: false,
+            markers: None,
+            marker_kind: MarkerKind::Key,
+            marker_number: 1,
             ctrl_held: false,
             shift_held: false,
             zoom: 32.0,
@@ -369,6 +386,22 @@ impl Canvas {
         if matches!(self.tool, Tool::Icon | Tool::Select) {
             ui.checkbox(&mut self.snap, "Snap to half squares (G)");
         }
+        if self.tool == Tool::Markers {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.marker_kind, MarkerKind::Key, "Key");
+                ui.selectable_value(&mut self.marker_kind, MarkerKind::PriorityKey, "Priority key")
+                    .on_hover_text("In a Foundation: a socket that is filled before all others (for special buildings)");
+                ui.selectable_value(&mut self.marker_kind, MarkerKind::Blocked, "Blocked");
+            });
+            if self.marker_kind != MarkerKind::Blocked {
+                ui.horizontal(|ui| {
+                    ui.label("Number");
+                    ui.add(egui::DragValue::new(&mut self.marker_number).range(1..=99));
+                })
+                .response
+                .on_hover_text("A room's key only fits a Foundation socket with the same number");
+            }
+        }
     }
 
     /// Settings of the selected icon on the map. Returns true if something changed.
@@ -403,6 +436,14 @@ impl Canvas {
             changed |= ui.selectable_value(&mut ic.layer, 1, "Over all icons").changed();
         });
         changed |= ui.checkbox(&mut ic.glow, "Dark glow around it").changed();
+        if self.markers.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Chance to appear");
+                changed |= ui.add(egui::Slider::new(&mut ic.chance, 0..=100).suffix("%")).changed();
+            })
+            .response
+            .on_hover_text("When the generator uses this room");
+        }
         let (mut front, mut back, mut delete) = (false, false, false);
         ui.horizontal(|ui| {
             front = ui.button("To front").clicked();
@@ -513,6 +554,9 @@ impl Canvas {
                         };
                         self.draw_icon(&painter, env, Some(id), &ghost, origin, 0.6);
                     }
+                }
+                Tool::Markers => {
+                    painter.rect_stroke(cell(cx, cy), 0.0, outline, egui::StrokeKind::Inside);
                 }
                 Tool::Select => {}
             }
@@ -638,6 +682,7 @@ impl Canvas {
                     (Key::E, Tool::Wall),
                     (Key::W, Tool::Wall),
                     (Key::H, Tool::Elevation),
+                    (Key::K, Tool::Markers),
                 ] {
                     if plain && i.key_pressed(k) {
                         tool = Some(t);
@@ -672,7 +717,7 @@ impl Canvas {
                     down: (ctrl || plain) && i.key_pressed(Key::Minus),
                 }
             });
-            if let Some(t) = k.tool {
+            if let Some(t) = k.tool.filter(|&t| t != Tool::Markers || self.markers.is_some()) {
                 self.tool = t;
             }
             if let Some(b) = k.brush {
@@ -785,6 +830,28 @@ impl Canvas {
             )
         });
         let pos = latest.map(|p| ((p - origin) / self.zoom).to_pos2());
+
+        // Room markers: put or remove while a button is held.
+        if self.tool == Tool::Markers {
+            if let (Some(ms), Some(p)) = (&mut self.markers, pos) {
+                let plane = &map.planes[pi];
+                let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+                if !self.locked && resp.hovered() && !(space && !typing) && plane.contains(x, y) && (p_down || s_down || p_pressed || s_pressed) {
+                    let (x, y) = (x as u32, y as u32);
+                    let before = ms.len();
+                    let old: Vec<Marker> = ms.iter().filter(|m| m.x == x && m.y == y).copied().collect();
+                    ms.retain(|m| m.x != x || m.y != y);
+                    let put = p_down || p_pressed;
+                    if put {
+                        let number = if self.marker_kind == MarkerKind::Blocked { 0 } else { self.marker_number };
+                        ms.push(Marker { x, y, kind: self.marker_kind, number });
+                    }
+                    let same = old.len() == 1 && put && old[0] == *ms.last().unwrap();
+                    out.changed |= !(same || (before == ms.len() && old.is_empty()));
+                }
+            }
+            return;
+        }
 
         // Start a new action.
         if self.stroke.is_none() && !self.locked && resp.hovered() && !(space && !typing) && (p_pressed || s_pressed) {
@@ -950,6 +1017,7 @@ impl Canvas {
                 out.placed = Some((id, scale));
                 out.changed = true;
             }
+            Tool::Markers => {}
             Tool::Select => {
                 if !primary {
                     return;
@@ -1027,7 +1095,7 @@ impl Canvas {
                     }
                 }
             }
-            Tool::Rect | Tool::Fill | Tool::Icon => {}
+            Tool::Rect | Tool::Fill | Tool::Icon | Tool::Markers => {}
         }
     }
 
@@ -1116,6 +1184,10 @@ impl Canvas {
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, Color32::from_rgb(90, 200, 255))));
         }
 
+        if let Some(ms) = self.markers.as_ref().filter(|_| !self.exporting) {
+            draw_markers(painter, ms, &to_screen, z);
+        }
+
         painter.rect_stroke(map_rect, 0.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
     }
 
@@ -1198,5 +1270,32 @@ impl Canvas {
             }
         }
         painter.add(quad(1.0, Color32::from_white_alpha((alpha * 255.0) as u8)));
+    }
+}
+
+/// Keys, priority keys and blocked squares of a scheme room, drawn over the map.
+fn draw_markers(painter: &egui::Painter, markers: &[Marker], to_screen: &dyn Fn(f32, f32) -> Pos2, z: f32) {
+    for m in markers {
+        let r = Rect::from_min_max(to_screen(m.x as f32, m.y as f32), to_screen(m.x as f32 + 1.0, m.y as f32 + 1.0));
+        match m.kind {
+            MarkerKind::Blocked => {
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(200, 40, 40, 70));
+                if z >= 10.0 {
+                    let s = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 90, 90, 200));
+                    let d = r.shrink(r.width() * 0.3);
+                    painter.line_segment([d.left_top(), d.right_bottom()], s);
+                    painter.line_segment([d.right_top(), d.left_bottom()], s);
+                }
+            }
+            MarkerKind::Key | MarkerKind::PriorityKey => {
+                let priority = m.kind == MarkerKind::PriorityKey;
+                let fill = if priority { Color32::from_rgb(240, 130, 40) } else { Color32::from_rgb(235, 200, 70) };
+                painter.circle(r.center(), (r.width() * 0.38).max(3.0), fill, Stroke::new(1.5, Color32::BLACK));
+                if z >= 14.0 {
+                    let text = if priority { format!("!{}", m.number) } else { m.number.to_string() };
+                    painter.text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional((r.width() * 0.42).clamp(8.0, 22.0)), Color32::BLACK);
+                }
+            }
+        }
     }
 }

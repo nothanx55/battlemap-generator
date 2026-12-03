@@ -567,6 +567,7 @@ mod tests {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             if e.path().extension().is_some_and(|x| x == "doer") {
                 let s = import_doer(&std::fs::read(e.path()).unwrap()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
+                assert_eq!(Scheme::from_json(&s.to_json()).unwrap(), s, "saving and loading keeps the scheme");
                 let (_, rep) = generate(&s, 1).unwrap();
                 println!("{}: {} rooms, placed {} on {} sockets", e.path().display(), s.rooms.len(), rep.placed, rep.sockets);
                 assert!(rep.placed > 0);
