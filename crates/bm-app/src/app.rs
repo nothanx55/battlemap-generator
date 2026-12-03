@@ -29,7 +29,7 @@ impl Quality {
     fn max_side(self) -> u32 {
         match self {
             Quality::Low => 256,
-            Quality::Balanced => 1024,
+            Quality::Balanced => 2048,
             Quality::High => 16384,
         }
     }
@@ -48,6 +48,8 @@ pub struct Settings {
     /// Graphics memory for map textures, in megabytes (split between terrain and icons).
     pub texture_budget_mb: usize,
     pub recent: Vec<PathBuf>,
+    /// Last size each icon was placed at, keyed like `overrides`.
+    pub icon_sizes: BTreeMap<String, f32>,
 }
 
 impl Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             quality: Quality::Balanced,
             texture_budget_mb: 768,
             recent: Vec::new(),
+            icon_sizes: BTreeMap::new(),
         }
     }
 }
@@ -161,7 +164,17 @@ fn framed() -> egui::Frame {
 }
 
 fn apply_style(ctx: &egui::Context) {
+    // Always dark, whatever Windows' light/dark setting is.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut v = egui::Visuals::dark();
+    // Readable text on the see-through panels.
+    v.override_text_color = None;
+    v.weak_text_color = Some(Color32::from_gray(165));
+    v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(215);
+    v.widgets.inactive.fg_stroke.color = Color32::from_gray(225);
+    v.widgets.hovered.fg_stroke.color = Color32::WHITE;
+    v.widgets.active.fg_stroke.color = Color32::WHITE;
+    v.selection.stroke.color = Color32::WHITE;
     v.window_fill = Color32::from_rgba_unmultiplied(14, 14, 16, 238);
     v.window_stroke = Stroke::new(2.0, EDGE);
     v.panel_fill = Color32::from_rgb(14, 14, 16);
@@ -170,6 +183,11 @@ fn apply_style(ctx: &egui::Context) {
     v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(70, 66, 60, 220);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(78, 72, 140);
     ctx.set_visuals(v);
+    ctx.all_styles_mut(|st| {
+        if let Some(f) = st.text_styles.get_mut(&egui::TextStyle::Small) {
+            f.size = 11.5;
+        }
+    });
 }
 
 fn override_key(roots: &[LibraryRoot], a: &Asset) -> String {
@@ -203,6 +221,7 @@ impl BattlemapApp {
         let side = settings.quality.max_side();
         let mut terrain_tex = TextureCache::new("terrain", 2, budget / 2, side);
         terrain_tex.repeat = true;
+        terrain_tex.levels = true;
         let icon_tex = TextureCache::new("icon", workers.min(3), budget / 2, side);
         settings.save();
         let mut app = Self {
@@ -505,17 +524,18 @@ impl BattlemapApp {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_width(560.0);
                 let groups: [(&str, &[(&str, &str)]); 4] = [
                     ("Choosing", &[
                         ("T", "choose terrain"),
                         ("I", "choose icon"),
-                        ("Right click", "pick the terrain or icon under the cursor"),
-                        ("Ctrl + right click", "pick up a placed icon and move it"),
+                        ("Right click", "pick the terrain (with its height) or icon under the cursor"),
+                        ("Ctrl + right click", "cut a placed icon, ready to place it again"),
+                        ("Shift + right click", "select a placed icon to edit or move it"),
                     ]),
                     ("Tools", &[
                         ("B / F / R", "paint / bucket fill / rectangle"),
-                        ("E", "walls (right drag removes, D deletes the wall under the cursor)"),
+                        ("E", "walls"),
+                        ("D", "delete the wall under the cursor"),
                         ("H", "elevation brush"),
                         ("V", "select and move icons"),
                         ("1-5,  [ ]", "brush size"),
@@ -526,31 +546,42 @@ impl BattlemapApp {
                         ("Alt+wheel", "resize"),
                         ("M / Shift+M", "mirror / flip"),
                         ("< / >", "under / over walls"),
+                        ("U / O", "under / over all other icons"),
                         ("Shift+S", "shadow on / off"),
                         ("G", "snap to half squares"),
                         ("Delete", "remove the icon under the cursor"),
                     ]),
                     ("View and files", &[
                         ("Wheel", "zoom"),
-                        ("Middle drag, Space+drag", "move the map"),
+                        ("Middle drag", "move the map (or Space + drag)"),
                         ("Shift+G", "grid on / off"),
                         ("F11", "hide / show the interface"),
-                        ("Esc", "menu (or close what is open)"),
-                        ("Ctrl+S / Ctrl+O / Ctrl+N", "save / open / new"),
+                        ("Esc", "menu, or close what is open"),
+                        ("Ctrl+S / O / N", "save / open / new"),
                         ("Ctrl+Z / Ctrl+Y", "undo / redo"),
                     ]),
                 ];
-                ui.columns(2, |cols| {
-                    for (gi, (title, keys)) in groups.iter().enumerate() {
-                        let ui = &mut cols[gi % 2];
-                        section(ui, title);
-                        egui::Grid::new(("keys", gi)).num_columns(2).spacing(vec2(10.0, 3.0)).show(ui, |ui| {
-                            for (k, d) in keys.iter() {
-                                ui.label(egui::RichText::new(*k).color(BAR_TEXT));
-                                ui.label(*d);
-                                ui.end_row();
+                let col_w = 390.0;
+                let key_w = 130.0;
+                ui.horizontal_top(|ui| {
+                    for half in [&groups[..2], &groups[2..]] {
+                        ui.allocate_ui_with_layout(vec2(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_width(col_w);
+                            for (title, keys) in half {
+                                section(ui, title);
+                                for (k, d) in keys.iter() {
+                                    ui.horizontal_top(|ui| {
+                                        ui.allocate_ui_with_layout(vec2(key_w, 18.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                            ui.set_width(key_w);
+                                            ui.label(egui::RichText::new(*k).color(BAR_TEXT));
+                                        });
+                                        ui.add(egui::Label::new(egui::RichText::new(*d).color(Color32::from_gray(215))).wrap());
+                                    });
+                                }
+                                ui.add_space(6.0);
                             }
                         });
+                        ui.add_space(14.0);
                     }
                 });
             });
@@ -673,6 +704,9 @@ impl BattlemapApp {
                     });
                 }
                 self.canvas.tool_options(ui);
+                if matches!(tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Wall) {
+                    self.terrain_look_ui(ui);
+                }
                 if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_icon.is_some()) {
                     ui.separator();
                     if self.canvas.selection_ui(ui, &mut doc.map, &mut doc.history) {
@@ -680,13 +714,49 @@ impl BattlemapApp {
                     }
                 }
                 ui.add_space(4.0);
-                let hint = |t: &str| egui::RichText::new(t).size(11.0).color(Color32::from_gray(170));
+                let hint = |t: &str| egui::RichText::new(t).size(11.5).color(Color32::from_gray(195));
                 for h in tool.hints() {
                     ui.label(hint(h));
                 }
                 ui.label(hint("F1: all shortcuts · Esc: menu · F11: hide"));
             });
         });
+    }
+
+    /// How the chosen terrain's borders look. Saved in the app's settings (the image files and
+    /// their names are never changed).
+    fn terrain_look_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.active_terrain else { return };
+        let Some(asset) = self.assets.get_mut(id as usize) else { return };
+        let Attrs::Terrain(t) = &mut asset.attrs else { return };
+        let mut changed = false;
+        egui::CollapsingHeader::new(egui::RichText::new("Terrain look").color(BAR_TEXT))
+            .id_salt("terrain_look")
+            .default_open(true)
+            .show(ui, |ui| {
+                let row = |ui: &mut egui::Ui, label: &str, tip: &str, v: &mut u8, names: [&str; 4]| -> bool {
+                    let mut c = false;
+                    ui.horizontal(|ui| {
+                        ui.add_sized(vec2(78.0, 18.0), egui::Label::new(label)).on_hover_text(tip);
+                        for (k, n) in (1..=4u8).zip(names) {
+                            c |= ui.selectable_value(v, k, n).on_hover_text(tip).changed();
+                        }
+                    });
+                    c
+                };
+                changed |= row(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, ["Ragged", "Rough", "Slight", "Straight"]);
+                changed |= row(ui, "Blend", "How softly it fades into neighbouring floors", &mut t.fuzziness, ["Crisp", "Soft", "Softer", "Softest"]);
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui.checkbox(&mut t.wall, "Wall").on_hover_text("Squares of it stand high and cast shadows; listed under Walls").changed();
+                    changed |= ui.checkbox(&mut t.black_border, "Black border").changed();
+                    changed |= ui.checkbox(&mut t.casts_no_shadow, "No shadow").on_hover_text("Casts no shadow when higher than its neighbours").changed();
+                });
+            });
+        if changed {
+            let key = override_key(&self.settings.roots, &self.assets[id as usize]);
+            self.settings.overrides.insert(key, self.assets[id as usize].attrs.clone());
+            self.settings.save();
+        }
     }
 
     /// Right column of tool buttons.
@@ -840,7 +910,8 @@ impl BattlemapApp {
             Attrs::Icon(_) => {
                 self.active_icon = Some(id);
                 self.canvas.tool = Tool::Icon;
-                self.canvas.ghost_scale = None;
+                // The size it was last placed at, like Floorplan Generator does.
+                self.canvas.ghost_scale = self.settings.icon_sizes.get(&override_key(&self.settings.roots, a)).copied();
                 self.canvas.selected_icon = None;
             }
         }
@@ -1032,6 +1103,18 @@ impl eframe::App for BattlemapApp {
             }
             if let Some(id) = out.picked_icon {
                 self.picked(id);
+                if out.picked_scale.is_some() {
+                    self.canvas.ghost_scale = out.picked_scale;
+                }
+            }
+            if let Some((id, scale)) = out.placed {
+                if let Some(a) = self.assets.get(id as usize) {
+                    let key = override_key(&self.settings.roots, a);
+                    if self.settings.icon_sizes.get(&key) != Some(&scale) {
+                        self.settings.icon_sizes.insert(key, scale);
+                        self.settings.save();
+                    }
+                }
             }
         });
 
@@ -1046,7 +1129,10 @@ impl eframe::App for BattlemapApp {
             self.status_line(&ctx);
         }
         match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex) {
-            Some(PickerEvent::Picked(id)) => self.picked(id),
+            Some(PickerEvent::Picked(id)) => {
+                self.canvas.paint_level = None;
+                self.picked(id);
+            }
             Some(PickerEvent::Changed(id)) => {
                 if let Some(asset) = self.assets.get(id as usize) {
                     let key = override_key(&self.settings.roots, asset);

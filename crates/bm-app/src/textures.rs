@@ -5,12 +5,15 @@
 //! when the memory budget is exceeded.
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use eframe::egui::{self, ColorImage, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode};
+use eframe::egui::{self, ColorImage, TextureFilter, TextureHandle, TextureId, TextureOptions, TextureWrapMode};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub struct LoadedTexture {
     pub tex: TextureHandle,
+    /// Extra copies for terrains (see `TextureCache::levels`): (pixels of this copy per pixel of
+    /// the original, texture), sharpest first.
+    levels: Vec<(f32, TextureHandle)>,
     /// Size of the original file in pixels (before any scaling for the screen).
     pub original: [u32; 2],
     bytes: usize,
@@ -27,11 +30,27 @@ struct Job {
     id: u32,
     path: PathBuf,
     max_side: u32,
+    levels: bool,
 }
 
 struct Done {
     id: u32,
-    result: Option<(image::RgbaImage, [u32; 2])>,
+    /// The image as shown normally, extra copies (ratio to the original, image), original size.
+    result: Option<(image::RgbaImage, Vec<(f32, image::RgbaImage)>, [u32; 2])>,
+}
+
+impl LoadedTexture {
+    /// The copy to use when one pixel of the original covers `screen_px` screen pixels: the
+    /// smallest copy that still has at least one pixel per screen pixel (or the sharpest one).
+    pub fn for_scale(&self, screen_px: f32) -> TextureId {
+        let mut best = self.levels.first().map_or(self.tex.id(), |l| l.1.id());
+        for (ratio, t) in &self.levels {
+            if *ratio >= screen_px * 0.9 {
+                best = t.id();
+            }
+        }
+        best
+    }
 }
 
 pub struct TextureCache {
@@ -46,6 +65,9 @@ pub struct TextureCache {
     pub max_side: u32,
     /// Repeat the texture beyond its edges (terrains) instead of clamping (icons).
     pub repeat: bool,
+    /// Also make a sharper, carefully enlarged copy for close zoom and smaller copies for far zoom
+    /// (terrains), so floors look crisp close up and calm (not grainy) from afar.
+    pub levels: bool,
     name: &'static str,
 }
 
@@ -72,7 +94,23 @@ impl TextureCache {
                         } else {
                             img
                         };
-                        (img.into_rgba8(), original)
+                        let img = img.into_rgba8();
+                        let mut extra = Vec::new();
+                        if job.levels {
+                            let (w, h) = img.dimensions();
+                            let ratio = w as f32 / original[0].max(1) as f32;
+                            if w.max(h) <= 1024 && job.max_side >= 2048 {
+                                let up = image::imageops::resize(&img, w * 2, h * 2, image::imageops::FilterType::Lanczos3);
+                                extra.push((ratio * 2.0, up));
+                            }
+                            let mut k = 2;
+                            while w / k >= 32 && h / k >= 32 && k <= 8 {
+                                let down = image::imageops::resize(&img, w / k, h / k, image::imageops::FilterType::Triangle);
+                                extra.push((ratio / k as f32, down));
+                                k *= 2;
+                            }
+                        }
+                        (img, extra, original)
                     });
                     if dtx.send(Done { id: job.id, result }).is_err() {
                         return;
@@ -80,7 +118,7 @@ impl TextureCache {
                 }
             });
         }
-        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, name }
+        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, levels: false, name }
     }
 
     pub fn clear(&mut self) {
@@ -103,18 +141,26 @@ impl TextureCache {
         while uploaded < 64 * 1024 * 1024 {
             let Ok(d) = self.done.try_recv() else { break };
             let slot = match d.result {
-                Some((img, original)) => {
-                    let size = [img.width() as usize, img.height() as usize];
-                    let bytes = size[0] * size[1] * 4 * 4 / 3; // including mipmaps
-                    uploaded += bytes;
-                    self.used_bytes += bytes;
-                    let color = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                Some((img, extra, original)) => {
                     let options = TextureOptions {
                         wrap_mode: if self.repeat { TextureWrapMode::Repeat } else { TextureWrapMode::ClampToEdge },
                         ..OPTIONS
                     };
-                    let tex = ctx.load_texture(format!("{}{}", self.name, d.id), color, options);
-                    Slot::Ready(LoadedTexture { tex, original, bytes, last_used: self.frame })
+                    let mut bytes = 0;
+                    let mut upload = |img: &image::RgbaImage, name: String| {
+                        let size = [img.width() as usize, img.height() as usize];
+                        bytes += size[0] * size[1] * 4 * 4 / 3; // including mipmaps
+                        ctx.load_texture(name, ColorImage::from_rgba_unmultiplied(size, img.as_raw()), options)
+                    };
+                    let ratio = img.width() as f32 / original[0].max(1) as f32;
+                    let tex = upload(&img, format!("{}{}", self.name, d.id));
+                    let mut levels: Vec<(f32, TextureHandle)> =
+                        extra.iter().enumerate().map(|(k, (r, im))| (*r, upload(im, format!("{}{}-{k}", self.name, d.id)))).collect();
+                    levels.push((ratio, tex.clone()));
+                    levels.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    uploaded += bytes;
+                    self.used_bytes += bytes;
+                    Slot::Ready(LoadedTexture { tex, levels, original, bytes, last_used: self.frame })
                 }
                 None => Slot::Failed,
             };
@@ -148,7 +194,7 @@ impl TextureCache {
     pub fn get(&mut self, id: u32, path: impl FnOnce() -> PathBuf) -> Option<&LoadedTexture> {
         let frame = self.frame;
         if !self.slots.contains_key(&id) {
-            let job = Job { id, path: path(), max_side: self.max_side };
+            let job = Job { id, path: path(), max_side: self.max_side, levels: self.levels };
             if self.jobs.send(job).is_ok() {
                 self.slots.insert(id, Slot::Loading);
             }

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// No terrain / no wall.
 pub const NONE: u16 = u16::MAX;
-pub const MIN_ELEVATION: i8 = -3;
-pub const MAX_ELEVATION: i8 = 3;
+pub const MIN_ELEVATION: i8 = -5;
+pub const MAX_ELEVATION: i8 = 5;
 
 /// Reference to an asset file, stored relative to the library so maps survive moving
 /// folders. Resolved by `path` first (folder/file inside `terrain` or `icons`), then by
@@ -47,6 +47,10 @@ pub struct IconInstance {
     /// Soft dark glow around the icon.
     #[serde(default = "yes")]
     pub glow: bool,
+    /// -1 = under all other icons, 0 = normal, 1 = over all other icons
+    /// (within its group: below or above walls).
+    #[serde(default)]
+    pub layer: i8,
 }
 
 fn yes() -> bool {
@@ -60,7 +64,7 @@ pub struct Plane {
     pub height: u32,
     /// Floor terrain per square (index into `Map::terrain_palette`), row by row.
     pub floor: Vec<u16>,
-    /// Elevation per square, −3..=3.
+    /// Elevation per square, −5..=5.
     pub elevation: Vec<i8>,
     /// Wall on the west edge of each square; `(width + 1) * height` entries
     /// (the extra column is the east edge of the last square).
@@ -120,7 +124,7 @@ impl Plane {
         changed
     }
 
-    /// Adds `delta` to the elevation, clamped to −3..=3.
+    /// Adds `delta` to the elevation, clamped to −5..=5.
     pub fn raise(&mut self, x: i32, y: i32, delta: i8) -> bool {
         if !self.contains(x, y) {
             return false;
@@ -182,22 +186,33 @@ impl Plane {
     /// Fills the connected area of squares with the same floor *and* elevation as (x, y).
     /// Walls on edges stop the fill. Returns the number of squares changed.
     pub fn bucket_fill(&mut self, x: i32, y: i32, t: u16) -> usize {
+        self.bucket_fill_at(x, y, t, None)
+    }
+
+    /// Like `bucket_fill`, and also sets the filled squares to `new_level` when given.
+    pub fn bucket_fill_at(&mut self, x: i32, y: i32, t: u16, new_level: Option<i8>) -> usize {
         if !self.contains(x, y) {
             return 0;
         }
         let start = self.idx(x as u32, y as u32);
         let (target, level) = (self.floor[start], self.elevation[start]);
-        if target == t {
+        let new_level = new_level.map(|l| l.clamp(MIN_ELEVATION, MAX_ELEVATION));
+        if target == t && new_level.is_none_or(|l| l == level) {
             return 0;
         }
+        let mut seen = vec![false; self.floor.len()];
         let mut stack = vec![(x as u32, y as u32)];
         let mut n = 0;
         while let Some((cx, cy)) = stack.pop() {
             let i = self.idx(cx, cy);
-            if self.floor[i] != target || self.elevation[i] != level {
+            if seen[i] || self.floor[i] != target || self.elevation[i] != level {
                 continue;
             }
+            seen[i] = true;
             self.floor[i] = t;
+            if let Some(l) = new_level {
+                self.elevation[i] = l;
+            }
             n += 1;
             if cx > 0 && self.wall(Edge::V { x: cx, y: cy }) == NONE {
                 stack.push((cx - 1, cy));
@@ -217,8 +232,18 @@ impl Plane {
 
     /// Index of the topmost icon whose footprint contains the point, if any.
     /// `size_of` gives an icon's size in squares at scale 1.
+    /// Icon indices in drawing order: below walls first, then above; within each, the
+    /// "under all icons" ones first and the "over all icons" ones last.
+    pub fn draw_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.icons.len()).collect();
+        order.sort_by_key(|&i| (self.icons[i].above_walls, self.icons[i].layer));
+        order
+    }
+
+    /// The topmost icon at a point, if any.
     pub fn icon_at(&self, px: f32, py: f32, size_of: impl Fn(u16) -> (f32, f32)) -> Option<usize> {
-        self.icons.iter().enumerate().rev().find_map(|(i, ic)| {
+        self.draw_order().into_iter().rev().find_map(|i| {
+            let ic = &self.icons[i];
             let (w, h) = size_of(ic.icon);
             let (w, h) = (w * ic.scale, h * ic.scale);
             // Rotate the point into the icon's frame.
@@ -406,7 +431,7 @@ mod tests {
         let mut p = Plane::new("p", 10, 10, NONE);
         p.icons.push(IconInstance {
             icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
-            mirror_x: false, mirror_y: false, above_walls: true, glow: true,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0,
         });
         // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
         let size = |_| (4.0, 1.0);

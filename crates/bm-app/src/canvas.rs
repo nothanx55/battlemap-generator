@@ -45,16 +45,18 @@ impl Tool {
                 "Click an icon to select it, drag to move it",
                 "X: rotate · Ctrl+wheel: rotate · Alt+wheel: resize",
                 "M / Shift+M: mirror · < >: under / over walls",
-                "Shift+S: shadow on/off · Delete: remove",
+                "U / O: under / over all icons · Shift+S: shadow",
+                "Delete: remove",
             ],
             Tool::Floor | Tool::Rect | Tool::Fill => &[
-                "Right click: pick terrain or icon under cursor",
+                "Right click: pick terrain (and its height) or icon",
                 "1-5 or [ ]: brush size · T: choose terrain",
                 "Ctrl +/-: raise / lower ground under cursor",
             ],
             Tool::Wall => &[
                 "Drag along square edges to build walls",
-                "Right drag: remove walls · D: delete wall under cursor",
+                "Right click: pick the wall under the cursor",
+                "D: delete the wall under the cursor",
                 "T: choose wall terrain",
             ],
             Tool::Elevation => &[
@@ -64,10 +66,12 @@ impl Tool {
             ],
             Tool::Icon => &[
                 "Click to place · Right click: pick icon under cursor",
-                "Ctrl+right click: pick up a placed icon",
+                "Ctrl+right click: cut a placed icon (to place again)",
+                "Shift+right click: select a placed icon and edit it",
                 "X: rotate (Shift+X: step) · Ctrl+wheel: rotate",
                 "Alt+wheel: resize · M / Shift+M: mirror",
-                "< >: under / over walls · Shift+S: shadow · G: snap",
+                "< >: under / over walls · U / O: under / over all icons",
+                "Shift+S: shadow · G: snap",
                 "Delete: remove icon under cursor · I: choose icon",
             ],
         }
@@ -97,6 +101,10 @@ pub struct Output {
     pub picked_terrain: Option<u32>,
     /// Icon type picked up with the right mouse button.
     pub picked_icon: Option<u32>,
+    /// Size of the icon picked or cut with the right mouse button.
+    pub picked_scale: Option<f32>,
+    /// An icon was placed: its type and size (to remember the size for next time).
+    pub placed: Option<(u32, f32)>,
     pub changed: bool,
     /// Square under the cursor and its height.
     pub hover: Option<(i32, i32, i8)>,
@@ -120,11 +128,15 @@ pub struct Canvas {
     pub ghost_mirror_y: bool,
     pub ghost_above_walls: bool,
     pub ghost_glow: bool,
+    pub ghost_layer: i8,
+    /// Height that painted floors get (picked up with the right mouse button); None keeps heights.
+    pub paint_level: Option<i8>,
     /// Degrees turned by X.
     pub rotate_step: f32,
     /// Set while a window covers the map, so keys and clicks do not reach it.
     pub locked: bool,
     ctrl_held: bool,
+    shift_held: bool,
     zoom: f32,
     pan: Vec2,
     fitted: bool,
@@ -164,11 +176,14 @@ impl Default for Canvas {
             ghost_scale: None,
             ghost_mirror_x: false,
             ghost_mirror_y: false,
-            ghost_above_walls: true,
+            ghost_above_walls: false,
             ghost_glow: true,
+            ghost_layer: 0,
+            paint_level: None,
             rotate_step: 15.0,
             locked: false,
             ctrl_held: false,
+            shift_held: false,
             zoom: 32.0,
             pan: Vec2::ZERO,
             fitted: false,
@@ -270,6 +285,22 @@ impl Canvas {
 
     /// Options for the current tool, shown in the corner panel.
     pub fn tool_options(&mut self, ui: &mut egui::Ui) {
+        if matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect) {
+            ui.horizontal(|ui| {
+                let mut on = self.paint_level.is_some();
+                if ui
+                    .checkbox(&mut on, "Also set height")
+                    .on_hover_text("Painted squares get this height. Right-clicking a floor picks up its terrain and height.")
+                    .changed()
+                {
+                    self.paint_level = on.then_some(0);
+                }
+                if let Some(l) = &mut self.paint_level {
+                    let plus = if *l > 0 { "+" } else { "" };
+                    ui.add(egui::DragValue::new(l).range(MIN_ELEVATION..=MAX_ELEVATION).prefix(plus));
+                }
+            });
+        }
         if matches!(self.tool, Tool::Floor | Tool::Elevation) {
             ui.horizontal(|ui| {
                 ui.label("Brush");
@@ -295,6 +326,11 @@ impl Canvas {
             if self.ghost_mirror_x { flags.push("mirrored"); }
             if self.ghost_mirror_y { flags.push("flipped"); }
             flags.push(if self.ghost_above_walls { "over walls" } else { "under walls" });
+            match self.ghost_layer {
+                -1 => flags.push("under all icons"),
+                1 => flags.push("over all icons"),
+                _ => {}
+            }
             if !self.ghost_glow { flags.push("no shadow"); }
             ui.label(egui::RichText::new(format!("angle {:.0}° · size {size} · {}", self.ghost_angle, flags.join(" · "))).small());
         }
@@ -329,6 +365,11 @@ impl Canvas {
         changed |= ui.checkbox(&mut ic.mirror_x, "Mirror left-right").changed();
         changed |= ui.checkbox(&mut ic.mirror_y, "Mirror top-bottom").changed();
         changed |= ui.checkbox(&mut ic.above_walls, "Drawn above walls").changed();
+        ui.horizontal(|ui| {
+            changed |= ui.selectable_value(&mut ic.layer, -1, "Under all icons").changed();
+            changed |= ui.selectable_value(&mut ic.layer, 0, "Normal").changed();
+            changed |= ui.selectable_value(&mut ic.layer, 1, "Over all icons").changed();
+        });
         changed |= ui.checkbox(&mut ic.glow, "Dark glow around it").changed();
         let (mut front, mut back, mut delete) = (false, false, false);
         ui.horizontal(|ui| {
@@ -434,7 +475,7 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer,
                         };
                         self.draw_icon(&painter, env, Some(id), &ghost, origin, 0.6);
                     }
@@ -524,6 +565,7 @@ impl Canvas {
         let pi = self.plane;
         let typing = ui.ctx().egui_wants_keyboard_input();
         self.ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        self.shift_held = ui.input(|i| i.modifiers.shift);
         let hover = resp.hover_pos().map(|p| ((p - origin) / self.zoom).to_pos2());
 
         // Keyboard shortcuts.
@@ -538,6 +580,8 @@ impl Canvas {
                 under: bool,
                 over: bool,
                 shadow: bool,
+                bottom: bool,
+                top: bool,
                 snap: bool,
                 grid: bool,
                 del: bool,
@@ -582,6 +626,8 @@ impl Canvas {
                     under: typed("<") || (plain && i.key_pressed(Key::Comma)),
                     over: typed(">") || (plain && i.key_pressed(Key::Period)),
                     shadow: m.shift && !ctrl && i.key_pressed(Key::S),
+                    bottom: plain && i.key_pressed(Key::U),
+                    top: plain && i.key_pressed(Key::O),
                     snap: plain && i.key_pressed(Key::G),
                     grid: m.shift && !ctrl && i.key_pressed(Key::G),
                     del: i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
@@ -622,7 +668,9 @@ impl Canvas {
                 self.brush = BRUSH_SIZES[(bi + 1).min(BRUSH_SIZES.len() - 1)];
             }
             // Icon flags: for the icon about to be placed, or the selected one.
-            if k.mirror || k.flip || k.under || k.over || k.shadow {
+            // U / O toggle between "under / over all icons" and normal.
+            let layer = |cur: i8| if k.bottom { if cur == -1 { 0 } else { -1 } } else if k.top { if cur == 1 { 0 } else { 1 } } else { cur };
+            if k.mirror || k.flip || k.under || k.over || k.shadow || k.bottom || k.top {
                 let sel = self.selected_icon.filter(|&i| self.tool == Tool::Select && i < map.planes[pi].icons.len());
                 if let Some(i) = sel {
                     history.record(pi, &map.planes[pi]);
@@ -632,6 +680,7 @@ impl Canvas {
                     if k.under { ic.above_walls = false; }
                     if k.over { ic.above_walls = true; }
                     ic.glow ^= k.shadow;
+                    ic.layer = layer(ic.layer);
                     history.discard_if_unchanged(map);
                     out.changed = true;
                 } else {
@@ -640,6 +689,7 @@ impl Canvas {
                     if k.under { self.ghost_above_walls = false; }
                     if k.over { self.ghost_above_walls = true; }
                     self.ghost_glow ^= k.shadow;
+                    self.ghost_layer = layer(self.ghost_layer);
                 }
             }
             if k.del {
@@ -734,6 +784,9 @@ impl Canvas {
                     for y in ay.min(by)..=ay.max(by) {
                         for x in ax.min(bx)..=ax.max(bx) {
                             s.changed |= map.planes[pi].set_floor(x, y, s.paint);
+                            if let Some(l) = self.paint_level {
+                                s.changed |= map.planes[pi].set_elevation(x, y, l);
+                            }
                         }
                     }
                 }
@@ -761,27 +814,37 @@ impl Canvas {
         let active_terrain = env.active_terrain;
         let terrain_paint = |map: &mut Map| active_terrain.map(|id| map.terrain_index(asset_ref(&assets[id as usize])));
         // Right click picks what is under the cursor (except where it has its own meaning).
-        let picks = !primary && !matches!(self.tool, Tool::Wall) && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
+        let picks = !primary && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
         if picks {
-            let ctrl = self.ctrl_held;
+            let (ctrl, shift) = (self.ctrl_held, self.shift_held);
             let (resolved, icon_tex) = (&self.resolved_icons, &*env.icon_tex);
-            let hit = map.planes[pi].icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()));
+            let hit = if self.tool == Tool::Wall {
+                None
+            } else {
+                map.planes[pi].icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()))
+            };
             if let Some(i) = hit {
-                if ctrl {
-                    // Pick up the icon itself: select it and move it with the mouse.
+                if shift {
+                    // Select it, to change its settings in the corner panel or drag it around.
                     self.tool = Tool::Select;
                     self.selected_icon = Some(i);
-                    let ic = &map.planes[pi].icons[i];
-                    s.icon_offset = vec2(ic.x - p.x, ic.y - p.y);
-                    s.button = PointerButton::Secondary;
+                    return;
+                }
+                let ic = map.planes[pi].icons[i].clone();
+                out.picked_icon = self.resolved_icons.get(ic.icon as usize).copied().flatten();
+                out.picked_scale = Some(ic.scale);
+                self.ghost_angle = ic.angle;
+                self.ghost_mirror_x = ic.mirror_x;
+                self.ghost_mirror_y = ic.mirror_y;
+                self.ghost_above_walls = ic.above_walls;
+                self.ghost_glow = ic.glow;
+                self.ghost_layer = ic.layer;
+                if ctrl {
+                    // Cut: take it off the map, ready to be placed somewhere else.
                     history.record(pi, &map.planes[pi]);
-                    self.stroke = Some(s);
-                } else {
-                    let ic = &map.planes[pi].icons[i];
-                    out.picked_icon = self.resolved_icons.get(ic.icon as usize).copied().flatten();
-                    self.ghost_angle = ic.angle;
-                    self.ghost_mirror_x = ic.mirror_x;
-                    self.ghost_mirror_y = ic.mirror_y;
+                    map.planes[pi].icons.remove(i);
+                    self.selected_icon = None;
+                    out.changed = true;
                 }
                 return;
             }
@@ -791,9 +854,23 @@ impl Canvas {
                 }
                 return;
             }
+            let find = |map: &Map, t: u16| map.terrain_palette.get(t as usize).and_then(|r| env.index.find(AssetKind::Terrain, r));
+            if self.tool == Tool::Wall {
+                // The edge wall nearest the cursor, or else the floor (e.g. a wall terrain square).
+                if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.3) {
+                    let t = map.planes[pi].wall(e);
+                    if t != NONE {
+                        out.picked_terrain = find(map, t);
+                        return;
+                    }
+                }
+            }
             if map.planes[pi].contains(cx, cy) {
                 let t = map.planes[pi].floor_at(cx as u32, cy as u32);
-                out.picked_terrain = map.terrain_palette.get(t as usize).and_then(|r| env.index.find(AssetKind::Terrain, r));
+                out.picked_terrain = find(map, t);
+                if self.tool != Tool::Wall {
+                    self.paint_level = Some(map.planes[pi].elevation_at(cx as u32, cy as u32));
+                }
             }
             return;
         }
@@ -808,14 +885,12 @@ impl Canvas {
             Tool::Fill => {
                 let Some(t) = terrain_paint(map) else { return };
                 history.record(pi, &map.planes[pi]);
-                out.changed |= map.planes[pi].bucket_fill(cx, cy, t) > 0;
+                out.changed |= map.planes[pi].bucket_fill_at(cx, cy, t, self.paint_level) > 0;
                 history.discard_if_unchanged(map);
             }
             Tool::Wall => {
-                if primary {
-                    let Some(t) = terrain_paint(map) else { return };
-                    s.paint = t;
-                }
+                let Some(t) = terrain_paint(map) else { return };
+                s.paint = t;
                 history.record(pi, &map.planes[pi]);
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5) {
                     s.changed |= map.planes[pi].set_wall(e, s.paint);
@@ -836,8 +911,9 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer,
                 });
+                out.placed = Some((id, scale));
                 out.changed = true;
             }
             Tool::Select => {
@@ -868,6 +944,9 @@ impl Canvas {
                 for (x, y) in brush_cells(cx, cy, self.brush) {
                     if s.visited.insert((x, y)) {
                         s.changed |= plane.set_floor(x, y, s.paint);
+                        if let Some(l) = self.paint_level {
+                            s.changed |= plane.set_elevation(x, y, l);
+                        }
                     }
                 }
             }
@@ -920,14 +999,19 @@ impl Canvas {
 
     // ------------------------------------------------------------------ drawing
 
-    fn look(&self, t: u16, env: &mut Env) -> Look {
+    fn look(&self, t: u16, env: &mut Env, screen_px_per_square: f32) -> Look {
         let id = self.resolved_terrain.get(t as usize).copied().flatten();
         let attrs = id.and_then(|id| match &env.assets[id as usize].attrs {
             Attrs::Terrain(a) => Some(a.clone()),
             _ => None,
         });
         let attrs = attrs.unwrap_or_default();
-        let tex = id.and_then(|id| tex_info(env.terrain_tex, env.assets, env.roots, id));
+        // Sharpest copy that the current zoom can show (screen pixels per pixel of the original).
+        let tex = id.and_then(|id| {
+            let t = env.terrain_tex.get(id, || asset_path(env.roots, &env.assets[id as usize]))?;
+            let per_square = t.original[0] as f32 / repeat(t.original).0 as f32;
+            Some((t.for_scale(screen_px_per_square / per_square.max(1.0)), t.original))
+        });
         let missing = id.is_none_or(|id| env.terrain_tex.failed(id));
         let (rw, rh) = tex.map_or((1, 1), |(_, o)| repeat(o));
         Look {
@@ -962,7 +1046,7 @@ impl Canvas {
         let mut looks: Vec<Option<Look>> = vec![None; map.terrain_palette.len()];
         for t in MapRenderer::visible_terrains(plane, range) {
             if let Some(slot) = looks.get_mut(t as usize) {
-                *slot = Some(self.look(t, env));
+                *slot = Some(self.look(t, env, z * painter.ctx().pixels_per_point()));
             }
         }
         let frame = self.renderer.prepare(painter.ctx(), self.plane, plane, &looks, range, Detail::for_zoom(z), origin, z);
@@ -983,12 +1067,15 @@ impl Canvas {
             let r = 4.0 * ic.scale.max(1.0) + 8.0;
             ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32
         };
-        for ic in plane.icons.iter().filter(|ic| !ic.above_walls && visible(ic)) {
+        let order = plane.draw_order();
+        for &i in order.iter().filter(|&&i| !plane.icons[i].above_walls && visible(&plane.icons[i])) {
+            let ic = &plane.icons[i];
             let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
             self.draw_icon(painter, env, a, ic, origin, 1.0);
         }
         self.renderer.draw_walls(painter, &frame);
-        for ic in plane.icons.iter().filter(|ic| ic.above_walls && visible(ic)) {
+        for &i in order.iter().filter(|&&i| plane.icons[i].above_walls && visible(&plane.icons[i])) {
+            let ic = &plane.icons[i];
             let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
             self.draw_icon(painter, env, a, ic, origin, 1.0);
         }

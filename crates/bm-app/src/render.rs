@@ -329,6 +329,78 @@ fn feather(fuzziness: u8) -> f32 {
     }
 }
 
+/// Brightness for a height: higher ground a little lighter, lower ground darker (premultiplied).
+fn tint_of(e: i32) -> [f32; 4] {
+    if e > 0 {
+        let a = (e * 8) as f32;
+        [a, a, a, a]
+    } else {
+        [0.0, 0.0, 0.0, (-e * 18) as f32]
+    }
+}
+
+/// Height tint of one square. It is constant inside the square and fades into the neighbours'
+/// tint over a short distance at the borders, so it never shows a hard, straight grid edge (the
+/// rough cliff shadow marks the edge instead).
+fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh) {
+    let e = |dx: i32, dy: i32| -> i32 {
+        let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+        if plane.contains(nx, ny) { plane.elevation_at(nx as u32, ny as u32) as i32 } else { plane.elevation_at(x, y) as i32 }
+    };
+    let mut any = false;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            any |= e(dx, dy) != 0;
+        }
+    }
+    if !any {
+        return;
+    }
+    let avg = |cells: &[(i32, i32)]| -> Color32 {
+        let mut acc = [0.0f32; 4];
+        for &(dx, dy) in cells {
+            let t = tint_of(e(dx, dy));
+            for k in 0..4 {
+                acc[k] += t[k] / cells.len() as f32;
+            }
+        }
+        Color32::from_rgba_premultiplied(acc[0] as u8, acc[1] as u8, acc[2] as u8, acc[3] as u8)
+    };
+    const F: f32 = 0.22;
+    let xs = [0.0, F, 1.0 - F, 1.0];
+    let start = m.vertices.len() as u32;
+    for (j, fy) in xs.iter().enumerate() {
+        for (i, fx) in xs.iter().enumerate() {
+            // Which neighbours this point is shared with.
+            let sx = if i == 0 { -1 } else if i == 3 { 1 } else { 0 };
+            let sy = if j == 0 { -1 } else if j == 3 { 1 } else { 0 };
+            let mut cells = vec![(0, 0)];
+            if sx != 0 { cells.push((sx, 0)); }
+            if sy != 0 { cells.push((0, sy)); }
+            if sx != 0 && sy != 0 { cells.push((sx, sy)); }
+            let pos = pos2(x as f32 + fx, y as f32 + fy);
+            m.vertices.push(Vertex { pos, uv: WHITE_UV, color: avg(&cells) });
+        }
+    }
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let a = start + j * 4 + i;
+            m.indices.extend_from_slice(&[a, a + 1, a + 5, a, a + 5, a + 4]);
+        }
+    }
+}
+
+/// Cross-section of the shadow at a height change, from the edge towards the lower side:
+/// (distance, colour) stops. It starts with a faint light rim on the high side and fades in over a
+/// short distance, so the edge reads as a soft cliff instead of a drawn line.
+fn cliff_profile(diff: i32) -> Vec<(f32, Color32)> {
+    let d = diff.abs().clamp(1, 8) as f32;
+    let width = 0.16 + 0.07 * d;
+    let dark = (0.26 + 0.06 * d).min(0.62);
+    let a = |k: f32| Color32::from_black_alpha((dark * k * 255.0) as u8);
+    vec![(-0.07, Color32::TRANSPARENT), (-0.012, Color32::from_white_alpha(14)), (-0.011, a(0.0)), (0.035, a(0.9)), (width * 0.4, a(0.5)), (width, a(0.0))]
+}
+
 fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
@@ -350,7 +422,7 @@ impl Side {
         let t = plane.floor_at(x, y);
         let look = if t == NONE { None } else { looks.get(t as usize).copied().flatten() };
         let wall = look.is_some_and(|l| l.wall);
-        Side { t, height: plane.elevation_at(x, y) as i32 + if wall { 3 } else { 0 }, look }
+        Side { t, height: plane.elevation_at(x, y) as i32 + if wall { 6 } else { 0 }, look }
     }
 }
 
@@ -472,12 +544,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 Some(l) => flat.add_colored_rect(r, l.placeholder),
                 None => flat.add_colored_rect(r, Color32::from_rgb(110, 40, 60)),
             }
-            // A light touch of brightness for height, so levels stay readable.
-            let e = plane.elevation_at(x, y) as i32;
-            if e != 0 {
-                let c = if e > 0 { Color32::from_white_alpha((e * 5) as u8) } else { Color32::from_black_alpha((-e * 12) as u8) };
-                shade.add_colored_rect(r, c);
-            }
+            height_tint(plane, x, y, &mut shade);
         }
     }
 
@@ -569,16 +636,12 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 if a.height != b.height {
                     let (high, sign) = if a.height > b.height { (&a, 1.0f32) } else { (&b, -1.0f32) };
                     if !high.look.is_some_and(|l| l.casts_no_shadow) {
-                        let diff = (a.height - b.height).abs().clamp(1, 4) as f32;
-                        let width = 0.14 + 0.06 * diff;
-                        let dark = (0.42 + 0.08 * diff).min(0.7);
-                        let mid: Vec<f32> = o.iter().map(|v| v + sign * width * 0.35).collect();
-                        let end: Vec<f32> = o.iter().map(|v| v + sign * width).collect();
-                        let c0 = vec![Color32::from_black_alpha((dark * 255.0) as u8); o.len()];
-                        let c1 = vec![Color32::from_black_alpha((dark * 0.45 * 255.0) as u8); o.len()];
-                        let c2 = vec![Color32::TRANSPARENT; o.len()];
-                        band(&mut shade, &pts, n, &o, &mid, &c0, &c1, &flat_uv);
-                        band(&mut shade, &pts, n, &mid, &end, &c1, &c2, &flat_uv);
+                        let prof = cliff_profile(a.height - b.height);
+                        for w in prof.windows(2) {
+                            let d0: Vec<f32> = o.iter().map(|v| v + sign * w[0].0).collect();
+                            let d1: Vec<f32> = o.iter().map(|v| v + sign * w[1].0).collect();
+                            band(&mut shade, &pts, n, &d0, &d1, &vec![w[0].1; o.len()], &vec![w[1].1; o.len()], &flat_uv);
+                        }
                     }
                 }
 
@@ -649,15 +712,12 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 let cut_high = c.cut.height > c.rest.height;
                 let high = if cut_high { &c.cut } else { &c.rest };
                 if !high.look.is_some_and(|l| l.casts_no_shadow) {
-                    let diff = (c.cut.height - c.rest.height).abs().clamp(1, 4) as f32;
-                    let width = 0.14 + 0.06 * diff;
-                    let dark = (0.42 + 0.08 * diff).min(0.7);
                     // Away from the centre = towards the rest (lower when the cut square is high).
                     let sign = if cut_high { 1.0 } else { -1.0 };
                     let at = |k: usize, d: f32| centre + dirs[k] * (rho[k] + sign * d).max(0.0);
-                    let c0 = Color32::from_black_alpha((dark * 255.0) as u8);
-                    let c1 = Color32::from_black_alpha((dark * 0.45 * 255.0) as u8);
-                    for (d0, d1, col0, col1) in [(0.0, width * 0.35, c0, c1), (width * 0.35, width, c1, Color32::TRANSPARENT)] {
+                    let prof = cliff_profile(c.cut.height - c.rest.height);
+                    for w in prof.windows(2) {
+                        let (d0, d1, col0, col1) = (w[0].0, w[1].0, w[0].1, w[1].1);
                         let s0 = shade.vertices.len() as u32;
                         for k in 0..=arc_segs {
                             shade.vertices.push(Vertex { pos: at(k, d0), uv: WHITE_UV, color: col0 });
