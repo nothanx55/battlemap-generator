@@ -97,6 +97,7 @@ fn fixed(b: &[u8]) -> f32 {
 struct Cell {
     floor: u16,
     edges: [u16; 4],
+    markers: usize,
 }
 
 /// The part of a stored texture path after its "terrain" folder, with forward slashes:
@@ -136,8 +137,7 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
                 return Err(format!("unexpected data at byte {}", r.o));
             }
             r.bytes(8 * n)?;
-            report.markers += n;
-            cells.push(Cell { floor, edges });
+            cells.push(Cell { floor, edges, markers: n });
         }
         if r.bytes(2)? != [0xA8, 0xFF] {
             return Err(format!("plane end marker missing at byte {}", r.o - 2));
@@ -200,7 +200,11 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
                 let (t, _) = resolve(&mut map, c.edges[1]);
                 plane.set_wall(Edge::H { x, y }, t);
             }
-            report.diagonal_walls += c.edges[2..].iter().filter(|&&e| e != 0xFFFF).count();
+            // Only squares inside the map count: the extra border row and column can hold leftovers.
+            if x < w && y < h {
+                report.diagonal_walls += c.edges[2..].iter().filter(|&&e| e != 0xFFFF).count();
+                report.markers += c.markers;
+            }
         }
         map.planes.push(plane);
     }
