@@ -1,0 +1,7 @@
+# Windows gives the main thread only 1 MB of stack by default (Linux gives 8 MB).
+# The graphics setup can need more than that, which kills the app without any message.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-args=-Wl,--stack,16777216"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-args=/STACK:16777216"]

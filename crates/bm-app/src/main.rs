@@ -78,57 +78,119 @@ fn show_error(text: &str) {
         .show();
 }
 
-/// Starts this program again with the OpenGL renderer. Returns true if that worked.
-fn relaunch_with_opengl() -> bool {
-    if let Some(m) = opengl_marker() {
-        if let Some(dir) = m.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&m, "The default renderer failed on this PC.\n");
-    }
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    args.push(OPENGL_FLAG.into());
-    log("Restarting with OpenGL renderer");
-    std::process::Command::new(exe).args(args).spawn().is_ok()
-}
+const CHILD_FLAG: &str = "--child";
+/// Exit code a child uses when it failed before drawing anything (the supervisor tries another renderer).
+const EXIT_NOT_STARTED: i32 = 3;
+/// Exit code a child uses after it already showed the user an error box itself.
+const EXIT_REPORTED: i32 = 4;
+const STARTED_ENV: &str = "BATTLEMAP_STARTED_FILE";
 
 fn fail(reason: &str) -> ! {
     log(reason);
-    if !OPENGL.load(Ordering::SeqCst) && !STARTED.load(Ordering::SeqCst) && relaunch_with_opengl() {
-        std::process::exit(0);
+    if !STARTED.load(Ordering::SeqCst) {
+        std::process::exit(EXIT_NOT_STARTED);
     }
     show_error(&format!(
-        "Battlemap Generator could not start.\n\n{reason}\n\nDetails are saved in:\n{}",
+        "Battlemap Generator crashed.\n\n{reason}\n\nDetails are saved in:\n{}",
         log_path().display()
     ));
-    std::process::exit(1);
+    std::process::exit(EXIT_REPORTED);
 }
 
-fn main() {
-    std::panic::set_hook(Box::new(|info| {
-        let started = STARTED.load(Ordering::SeqCst);
-        let msg = format!("Crash: {info}");
-        if started {
-            log(&msg);
-            show_error(&format!(
-                "Battlemap Generator crashed.\n\n{info}\n\nDetails are saved in:\n{}",
-                log_path().display()
-            ));
-            std::process::exit(1);
-        }
-        fail(&msg);
-    }));
+/// Called on the first drawn frame: tells the supervisor the window really appeared.
+pub fn mark_started() {
+    log("First frame drawn");
+    if let Ok(f) = std::env::var(STARTED_ENV) {
+        let _ = std::fs::write(f, "started");
+    }
+}
 
-    let args: Vec<String> = std::env::args().collect();
-    let opengl = args.iter().any(|a| a == OPENGL_FLAG) || opengl_preferred();
+fn describe_exit(code: Option<i32>) -> String {
+    match code {
+        None => "it was stopped without an exit code".into(),
+        Some(c) => {
+            let u = c as u32;
+            let what = match u {
+                0xC0000005 => " (memory access violation - often a graphics driver problem)",
+                0xC00000FD => " (stack overflow)",
+                0xC0000409 => " (stack buffer overrun / fast fail)",
+                0xC0000135 => " (a required DLL is missing)",
+                0xC0000142 => " (DLL initialisation failed)",
+                0xC000001D => " (illegal instruction - the processor lacks a required feature)",
+                _ => "",
+            };
+            format!("exit code {c} / 0x{u:08X}{what}")
+        }
+    }
+}
+
+/// The visible program: starts the real app as a child process and watches it. If the child dies
+/// before showing a window (even from a hard crash that skips all error handling), it tries again
+/// with the OpenGL renderer, and finally explains what happened instead of vanishing silently.
+fn supervise() {
+    let Ok(exe) = std::env::current_exe() else {
+        run_app(false);
+        return;
+    };
+    let pass: Vec<String> = std::env::args().skip(1).filter(|a| a != OPENGL_FLAG).collect();
+    let forced_gl = std::env::args().any(|a| a == OPENGL_FLAG);
+    let attempts: Vec<bool> = if forced_gl || opengl_preferred() { vec![true] } else { vec![false, true] };
+    let started_file = std::env::temp_dir().join(format!("battlemap-started-{}", std::process::id()));
+    let mut failures = Vec::new();
+    for gl in attempts {
+        let _ = std::fs::remove_file(&started_file);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(CHILD_FLAG).args(&pass).env(STARTED_ENV, &started_file);
+        if gl {
+            cmd.arg(OPENGL_FLAG);
+        }
+        let status = match cmd.status() {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("Could not start child process: {e}"));
+                run_app(gl);
+                return;
+            }
+        };
+        let started = started_file.exists();
+        let _ = std::fs::remove_file(&started_file);
+        let name = if gl { "OpenGL" } else { "default (DirectX/Vulkan)" };
+        if status.success() {
+            return;
+        }
+        let code = status.code();
+        if started {
+            log(&format!("App closed unexpectedly with {} renderer: {}", name, describe_exit(code)));
+            if code != Some(EXIT_REPORTED) {
+                show_error(&format!(
+                    "Battlemap Generator closed unexpectedly ({}).\n\nDetails are saved in:\n{}",
+                    describe_exit(code),
+                    log_path().display()
+                ));
+            }
+            return;
+        }
+        let msg = format!("{name} renderer failed before the window appeared: {}", describe_exit(code));
+        log(&msg);
+        failures.push(msg);
+        if !gl {
+            set_opengl_preferred(true);
+        }
+    }
+    show_error(&format!(
+        "Battlemap Generator could not start.\n\n{}\n\nDetails are saved in:\n{}",
+        failures.join("\n"),
+        log_path().display()
+    ));
+}
+
+fn run_app(opengl: bool) {
     OPENGL.store(opengl, Ordering::SeqCst);
     log(&format!(
         "Starting version {} with {} renderer",
         env!("CARGO_PKG_VERSION"),
         if opengl { "OpenGL" } else { "default (DirectX/Vulkan)" }
     ));
-
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Battlemap Generator")
@@ -140,10 +202,25 @@ fn main() {
     let result = eframe::run_native(
         "Battlemap Generator",
         options,
-        Box::new(|cc| Ok(Box::new(app::BattlemapApp::new(cc)))),
+        Box::new(|cc| {
+            log("Window and graphics ready, loading app");
+            let app = app::BattlemapApp::new(cc);
+            log("App loaded");
+            Ok(Box::new(app))
+        }),
     );
     match result {
         Ok(()) => log("Closed normally"),
         Err(e) => fail(&format!("Error: {e}")),
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| fail(&format!("Crash: {info}"))));
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == CHILD_FLAG) {
+        run_app(args.iter().any(|a| a == OPENGL_FLAG));
+    } else {
+        supervise();
     }
 }

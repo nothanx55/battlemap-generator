@@ -692,7 +692,7 @@ impl eframe::App for BattlemapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !crate::STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            crate::log("First frame drawn");
+            crate::mark_started();
         }
         self.poll_scan(&ctx);
         self.thumbs.begin_frame(&ctx);
