@@ -11,7 +11,8 @@ def index_files(root, sub):
             out.setdefault(os.path.splitext(f)[0].lower(), os.path.join(d, f))
     return out
 
-def main(path, root, out, ps=16, builtin_dir=''):
+def main(path, root, out, ps=16, builtin_dir='', hash_index=None):
+    """hash_index: optional file of 'hexfingerprint<TAB>path' lines, to find renamed icons."""
     m = illf.read(path)
     terr = index_files(root, 'terrain'); icons = index_files(root, 'icons')
     W, H = len(m['grid']), len(m['grid'][0])
@@ -48,9 +49,15 @@ def main(path, root, out, ps=16, builtin_dir=''):
                 tx = tex(e[k])
                 c = tx.resize((1, 1)).getpixel((0, 0)) if tx else (255, 0, 255)
                 img.paste(c, box)
+    by_hash = {}
+    if hash_index:
+        for line in open(hash_index):
+            h, fp = line.rstrip('\n').split('\t', 1)
+            by_hash.setdefault(int(h, 16), fp)
     miss = 0
     for ic in m['icons']:
-        p = icons.get(ic['name'].lower())
+        if not ic['name']: continue  # empty slot
+        p = by_hash.get(ic['hash']) or icons.get(ic['name'].lower())
         if not p: miss += 1; continue
         im = Image.open(p).convert('RGBA')
         s = ic['scale_raw'] / 65536 * ps / 64
