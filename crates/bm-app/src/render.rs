@@ -311,21 +311,23 @@ fn fractal(seed: u32, t: f32) -> f32 {
     (v * 1.6).clamp(-1.0, 1.0)
 }
 
+/// How far a border wanders from the grid line (in squares). Straight (4) = not at all.
 fn amplitude(straightness: u8) -> f32 {
     match straightness {
         0 | 1 => 0.24,
-        2 => 0.16,
-        3 => 0.08,
+        2 => 0.15,
+        3 => 0.07,
         _ => 0.0,
     }
 }
 
+/// Width of the soft blend across a border (in squares). Crisp (1) = a hard edge.
 fn feather(fuzziness: u8) -> f32 {
     match fuzziness {
-        0 | 1 => 0.02,
-        2 => 0.06,
-        3 => 0.11,
-        _ => 0.18,
+        0 | 1 => 0.0,
+        2 => 0.3,
+        3 => 0.6,
+        _ => 0.95,
     }
 }
 
@@ -426,10 +428,25 @@ impl Side {
     }
 }
 
-/// Roughness of a border between two terrains: the less straight one decides.
+/// Which of two neighbouring floors lies on top: the one later in the map's list of floors
+/// (drawn last), or the one that has a floor at all. Its settings decide the border.
+fn top_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
+    match (a.look.is_some(), b.look.is_some()) {
+        (true, false) => a,
+        (false, true) => b,
+        _ if b.t > a.t && b.t != NONE => b,
+        _ => a,
+    }
+}
+
+/// Roughness of a border between two floors: the floor on top decides.
 fn border_amp(a: &Side, b: &Side) -> f32 {
-    let s = |s: &Side| s.look.map_or(4, |l| l.straightness);
-    amplitude(s(a).min(s(b)))
+    amplitude(top_of(a, b).look.map_or(4, |l| l.straightness))
+}
+
+/// Width of the soft blend across a border: the floor on top decides.
+fn border_feather(a: &Side, b: &Side) -> f32 {
+    feather(top_of(a, b).look.map_or(1, |l| l.fuzziness))
 }
 
 fn differs(a: &Side, b: &Side) -> bool {
@@ -503,7 +520,12 @@ fn corner_at(plane: &Plane, looks: &[Option<Look>], x: u32, y: u32, detail: Deta
         let same = others.iter().all(|o| !differs(o, others[0]));
         if same && differs(&sides[i], others[0]) {
             let amp = border_amp(&sides[i], others[0]);
-            if amp == 0.0 {
+            // Straight borders keep sharp corners, unless they blend softly: then the corner
+            // is rounded off a little, as a blur would.
+            // (Only outer corners of the floor on top: inner ones blend well by themselves.)
+            let outer = std::ptr::eq(top_of(&sides[i], others[0]), &sides[i]);
+            let radius = if amp > 0.0 { 0.14 + amp * 1.3 } else if outer { border_feather(&sides[i], others[0]) * 0.35 } else { 0.0 };
+            if radius == 0.0 {
                 return None;
             }
             return Some(Corner {
@@ -511,7 +533,7 @@ fn corner_at(plane: &Plane, looks: &[Option<Look>], x: u32, y: u32, detail: Deta
                 dir: vec2(cells[i].2, cells[i].3),
                 cut: sides[i],
                 rest: *others[0],
-                radius: 0.14 + amp * 1.3,
+                radius,
             });
         }
     }
@@ -590,8 +612,8 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 let (keep_start, keep_end) = (continues(-1), continues(1));
                 // Rounded corners take over the last bit of the edge.
                 let (end_x, end_y) = if vertical { (x, y + 1) } else { (x + 1, y) };
-                let trim_s = if amp > 0.0 { corner_at(plane, looks, x, y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
-                let trim_e = if amp > 0.0 { corner_at(plane, looks, end_x, end_y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
+                let trim_s = if detail != Detail::Low { corner_at(plane, looks, x, y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
+                let trim_e = if detail != Detail::Low { corner_at(plane, looks, end_x, end_y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
                 let (line, t0) = if vertical { (x, y) } else { (y, x) };
                 let (ta, tb) = (t0 as f32 + trim_s, t0 as f32 + 1.0 - trim_e);
                 let seed = hash32(line.wrapping_mul(2).wrapping_add(vertical as u32) ^ 0xa5a5_1234);
@@ -615,20 +637,52 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     .collect();
                 let zero = vec![0.0; o.len()];
 
-                // Each terrain reaches across the line where the rough edge lies on the other side.
+                // The floor on top owns the edge: the floor below reaches across the line only
+                // where the top's rough edge lies on the top's side, then the top floor is drawn
+                // up to its edge and fades out softly across it.
                 if a.t != b.t && detail != Detail::Low {
-                    let fw = feather(a.look.map_or(1, |l| l.fuzziness).max(b.look.map_or(1, |l| l.fuzziness)));
-                    for (side, sign) in [(&a, 1.0f32), (&b, -1.0f32)] {
-                        let Some(l @ Look { tex: Some(tex), .. }) = side.look else { continue };
-                        let reach: Vec<f32> = o.iter().map(|v| (v * sign).max(0.0) * sign).collect();
-                        let edge: Vec<f32> = reach.iter().map(|r| r + fw * sign).collect();
-                        let solid = vec![Color32::WHITE; o.len()];
-                        let fade: Vec<Color32> = o.iter().map(|v| Color32::from_white_alpha((smooth((v * sign / fw.max(0.01)) + 0.5) * 255.0) as u8)).collect();
-                        let clear = vec![Color32::TRANSPARENT; o.len()];
+                    let top = top_of(&a, &b);
+                    let (low, st) = if std::ptr::eq(top, &a) { (&b, 1.0f32) } else { (&a, -1.0f32) };
+                    let fw = border_feather(&a, &b);
+                    let fseed = seed ^ 0x6c8e_9cf5;
+                    // Distance of the edge from the line, towards the floor below; half the blend
+                    // width, varying a little along the edge so the blend looks natural.
+                    let d: Vec<f32> = o.iter().map(|v| v * st).collect();
+                    let h: Vec<f32> = (0..=segs)
+                        .map(|i| {
+                            let t = ta + (tb - ta) * i as f32 / segs as f32;
+                            0.5 * fw * (1.0 + 0.45 * fractal(fseed, t * 1.3))
+                        })
+                        .collect();
+                    let solid = vec![Color32::WHITE; o.len()];
+                    if let Some(l @ Look { tex: Some(tex), .. }) = low.look {
+                        let reach: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).min(0.0) * st).collect();
+                        band(over.mesh(low.t, tex), &pts, n, &zero, &reach, &solid, &solid, &|p| world_uv(&l, p));
+                    }
+                    if let Some(l @ Look { tex: Some(tex), .. }) = top.look {
                         let uv = |p: Pos2| world_uv(&l, p);
-                        let m = over.mesh(side.t, tex);
-                        band(m, &pts, n, &zero, &reach, &solid, &solid, &uv);
-                        band(m, &pts, n, &reach, &edge, &fade, &clear, &uv);
+                        let m = over.mesh(top.t, tex);
+                        let inner: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).max(0.0) * st).collect();
+                        band(m, &pts, n, &zero, &inner, &solid, &solid, &uv);
+                        if fw > 0.0 {
+                            // Several steps so the fade follows a smooth curve, with a mottled
+                            // look in the middle so it blends like paint rather than a gradient.
+                            const STEPS: usize = 8;
+                            let at = |k: usize| -> Vec<f32> { d.iter().zip(&h).map(|(d, h)| (d - h + 2.0 * h * k as f32 / STEPS as f32) * st).collect() };
+                            let alpha = |k: usize| -> Vec<Color32> {
+                                let s = k as f32 / STEPS as f32;
+                                (0..=segs)
+                                    .map(|i| {
+                                        let t = ta + (tb - ta) * i as f32 / segs as f32;
+                                        let mottle = 0.35 * fractal(fseed ^ (k as u32).wrapping_mul(0x9e37_79b9), t * 2.2) * (std::f32::consts::PI * s).sin();
+                                        Color32::from_white_alpha(((1.0 - smooth(s) + mottle).clamp(0.0, 1.0) * 255.0) as u8)
+                                    })
+                                    .collect()
+                            };
+                            for k in 0..STEPS {
+                                band(m, &pts, n, &at(k), &at(k + 1), &alpha(k), &alpha(k + 1), &uv);
+                            }
+                        }
                     }
                 }
 
@@ -685,7 +739,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             // The rest's terrain fills the cut-off corner, fading softly into the cut square.
             if c.cut.t != c.rest.t {
                 if let Some(l @ Look { tex: Some(tex), .. }) = c.rest.look {
-                    let fw = feather(c.cut.look.map_or(1, |l| l.fuzziness).max(l.fuzziness));
+                    let fw = border_feather(&c.cut, &c.rest);
                     let m = over.mesh(c.rest.t, tex);
                     let start = m.vertices.len() as u32;
                     m.vertices.push(Vertex { pos: c.p, uv: world_uv(&l, c.p), color: Color32::WHITE });
@@ -861,4 +915,5 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
         .collect();
     any.then(|| (area, ColorImage::new([w, h], pixels)))
 }
+
 
