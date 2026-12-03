@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod app;
 mod canvas;
+mod render;
 mod textures;
 mod browser;
 mod thumbs;

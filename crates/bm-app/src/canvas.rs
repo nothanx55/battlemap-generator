@@ -1,14 +1,15 @@
 //! The map view: drawing the map and handling the editing tools.
 
+use crate::render::{Detail, Look, MapRenderer};
 use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
-use bm_core::map::{Edge, History, IconInstance, Map, Plane, MAX_ELEVATION, MIN_ELEVATION, NONE};
+use bm_core::map::{Edge, History, IconInstance, Map, MAX_ELEVATION, MIN_ELEVATION, NONE};
 use eframe::egui::{
     self, epaint::Vertex, pos2, vec2, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureId,
     Vec2,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -82,6 +83,7 @@ pub struct Canvas {
     resolved_terrain: Vec<Option<u32>>,
     resolved_icons: Vec<Option<u32>>,
     resolved_key: (usize, usize, usize),
+    renderer: MapRenderer,
 }
 
 struct StrokeState {
@@ -118,6 +120,7 @@ impl Default for Canvas {
             resolved_terrain: Vec::new(),
             resolved_icons: Vec::new(),
             resolved_key: (usize::MAX, 0, 0),
+            renderer: MapRenderer::default(),
         }
     }
 }
@@ -151,6 +154,7 @@ const MISSING: Color32 = Color32::from_rgb(110, 40, 60);
 impl Canvas {
     /// Call when a different map is loaded.
     pub fn reset_view(&mut self) {
+        self.renderer.clear();
         self.fitted = false;
         self.plane = 0;
         self.selected_icon = None;
@@ -160,6 +164,7 @@ impl Canvas {
 
     /// Call after the library changes, so map references are looked up again.
     pub fn library_changed(&mut self) {
+        self.renderer.clear();
         self.resolved_key = (usize::MAX, 0, 0);
     }
 
@@ -754,20 +759,32 @@ impl Canvas {
 
     // ------------------------------------------------------------------ drawing
 
-    fn terrain_tex(&self, t: u16, env: &mut Env) -> Option<(TextureId, (u32, u32))> {
-        self.resolved_terrain
-            .get(t as usize)
-            .copied()
-            .flatten()
-            .and_then(|id| tex_info(env.terrain_tex, env.assets, env.roots, id))
-            .map(|(tex, o)| (tex, repeat(o)))
+    fn look(&self, t: u16, env: &mut Env) -> Look {
+        let id = self.resolved_terrain.get(t as usize).copied().flatten();
+        let attrs = id.and_then(|id| match &env.assets[id as usize].attrs {
+            Attrs::Terrain(a) => Some(a.clone()),
+            _ => None,
+        });
+        let attrs = attrs.unwrap_or_default();
+        let tex = id.and_then(|id| tex_info(env.terrain_tex, env.assets, env.roots, id));
+        let missing = id.is_none_or(|id| env.terrain_tex.failed(id));
+        let (rw, rh) = tex.map_or((1, 1), |(_, o)| repeat(o));
+        Look {
+            tex: tex.map(|(t, _)| t),
+            repeat: (rw as f32, rh as f32),
+            placeholder: if missing { MISSING } else { LOADING },
+            straightness: attrs.straightness,
+            fuzziness: attrs.fuzziness,
+            wall: attrs.wall,
+            casts_no_shadow: attrs.casts_no_shadow,
+            black_border: attrs.black_border,
+        }
     }
 
-    fn draw(&self, painter: &egui::Painter, clip: Rect, map: &Map, env: &mut Env, origin: Pos2) {
+    fn draw(&mut self, painter: &egui::Painter, clip: Rect, map: &Map, env: &mut Env, origin: Pos2) {
         let plane = &map.planes[self.plane];
         let z = self.zoom;
         let to_screen = |x: f32, y: f32| origin + vec2(x, y) * z;
-        let sq = |x: u32, y: u32| Rect::from_min_max(to_screen(x as f32, y as f32), to_screen(x as f32 + 1.0, y as f32 + 1.0));
 
         // Visible squares only.
         let x0 = (((clip.min.x - origin.x) / z).floor().max(0.0) as u32).min(plane.width);
@@ -778,67 +795,17 @@ impl Canvas {
         let map_rect = Rect::from_min_max(to_screen(0.0, 0.0), to_screen(plane.width as f32, plane.height as f32));
         painter.rect_filled(map_rect, 0.0, Color32::from_gray(30));
 
-        // Floors, batched into one mesh per texture.
-        let mut info: HashMap<u16, Option<(TextureId, (u32, u32))>> = HashMap::new();
-        let mut meshes: HashMap<TextureId, Mesh> = HashMap::new();
-        let mut flat = Mesh::default();
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let t = plane.floor_at(x, y);
-                if t == NONE {
-                    continue;
-                }
-                let ti = *info.entry(t).or_insert_with(|| self.terrain_tex(t, env));
-                match ti {
-                    Some((tex, (rw, rh))) => {
-                        let (u, v) = ((x % rw) as f32 / rw as f32, (y % rh) as f32 / rh as f32);
-                        let uv = Rect::from_min_size(pos2(u, v), vec2(1.0 / rw as f32, 1.0 / rh as f32));
-                        meshes.entry(tex).or_insert_with(|| Mesh::with_texture(tex)).add_rect_with_uv(sq(x, y), uv, Color32::WHITE);
-                    }
-                    None => {
-                        let id = self.resolved_terrain.get(t as usize).copied().flatten();
-                        let missing = id.is_none_or(|id| env.terrain_tex.failed(id));
-                        flat.add_colored_rect(sq(x, y), if missing { MISSING } else { LOADING });
-                    }
-                }
+        // Floors, borders, shadows: built in blocks and kept until something changes.
+        let world_clip = Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32));
+        let range = MapRenderer::block_range(plane, world_clip);
+        let mut looks: Vec<Option<Look>> = vec![None; map.terrain_palette.len()];
+        for t in MapRenderer::visible_terrains(plane, range) {
+            if let Some(slot) = looks.get_mut(t as usize) {
+                *slot = Some(self.look(t, env));
             }
         }
-        for (_, m) in meshes {
-            painter.add(Shape::mesh(m));
-        }
-        painter.add(Shape::mesh(flat));
-
-        // Elevation: brighter when high, darker when low, and a shaded drop between levels.
-        // (A quick preview; proper cliffs come with the shading step.)
-        let mut elev = Mesh::default();
-        let lvl = |x: u32, y: u32| plane.elevation_at(x, y) as i32;
-        let cliff = |d: i32| Color32::from_black_alpha((60 + 40 * d.abs()).min(200) as u8);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let l = lvl(x, y);
-                if l != 0 {
-                    let c = if l > 0 { Color32::from_white_alpha((l * 14) as u8) } else { Color32::from_black_alpha((-l * 42) as u8) };
-                    elev.add_colored_rect(sq(x, y), c);
-                }
-                if x + 1 < plane.width {
-                    let d = l - lvl(x + 1, y);
-                    if d != 0 {
-                        let (ex, w) = (x as f32 + 1.0, 0.12 * d.abs() as f32);
-                        let (a, b) = if d > 0 { (ex, ex + w) } else { (ex - w, ex) };
-                        elev.add_colored_rect(Rect::from_min_max(to_screen(a, y as f32), to_screen(b, y as f32 + 1.0)), cliff(d));
-                    }
-                }
-                if y + 1 < plane.height {
-                    let d = l - lvl(x, y + 1);
-                    if d != 0 {
-                        let (ey, w) = (y as f32 + 1.0, 0.12 * d.abs() as f32);
-                        let (a, b) = if d > 0 { (ey, ey + w) } else { (ey - w, ey) };
-                        elev.add_colored_rect(Rect::from_min_max(to_screen(x as f32, a), to_screen(x as f32 + 1.0, b)), cliff(d));
-                    }
-                }
-            }
-        }
-        painter.add(Shape::mesh(elev));
+        let frame = self.renderer.prepare(self.plane, plane, &looks, range, Detail::for_zoom(z), origin, z);
+        self.renderer.draw_floors(painter, &frame);
 
         if self.show_grid && z >= 6.0 {
             let c = Stroke::new(1.0, Color32::from_black_alpha(if z >= 20.0 { 60 } else { 35 }));
@@ -859,7 +826,7 @@ impl Canvas {
             let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
             self.draw_icon(painter, env, a, ic, origin, 1.0);
         }
-        self.draw_walls(painter, plane, env, origin, (x0, x1, y0, y1));
+        self.renderer.draw_walls(painter, &frame);
         for ic in plane.icons.iter().filter(|ic| ic.above_walls && visible(ic)) {
             let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
             self.draw_icon(painter, env, a, ic, origin, 1.0);
@@ -874,49 +841,6 @@ impl Canvas {
         }
 
         painter.rect_stroke(map_rect, 0.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
-    }
-
-    fn draw_walls(&self, painter: &egui::Painter, plane: &Plane, env: &mut Env, origin: Pos2, (x0, x1, y0, y1): (u32, u32, u32, u32)) {
-        let z = self.zoom;
-        let to_screen = |x: f32, y: f32| origin + vec2(x, y) * z;
-        let half = 0.11f32;
-        let mut shadow = Mesh::default();
-        let mut flat = Mesh::default();
-        let mut meshes: HashMap<TextureId, Mesh> = HashMap::new();
-        let mut info: HashMap<u16, Option<(TextureId, (u32, u32))>> = HashMap::new();
-        let mut walls = Vec::new();
-        for y in y0.saturating_sub(1)..(y1 + 1).min(plane.height + 1) {
-            for x in x0.saturating_sub(1)..(x1 + 1).min(plane.width + 1) {
-                for e in [Edge::V { x, y }, Edge::H { x, y }] {
-                    let t = plane.wall(e);
-                    if t != NONE {
-                        walls.push((e, t));
-                    }
-                }
-            }
-        }
-        for (e, t) in walls {
-            let ((ax, ay), (bx, by)) = edge_points(e);
-            // Extended by half the thickness so corners join cleanly.
-            let r = Rect::from_min_max(pos2(ax.min(bx) - half, ay.min(by) - half), pos2(ax.max(bx) + half, ay.max(by) + half));
-            let sr = Rect::from_min_max(to_screen(r.min.x, r.min.y), to_screen(r.max.x, r.max.y));
-            shadow.add_colored_rect(sr.expand(0.12 * z), Color32::from_black_alpha(60));
-            shadow.add_colored_rect(sr.expand(0.05 * z), Color32::from_black_alpha(90));
-            match *info.entry(t).or_insert_with(|| self.terrain_tex(t, env)) {
-                Some((tex, (rw, rh))) => {
-                    let (rw, rh) = (rw as f32, rh as f32);
-                    let (u, v) = (r.min.x.rem_euclid(rw), r.min.y.rem_euclid(rh));
-                    let uv = Rect::from_min_max(pos2(u / rw, v / rh), pos2((u + r.width()) / rw, (v + r.height()) / rh));
-                    meshes.entry(tex).or_insert_with(|| Mesh::with_texture(tex)).add_rect_with_uv(sr, uv, Color32::WHITE);
-                }
-                None => flat.add_colored_rect(sr, Color32::from_gray(70)),
-            }
-        }
-        painter.add(Shape::mesh(shadow));
-        for (_, m) in meshes {
-            painter.add(Shape::mesh(m));
-        }
-        painter.add(Shape::mesh(flat));
     }
 
     fn icon_corners(&self, ic: &IconInstance, w: f32, h: f32, origin: Pos2, grow: f32) -> [Pos2; 4] {
@@ -948,9 +872,18 @@ impl Canvas {
             Shape::mesh(m)
         };
         if ic.glow && alpha >= 1.0 {
-            // Quick preview of the soft dark glow; the final look comes with the shading step.
-            painter.add(quad(1.10, Color32::from_black_alpha(45)));
-            painter.add(quad(1.05, Color32::from_black_alpha(70)));
+            // Soft dark glow: a few faint, slightly shifted copies in black, mostly below the icon.
+            let r = 0.035 * self.zoom;
+            let base = vec2(0.012, 0.028) * self.zoom;
+            for k in 0..6 {
+                let a = k as f32 * std::f32::consts::TAU / 6.0;
+                let off = base + vec2(a.cos(), a.sin()) * r;
+                if let Shape::Mesh(mut m) = quad(1.0, Color32::from_black_alpha(17)) {
+                    let m = std::sync::Arc::make_mut(&mut m);
+                    m.translate(off);
+                    painter.add(Shape::mesh(m.clone()));
+                }
+            }
         }
         painter.add(quad(1.0, Color32::from_white_alpha((alpha * 255.0) as u8)));
     }

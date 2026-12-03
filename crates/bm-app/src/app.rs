@@ -167,7 +167,8 @@ impl BattlemapApp {
         let thumbs = Thumbs::new(ThumbService::start(cache, workers), settings.thumb_budget);
         let budget = settings.texture_budget_mb * 1024 * 1024;
         let side = settings.quality.max_side();
-        let terrain_tex = TextureCache::new("terrain", 2, budget / 2, side);
+        let mut terrain_tex = TextureCache::new("terrain", 2, budget / 2, side);
+        terrain_tex.repeat = true;
         let icon_tex = TextureCache::new("icon", workers.min(3), budget / 2, side);
         settings.save();
         let mut app = Self {

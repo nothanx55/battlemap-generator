@@ -44,6 +44,8 @@ pub struct TextureCache {
     pub budget_bytes: usize,
     /// Largest side, in pixels, of textures shown live.
     pub max_side: u32,
+    /// Repeat the texture beyond its edges (terrains) instead of clamping (icons).
+    pub repeat: bool,
     name: &'static str,
 }
 
@@ -78,7 +80,7 @@ impl TextureCache {
                 }
             });
         }
-        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, name }
+        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, name }
     }
 
     pub fn clear(&mut self) {
@@ -107,7 +109,11 @@ impl TextureCache {
                     uploaded += bytes;
                     self.used_bytes += bytes;
                     let color = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                    let tex = ctx.load_texture(format!("{}{}", self.name, d.id), color, OPTIONS);
+                    let options = TextureOptions {
+                        wrap_mode: if self.repeat { TextureWrapMode::Repeat } else { TextureWrapMode::ClampToEdge },
+                        ..OPTIONS
+                    };
+                    let tex = ctx.load_texture(format!("{}{}", self.name, d.id), color, options);
                     Slot::Ready(LoadedTexture { tex, original, bytes, last_used: self.frame })
                 }
                 None => Slot::Failed,
