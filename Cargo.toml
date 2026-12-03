@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/bm-core", "crates/bm-app"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Image decoding is slow without optimisation; keep it fast even in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
