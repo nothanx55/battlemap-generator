@@ -447,6 +447,18 @@ impl BattlemapApp {
             self.settings.save();
         }
         ui.checkbox(&mut self.canvas.show_grid, "Grid");
+        ui.separator();
+        let mut gl = crate::opengl_preferred();
+        if ui
+            .checkbox(&mut gl, "Compatibility graphics (OpenGL)")
+            .on_hover_text("For older or basic graphics chips. Turned on automatically if the app fails to start. Takes effect after restarting the app.")
+            .changed()
+        {
+            crate::set_opengl_preferred(gl);
+        }
+        if crate::opengl_active() {
+            ui.label(egui::RichText::new("Currently running in compatibility mode.").weak());
+        }
     }
 
     fn library_menu(&mut self, ui: &mut egui::Ui) {
@@ -679,6 +691,9 @@ impl BattlemapApp {
 impl eframe::App for BattlemapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !crate::STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crate::log("First frame drawn");
+        }
         self.poll_scan(&ctx);
         self.thumbs.begin_frame(&ctx);
         self.terrain_tex.begin_frame(&ctx);
