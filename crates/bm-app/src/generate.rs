@@ -26,9 +26,18 @@ pub enum SchemeAction {
     DoneEditing,
     Save { save_as: bool },
     Close,
+    CopyToLibrary(usize),
+    OpenLibrary,
 }
 
 impl GenerateDialog {
+    /// Adds a copy of a room (from the room library) at the end of the list.
+    pub fn add_room(&mut self, room: Room) {
+        self.scheme.rooms.push(room);
+        self.selected = self.scheme.rooms.len() - 1;
+        self.dirty = true;
+    }
+
     pub fn new(scheme: Scheme, name: String, path: Option<PathBuf>) -> Self {
         Self { scheme, name, path, seed: random_seed(), editing: None, dirty: false, selected: 0, new_size: (12, 10), confirm_close: false }
     }
@@ -193,6 +202,14 @@ impl GenerateDialog {
             }
             if ui.add_enabled(sel + 1 < n, egui::Button::new("Down")).on_hover_text("Move this room down the list").clicked() {
                 self.swap(sel, sel + 1);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(n > 0, egui::Button::new("Copy to room library")).on_hover_text("Keep a copy outside this scheme, to add to other schemes").clicked() {
+                *action = Some(SchemeAction::CopyToLibrary(sel));
+            }
+            if ui.button("Room library…").on_hover_text("Rooms from other schemes, to add to this one").clicked() {
+                *action = Some(SchemeAction::OpenLibrary);
             }
         });
         ui.horizontal(|ui| {

@@ -12,6 +12,7 @@ mod export;
 mod generate;
 mod missing;
 mod render;
+mod rooms;
 mod textures;
 mod picker;
 mod thumbs;

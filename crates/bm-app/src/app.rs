@@ -119,6 +119,8 @@ struct Doc {
     generated: bool,
     /// The scheme room shown for editing (index in the open scheme).
     room: Option<usize>,
+    /// The room-library file shown for editing.
+    library_room: Option<PathBuf>,
 }
 
 /// Something waiting for "discard unsaved changes?".
@@ -163,6 +165,7 @@ pub struct BattlemapApp {
     export_opts: crate::export::ExportOptions,
     export_job: Option<crate::export::ExportJob>,
     generator: Option<crate::generate::GenerateDialog>,
+    room_lib: crate::rooms::RoomLibrary,
 }
 
 /// The see-through panel style used for everything that floats over the map.
@@ -271,6 +274,11 @@ impl BattlemapApp {
             export_opts: Default::default(),
             export_job: None,
             generator: None,
+            room_lib: crate::rooms::RoomLibrary::new(
+                directories::ProjectDirs::from("", "", "BattlemapGenerator")
+                    .map(|d| d.data_dir().join("rooms"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("BattlemapGenerator/rooms")),
+            ),
         };
         app.picker.order = app.settings.folder_order.clone();
         app.canvas.show_grid = app.settings.show_grid;
@@ -330,7 +338,7 @@ impl BattlemapApp {
 
     /// The open map has unsaved changes (rooms of a scheme count as part of the scheme).
     fn dirty(&self) -> bool {
-        self.doc.as_ref().is_some_and(|d| d.dirty && d.room.is_none())
+        self.doc.as_ref().is_some_and(|d| d.dirty && d.room.is_none() && d.library_room.is_none())
     }
 
     /// Runs an action, first asking about unsaved changes if needed.
@@ -365,8 +373,30 @@ impl BattlemapApp {
         }
     }
 
-    /// Copies the room being edited back into the scheme.
+    /// Copies the room being edited back into its scheme, or into its room-library file.
     fn store_room(&mut self) {
+        if let Some(doc) = &mut self.doc {
+            if let Some(path) = doc.library_room.clone() {
+                if doc.dirty {
+                    // Read the file again: its name and kind may have been changed in the library window.
+                    match crate::rooms::read_room(&path) {
+                        Ok(mut r) => {
+                            r.map = doc.map.clone();
+                            if let Some(m) = &self.canvas.markers {
+                                r.markers = m.clone();
+                            }
+                            match crate::rooms::write_room(&path, &r) {
+                                Ok(()) => doc.dirty = false,
+                                Err(e) => self.message = Some(format!("Could not save the room: {e}")),
+                            }
+                        }
+                        Err(e) => self.message = Some(format!("Could not save the room: {e}")),
+                    }
+                    self.room_lib.reload();
+                }
+                return;
+            }
+        }
         let (Some(doc), Some(g)) = (&mut self.doc, &mut self.generator) else { return };
         let Some(i) = doc.room else { return };
         if let Some(r) = g.scheme.rooms.get_mut(i) {
@@ -384,7 +414,7 @@ impl BattlemapApp {
     /// Stores the room being edited (if any) and closes it.
     fn leave_room(&mut self) {
         self.store_room();
-        if self.doc.as_ref().is_some_and(|d| d.room.is_some()) {
+        if self.doc.as_ref().is_some_and(|d| d.room.is_some() || d.library_room.is_some()) {
             self.doc = None;
             self.canvas.reset_view();
         }
@@ -409,6 +439,24 @@ impl BattlemapApp {
         self.canvas.markers = Some(markers);
         self.canvas.tool = Tool::Markers;
         self.missing.check_after_open();
+    }
+
+    /// Opens a room-library file on the map for editing.
+    fn edit_library_room(&mut self, path: PathBuf) {
+        self.leave_room();
+        match crate::rooms::read_room(&path) {
+            Ok(r) => {
+                self.set_doc(r.map, None);
+                if let Some(doc) = &mut self.doc {
+                    doc.library_room = Some(path);
+                    doc.imported_from = Some(r.name);
+                }
+                self.canvas.markers = Some(r.markers);
+                self.canvas.tool = Tool::Markers;
+                self.missing.check_after_open();
+            }
+            Err(e) => self.message = Some(format!("Could not open the room {}:\n{e}", path.display())),
+        }
     }
 
     fn scheme_dirty(&self) -> bool {
@@ -473,13 +521,17 @@ impl BattlemapApp {
     }
 
     fn set_doc(&mut self, map: Map, path: Option<PathBuf>) {
-        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false, room: None });
+        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false, room: None, library_room: None });
         self.canvas.reset_view();
     }
 
     fn open_map(&mut self, path: PathBuf) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "doer" || ext == "bmscheme" {
+            if self.scheme_dirty() {
+                self.message = Some("The open scheme has changes that are not saved. Save it (or close its window) first.".into());
+                return;
+            }
             let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
                 if ext == "doer" { bm_core::scheme::import_doer(&b) } else { bm_core::scheme::Scheme::from_json(&String::from_utf8_lossy(&b)) }
             });
@@ -541,6 +593,10 @@ impl BattlemapApp {
     fn save(&mut self, save_as: bool) -> bool {
         if self.doc.as_ref().is_some_and(|d| d.room.is_some()) {
             return self.save_scheme(save_as);
+        }
+        if self.doc.as_ref().is_some_and(|d| d.library_room.is_some()) {
+            self.store_room();
+            return true;
         }
         let Some(doc) = &self.doc else { return false };
         let path = match (&doc.path, save_as) {
@@ -644,6 +700,10 @@ impl BattlemapApp {
                 if ui.button("Open or import map…   Ctrl+O").on_hover_text("Battlemap maps (.bmap) and Floorplan Generator maps (.illf)").clicked() {
                     self.menu_open = false;
                     self.request(Pending::Open(None));
+                }
+                if ui.button("Room library…").on_hover_text("Rooms kept outside any scheme: copy them between schemes").clicked() {
+                    self.menu_open = false;
+                    self.room_lib.open = true;
                 }
                 if ui.button("Generate from a scheme…").on_hover_text("Make new maps from a scheme (.bmscheme, or Floorplan Generator's .doer)").clicked() {
                     self.menu_open = false;
@@ -1338,6 +1398,9 @@ impl eframe::App for BattlemapApp {
         self.icon_tex.begin_frame(&ctx);
 
         // Closing the window with unsaved changes asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && self.doc.as_ref().is_some_and(|d| d.library_room.is_some()) {
+            self.store_room();
+        }
         if ctx.input(|i| i.viewport().close_requested()) && (self.dirty() || self.scheme_dirty()) && !self.quit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Pending::Quit);
@@ -1524,6 +1587,18 @@ impl eframe::App for BattlemapApp {
                 }
             }
             Some(SchemeAction::Edit(i)) => self.request(Pending::EditRoom(i)),
+            Some(SchemeAction::CopyToLibrary(i)) => {
+                self.store_room();
+                if let Some(r) = self.generator.as_ref().and_then(|g| g.scheme.rooms.get(i)).cloned() {
+                    match self.room_lib.add(&r) {
+                        Ok(_) => {
+                            self.room_lib.open = true;
+                        }
+                        Err(e) => self.message = Some(format!("Could not copy the room: {e}")),
+                    }
+                }
+            }
+            Some(SchemeAction::OpenLibrary) => self.room_lib.open = true,
             Some(SchemeAction::DoneEditing) => self.leave_room(),
             Some(SchemeAction::Save { save_as }) => {
                 self.save_scheme(save_as);
@@ -1537,6 +1612,40 @@ impl eframe::App for BattlemapApp {
                 self.leave_room();
                 self.generator = None;
             }
+            None => {}
+        }
+        let editing_lib = self.doc.as_ref().and_then(|d| d.library_room.clone());
+        match self.room_lib.ui(&ctx, framed(), self.generator.is_some(), editing_lib.as_deref()) {
+            Some(crate::rooms::RoomAction::AddToScheme(r)) => {
+                if let Some(g) = &mut self.generator {
+                    g.add_room(r);
+                }
+            }
+            Some(crate::rooms::RoomAction::Edit(p)) => {
+                if self.dirty() {
+                    self.message = Some("Save or close the open map first.".into());
+                } else {
+                    self.edit_library_room(p);
+                }
+            }
+            Some(crate::rooms::RoomAction::New) => {
+                let mut map = Map::new(12, 10, None);
+                map.planes[0].name = "Room".into();
+                let room = bm_core::scheme::Room {
+                    name: "New room".into(),
+                    rarity: bm_core::scheme::Rarity::Common,
+                    unique: false,
+                    rotate: true,
+                    map,
+                    markers: Vec::new(),
+                };
+                match self.room_lib.add(&room) {
+                    Ok(p) if !self.dirty() => self.edit_library_room(p),
+                    Ok(_) => self.message = Some("Made the room. Save or close the open map to edit it.".into()),
+                    Err(e) => self.message = Some(format!("Could not make the room: {e}")),
+                }
+            }
+            Some(crate::rooms::RoomAction::Done) => self.leave_room(),
             None => {}
         }
         self.menu_window(&ctx);
