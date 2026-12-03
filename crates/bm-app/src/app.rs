@@ -1304,8 +1304,27 @@ impl eframe::App for BattlemapApp {
             if let Some(crate::export::ExportWindowAction::Start(path)) = self.export_opts.ui(&ctx, framed(), (plane.width, plane.height), &name) {
                 let (zoom, pan) = self.canvas.view();
                 let restore = (zoom, pan, self.canvas.show_grid, self.hide_ui);
+                let foundry = self.export_opts.foundry.then(|| {
+                    let solid: Vec<bool> = doc
+                        .map
+                        .terrain_palette
+                        .iter()
+                        .map(|r| {
+                            self.index
+                                .find(bm_core::assets::AssetKind::Terrain, r)
+                                .and_then(|id| self.assets.get(id as usize))
+                                .is_some_and(|a| matches!(&a.attrs, bm_core::assets::Attrs::Terrain(t) if t.wall))
+                        })
+                        .collect();
+                    let img = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    bm_core::foundry::scene_json(plane, &solid, &stem, &img, self.export_opts.px_per_square)
+                });
                 match crate::export::ExportJob::new(path, &self.export_opts, (plane.width, plane.height), restore) {
-                    Ok(job) => self.export_job = Some(job),
+                    Ok(mut job) => {
+                        job.foundry = foundry;
+                        self.export_job = Some(job);
+                    }
                     Err(e) => self.message = Some(e),
                 }
             }
@@ -1340,6 +1359,9 @@ impl BattlemapApp {
                 self.canvas.exporting = false;
                 self.export_job = None;
                 self.message = Some(match result {
+                    Ok(path) if self.export_opts.foundry => {
+                        format!("Exported to {}\n\nFoundry VTT walls: {}", path.display(), path.with_extension("json").display())
+                    }
                     Ok(path) => format!("Exported to {}", path.display()),
                     Err(e) => e,
                 });

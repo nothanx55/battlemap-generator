@@ -12,11 +12,13 @@ pub struct ExportOptions {
     pub open: bool,
     pub px_per_square: u32,
     pub grid: bool,
+    /// Also save a Foundry VTT scene (walls) next to the picture.
+    pub foundry: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { open: false, px_per_square: 64, grid: true }
+        Self { open: false, px_per_square: 64, grid: true, foundry: true }
     }
 }
 
@@ -54,6 +56,10 @@ impl ExportOptions {
                     }
                 });
                 ui.checkbox(&mut self.grid, "Include the grid");
+                ui.checkbox(&mut self.foundry, "Also save walls for Foundry VTT (a .json file next to the picture)").on_hover_text(
+                    "In Foundry: create a scene, right-click it, choose Import Data and pick the .json file. \
+                     Then set the scene's background to the exported picture if it is not found.",
+                );
                 let (w, h) = (map_size.0 * self.px_per_square, map_size.1 * self.px_per_square);
                 let too_big = w > MAX_SIDE || h > MAX_SIDE;
                 ui.label(
@@ -106,6 +112,8 @@ pub struct ExportJob {
     shot: Option<Receiver<Arc<ColorImage>>>,
     saving: Option<Receiver<Result<(), String>>>,
     pub grid: bool,
+    /// Foundry scene text, written next to the picture when it is saved.
+    pub foundry: Option<String>,
     /// View, grid setting and interface state to restore afterwards.
     pub restore: (f32, Vec2, bool, bool),
 }
@@ -135,6 +143,7 @@ impl ExportJob {
             shot: None,
             saving: None,
             grid: opts.grid,
+            foundry: None,
             restore,
         })
     }
@@ -176,9 +185,13 @@ impl ExportJob {
             // All pieces captured: write the file on another thread.
             let img = self.image.take().unwrap_or_default();
             let path = self.path.clone();
+            let foundry = self.foundry.take();
             let (tx, rx) = bounded(1);
             std::thread::spawn(move || {
-                let r = img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string());
+                let mut r = img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string());
+                if let (Ok(()), Some(text)) = (&r, foundry) {
+                    r = std::fs::write(path.with_extension("json"), text).map_err(|e| e.to_string());
+                }
                 let _ = tx.send(r);
             });
             self.saving = Some(rx);
