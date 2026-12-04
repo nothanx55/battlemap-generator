@@ -71,7 +71,17 @@ pub struct Picker {
     /// The user's folder order: "T:" or "I:" + parent path -> child folder names in order.
     /// Folders not listed follow in natural (alphabetical) order.
     pub order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Scroll the list to this offset next frame.
+    scroll_to: Option<f32>,
+    /// Open this folder and scroll to it next frame.
+    jump: Option<String>,
+    /// Scroll offset and visible height of the list last frame.
+    last_offset: f32,
+    view_h: f32,
 }
+
+/// Mouse wheel speed choices for the list.
+const SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
 
 fn order_key(kind: AssetKind, parent: &str) -> String {
     format!("{}:{parent}", if kind == AssetKind::Terrain { "T" } else { "I" })
@@ -257,6 +267,39 @@ impl Picker {
         }
     }
 
+    /// Opens `name` (and the folders it is in) and closes every other folder.
+    fn open_only(&mut self, kind: AssetKind, name: &str) {
+        let keep = |g: &str| g == name || name.starts_with(&format!("{g}/")) || g.starts_with(&format!("{name}/"));
+        match kind {
+            AssetKind::Icon => {
+                self.unfolded = self.groups.iter().map(|g| g.name.clone()).filter(|g| g == name || name.starts_with(&format!("{g}/"))).collect();
+            }
+            AssetKind::Terrain => {
+                self.folded = self.groups.iter().map(|g| g.name.clone()).filter(|g| !keep(g)).collect();
+            }
+        }
+    }
+
+    fn open_group(&mut self, kind: AssetKind, name: &str) {
+        if !self.is_open_group(kind, name) {
+            self.toggle_group(kind, name);
+        }
+        // The folders it is in must be open too.
+        let parents: Vec<String> = self.groups.iter().map(|g| g.name.clone()).filter(|g| name.starts_with(&format!("{g}/"))).collect();
+        for p in parents {
+            if !self.is_open_group(kind, &p) {
+                self.toggle_group(kind, &p);
+            }
+        }
+    }
+
+    fn close_all(&mut self, kind: AssetKind) {
+        match kind {
+            AssetKind::Icon => self.unfolded.clear(),
+            AssetKind::Terrain => self.folded = self.groups.iter().map(|g| g.name.clone()).collect(),
+        }
+    }
+
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -277,7 +320,35 @@ impl Picker {
             AssetKind::Icon => (74.0, vec2(62.0, 62.0)),
         };
         let cell_h = thumb.y + 18.0;
-        let width = (screen.width() - 80.0).clamp(320.0, 860.0);
+        let width = (screen.width() - 80.0).clamp(320.0, 1060.0);
+        // A list of folders on the left, to jump to one (when there is room).
+        let side_w = if width >= 760.0 { 190.0 } else { 0.0 };
+        let speed_id = Id::unique("picker_scroll_speed");
+        let mut speed: f32 = ctx.data_mut(|d| d.get_persisted(speed_id)).unwrap_or(3.0);
+        let one_id = Id::unique("picker_one_open");
+        let mut one_open: bool = ctx.data_mut(|d| d.get_persisted(one_id)).unwrap_or(false);
+        // Page Up / Page Down, Ctrl+Home / Ctrl+End move through the list.
+        let (pg_up, pg_down, home, end) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Home),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::End),
+            )
+        });
+        let page = (self.view_h - 60.0).max(100.0);
+        if pg_up {
+            self.scroll_to = Some((self.last_offset - page).max(0.0));
+        }
+        if pg_down {
+            self.scroll_to = Some(self.last_offset + page);
+        }
+        if home {
+            self.scroll_to = Some(0.0);
+        }
+        if end {
+            self.scroll_to = Some(f32::MAX / 4.0);
+        }
         let height = (screen.height() - 70.0).max(240.0);
         let title = if kind == AssetKind::Terrain { "Choose terrain" } else { "Choose icon" };
         let mut hovered: Option<u32> = None;
@@ -318,18 +389,39 @@ impl Picker {
                             }
                         });
                     });
-                    match &self.note {
-                        Some(n) => ui.label(egui::RichText::new(n).color(Color32::from_rgb(230, 200, 130))),
-                        None => ui.label(
-                            egui::RichText::new("Click to choose. Right-click for its settings (borders, wall, shadow…).")
-                                .small()
-                                .weak(),
-                        ),
-                    };
+                    ui.horizontal(|ui| {
+                        match &self.note {
+                            Some(n) => ui.label(egui::RichText::new(n).color(Color32::from_rgb(230, 200, 130))),
+                            None => ui.label(
+                                egui::RichText::new("Click to choose. Right-click for its settings. Page Up / Down to move faster.")
+                                    .small()
+                                    .weak(),
+                            ),
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for &v in SPEEDS.iter().rev() {
+                                if ui.selectable_label(speed == v, format!("{v}x")).on_hover_text("How far one turn of the mouse wheel scrolls").clicked() {
+                                    speed = v;
+                                    ctx.data_mut(|d| d.insert_persisted(speed_id, v));
+                                }
+                            }
+                            ui.label(egui::RichText::new("Wheel speed").small());
+                            ui.add_space(10.0);
+                            if ui.checkbox(&mut one_open, "One folder open at a time").on_hover_text("Opening a folder closes the others").changed() {
+                                ctx.data_mut(|d| d.insert_persisted(one_id, one_open));
+                            }
+                            if ui.small_button("Close all folders").clicked() {
+                                self.close_all(kind);
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     self.regroup(kind, assets);
+                    if let Some(name) = self.jump.clone() {
+                        if one_open { self.open_only(kind, &name) } else { self.open_group(kind, &name) }
+                    }
                     let cols_at = |depth: usize, avail: f32| (((avail - depth as f32 * 18.0) / cell_w).floor() as usize).max(1);
-                    let avail = ui.available_width();
+                    let avail = ui.available_width() - if side_w > 0.0 { side_w + 8.0 } else { 0.0 } - 14.0;
                     // Rows to draw, with their heights.
                     let mut rows: Vec<(Row, f32)> = Vec::new();
                     // Folders inside a closed folder are hidden.
@@ -365,11 +457,64 @@ impl Picker {
                         return;
                     }
                     let total: f32 = rows.iter().map(|r| r.1).sum();
+                    // Where each folder bar is in the list.
+                    let mut header_y: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+                    let mut yy = 0.0;
+                    for (row, h) in &rows {
+                        if let Row::Header(gi) = row {
+                            header_y.insert(*gi, yy);
+                        }
+                        yy += h;
+                    }
+                    if let Some(name) = self.jump.take() {
+                        if let Some(y) = self.groups.iter().position(|g| g.name == name).and_then(|gi| header_y.get(&gi)) {
+                            self.scroll_to = Some(*y);
+                        }
+                    }
+                    // The folder at the top of the view.
+                    let current = header_y.iter().filter(|(_, y)| **y <= self.last_offset + 2.0).max_by(|a, b| a.1.total_cmp(b.1)).map(|(gi, _)| *gi);
+                    let mut jump_to: Option<String> = None;
                     let mut toggle: Option<String> = None;
                     let mut moving: Option<(usize, Move)> = None;
-                    egui::ScrollArea::vertical().id_salt(("picker_scroll", kind == AssetKind::Icon)).auto_shrink([false, false]).show_viewport(
+                    ui.horizontal_top(|ui| {
+                    if side_w > 0.0 {
+                        ui.allocate_ui_with_layout(vec2(side_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_width(side_w);
+                            ui.label(egui::RichText::new("Folders").small().color(BAR_TEXT));
+                            egui::ScrollArea::vertical().id_salt(("picker_side", kind == AssetKind::Icon)).auto_shrink([false, false]).show(ui, |ui| {
+                                let cur_name = current.map(|gi| self.groups[gi].name.clone());
+                                for g in self.groups.iter().filter(|g| g.depth <= 1 && g.total > 0) {
+                                    let here = cur_name.as_deref().is_some_and(|c| c == g.name || c.starts_with(&format!("{}/", g.name)));
+                                    let mut job = egui::text::LayoutJob::simple_singleline(
+                                        format!("{}  ({})", g.label, g.total),
+                                        FontId::proportional(if g.depth == 0 { 12.5 } else { 11.5 }),
+                                        if here { Color32::WHITE } else if g.depth == 0 { BAR_TEXT } else { Color32::from_gray(185) },
+                                    );
+                                    job.wrap = egui::text::TextWrapping { max_width: side_w - 22.0 - g.depth as f32 * 12.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(g.depth as f32 * 12.0);
+                                        let r = ui.add(egui::Button::selectable(here, job).frame_when_inactive(false));
+                                        if r.on_hover_text(&g.name).clicked() {
+                                            jump_to = Some(g.name.clone());
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    ui.vertical(|ui| {
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt(("picker_scroll", kind == AssetKind::Icon))
+                        .auto_shrink([false, false])
+                        .wheel_scroll_multiplier(vec2(1.0, speed));
+                    if let Some(y) = self.scroll_to.take() {
+                        area = area.vertical_scroll_offset(y);
+                    }
+                    area.show_viewport(
                         ui,
                         |ui, viewport| {
+                            self.last_offset = viewport.min.y;
+                            self.view_h = viewport.height();
                             ui.set_height(total);
                             let origin = ui.max_rect().min;
                             let w = ui.available_width();
@@ -483,8 +628,17 @@ impl Picker {
                             }
                         },
                     );
+                    });
+                    });
+                    if let Some(name) = jump_to {
+                        self.jump = Some(name);
+                    }
                     if let Some(name) = toggle {
-                        self.toggle_group(kind, &name);
+                        if one_open && !self.is_open_group(kind, &name) {
+                            self.open_only(kind, &name);
+                        } else {
+                            self.toggle_group(kind, &name);
+                        }
                     }
                     if let Some((gi, how)) = moving {
                         self.move_group(kind, gi, how);
@@ -499,18 +653,21 @@ impl Picker {
             let a = &assets[id as usize];
             egui::Area::new(Id::unique("picker_name"))
                 .order(Order::Tooltip)
-                .fixed_pos(pos2(screen.center().x, window_rect.bottom() + 4.0))
+                .fixed_pos(pos2(window_rect.center().x, (window_rect.bottom() + 4.0).min(screen.bottom() - 34.0)))
                 .pivot(Align2::CENTER_TOP)
                 .show(ctx, |ui| {
                     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(20, 20, 22, 240)).stroke(Stroke::new(1.5, EDGE)).corner_radius(5).inner_margin(6).show(ui, |ui| {
-                        ui.label(egui::RichText::new(&a.name).color(BAR_TEXT));
+                        // On one line, however long the name is.
+                        ui.add(egui::Label::new(egui::RichText::new(&a.name).color(BAR_TEXT)).extend());
                     });
                 });
             if kind == AssetKind::Icon && window_rect.left() > 200.0 {
                 let side = (window_rect.left() - 30.0).min(260.0);
                 egui::Area::new(Id::unique("picker_preview"))
                     .order(Order::Foreground)
-                    .fixed_pos(pos2(window_rect.left() - side - 16.0, window_rect.top() + 20.0))
+                    // Middle of the left side, below the info panel in the top-left corner.
+                    .fixed_pos(pos2(window_rect.left() - side - 16.0, screen.center().y.max(330.0 + side / 2.0 + 30.0)))
+                    .pivot(Align2::LEFT_CENTER)
                     .show(ctx, |ui| {
                         ui.set_width(side);
                         let full = icon_tex.get(id, || asset_path(roots, a)).map(|t| (t.tex.id(), t.original));
@@ -523,7 +680,7 @@ impl Picker {
                             let sz = if aspect >= 1.0 { vec2(side, side / aspect) } else { vec2(side * aspect, side) };
                             ui.add(egui::Image::new((tex, sz)));
                         }
-                        ui.label(egui::RichText::new(&a.name).color(BAR_TEXT));
+                        ui.add(egui::Label::new(egui::RichText::new(&a.name).color(BAR_TEXT)).wrap());
                         let squares = match (&a.attrs, size) {
                             (Attrs::Icon(IconAttrs { footprint: Some((w, h)), .. }), _) => Some((*w as f32, *h as f32)),
                             (_, Some(s)) => Some((s[0] as f32 / 64.0, s[1] as f32 / 64.0)),
@@ -534,6 +691,9 @@ impl Picker {
                         }
                     });
             }
+        }
+        if self.scroll_to.is_some() || self.jump.is_some() {
+            ctx.request_repaint();
         }
         if event.is_some() && matches!(event, Some(PickerEvent::Picked(_))) {
             self.open = None;

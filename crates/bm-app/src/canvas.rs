@@ -78,7 +78,7 @@ impl Tool {
                 "Alt+wheel: resize · M / Shift+M: mirror",
                 "< >: under / over walls · U / O: under / over all icons",
                 "Shift+S: shadow · G: snap",
-                "Delete: remove icon under cursor · I: choose icon",
+                "Delete: remove icon under cursor · I again or Ctrl+I: choose icon",
             ],
             Tool::Markers => &[
                 "Click or drag: put the chosen marker on squares",

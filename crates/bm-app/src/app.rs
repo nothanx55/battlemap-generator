@@ -699,6 +699,8 @@ impl BattlemapApp {
             return;
         }
         let mut open = true;
+        keep_unfolded(ctx, Id::unique("main_menu"));
+        let max_h = (ctx.content_rect().height() - 90.0).max(200.0);
         egui::Window::new("Menu")
             .id(Id::unique("main_menu"))
             .frame(framed())
@@ -707,6 +709,7 @@ impl BattlemapApp {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .open(&mut open)
             .show(ctx, |ui| {
+              egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_width(420.0);
                 let has_doc = self.doc.is_some();
                 section(ui, "Map");
@@ -799,6 +802,7 @@ impl BattlemapApp {
                         self.request(Pending::Quit);
                     }
                 });
+              });
             });
         if !open {
             self.menu_open = false;
@@ -810,6 +814,7 @@ impl BattlemapApp {
             return;
         }
         let mut open = true;
+        keep_unfolded(ctx, Id::unique("Keyboard shortcuts"));
         egui::Window::new("Keyboard shortcuts")
             .frame(framed())
             .collapsible(false)
@@ -820,7 +825,8 @@ impl BattlemapApp {
                 let groups: [(&str, &[(&str, &str)]); 4] = [
                     ("Choosing", &[
                         ("T", "choose terrain"),
-                        ("I", "choose icon"),
+                        ("I", "put icon tool; press again to choose an icon"),
+                        ("Ctrl+I", "choose icon"),
                         ("Right click", "pick the terrain (with its height) or icon under the cursor"),
                         ("Ctrl + right click", "cut a placed icon, ready to place it again"),
                         ("Shift + right click", "select a placed icon to edit or move it"),
@@ -958,13 +964,35 @@ impl BattlemapApp {
                     self.rescan();
                 }
             }
-            ui.close();
         }
         let mut remove = None;
         let mut kind_changed = false;
+        // How many terrains and icons each folder gave.
+        let mut counts = vec![(0usize, 0usize); self.settings.roots.len()];
+        for a in self.assets.iter() {
+            if let Some(c) = counts.get_mut(a.root) {
+                if a.kind == bm_core::assets::AssetKind::Terrain { c.0 += 1 } else { c.1 += 1 }
+            }
+        }
+        let scanning = self.scan_rx.is_some();
         for (i, r) in self.settings.roots.iter_mut().enumerate() {
             ui.separator();
             ui.label(r.path.display().to_string());
+            let (t, ic) = counts[i];
+            if t + ic > 0 || scanning {
+                let more = if scanning { " so far" } else { "" };
+                ui.label(egui::RichText::new(format!("{t} terrains, {ic} icons{more}")).small().weak());
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "No images found here. On Auto, terrain must be in a folder named Terrain (or Terrains, \
+                         Textures, Tiles) and icons in one named Icons (or Objects, Props). Otherwise choose \
+                         All terrain or All icons for this folder.",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(240, 150, 110)),
+                );
+            }
             ui.horizontal(|ui| {
                 for (k, l) in [(RootKind::Auto, "Auto"), (RootKind::Terrain, "All terrain"), (RootKind::Icons, "All icons")] {
                     kind_changed |= ui
@@ -1018,7 +1046,7 @@ impl BattlemapApp {
                             }
                         }
                         ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, EDGE), egui::StrokeKind::Inside);
-                        let key = if kind == bm_core::assets::AssetKind::Icon { "I" } else { "T" };
+                        let key = if kind == bm_core::assets::AssetKind::Icon { "Ctrl+I" } else { "T" };
                         if resp.on_hover_text(format!("Choose ({key})")).clicked() {
                             self.picker.show(kind);
                         }
@@ -1119,7 +1147,7 @@ impl BattlemapApp {
                 if wide(ui, "Choose terrain   T".into(), false).clicked() {
                     self.picker.show(bm_core::assets::AssetKind::Terrain);
                 }
-                if wide(ui, "Choose icon   I".into(), false).clicked() {
+                if wide(ui, "Choose icon   Ctrl+I".into(), false).on_hover_text("Or press I twice").clicked() {
                     self.picker.show(bm_core::assets::AssetKind::Icon);
                 }
                 ui.add_space(4.0);
@@ -1279,14 +1307,15 @@ impl BattlemapApp {
     fn global_keys(&mut self, ctx: &egui::Context) {
         let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
         let typing = ctx.egui_wants_keyboard_input();
-        let (esc, f1, f11, t, i) = ctx.input_mut(|inp| {
+        let (esc, f1, f11, t, i, ctrl_i) = ctx.input_mut(|inp| {
             let plain = !inp.modifiers.ctrl && !inp.modifiers.command && !inp.modifiers.alt && !inp.modifiers.shift;
             (
                 inp.consume_key(Modifiers::NONE, Key::Escape),
                 inp.consume_key(Modifiers::NONE, Key::F1),
                 inp.consume_key(Modifiers::NONE, Key::F11),
                 plain && !typing && inp.key_pressed(Key::T),
-                (plain && !typing && inp.key_pressed(Key::I)) || inp.consume_key(Modifiers::COMMAND, Key::I),
+                plain && !typing && inp.key_pressed(Key::I),
+                inp.consume_key(Modifiers::COMMAND, Key::I),
             )
         });
         if esc {
@@ -1324,8 +1353,16 @@ impl BattlemapApp {
         if self.picker.open.is_none() && !self.menu_open {
             if t {
                 self.picker.show(bm_core::assets::AssetKind::Terrain);
-            } else if i {
+            } else if ctrl_i {
                 self.picker.show(bm_core::assets::AssetKind::Icon);
+            } else if i {
+                // I: the Put icon tool. Pressed again (or with no icon chosen yet): choose an icon.
+                if self.canvas.tool == Tool::Icon || self.active_icon.is_none() {
+                    self.picker.show(bm_core::assets::AssetKind::Icon);
+                }
+                if self.doc.is_some() {
+                    self.canvas.tool = Tool::Icon;
+                }
             }
         }
     }
@@ -1775,14 +1812,14 @@ impl BattlemapApp {
 
     /// Shown when no map is open.
     fn start_screen(&mut self, ctx: &egui::Context) {
-        egui::Area::new(Id::unique("start")).order(Order::Middle).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Area::new(Id::unique("start")).order(Order::Background).interactable(true).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             framed().show(ui, |ui| {
                 ui.set_width(360.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new("Battlemap Generator").size(22.0).color(BAR_TEXT));
                     ui.add_space(10.0);
                     if self.settings.roots.is_empty() {
-                        ui.label("Start by adding your library folder: the one holding your 'terrain' and 'icons' folders.");
+                        ui.label("Start by adding your library folder: the one holding your terrain and icons folders (named e.g. Terrain or Terrains, and Icons).");
                         if ui.button("Add library folder…").clicked() {
                             if let Some(path) = rfd::FileDialog::new().set_title("Choose a library folder").pick_folder() {
                                 self.settings.roots.push(LibraryRoot { path, kind: RootKind::Auto });
@@ -1815,5 +1852,17 @@ impl BattlemapApp {
                 });
             });
         });
+    }
+}
+
+/// A window that cannot be folded must never stay folded. (Closing something inside a window
+/// folds the window's body, and that state is remembered between runs; the menu got stuck
+/// that way, showing only its title.)
+fn keep_unfolded(ctx: &egui::Context, window_id: Id) {
+    let id = window_id.with("collapsing");
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
+    if !state.is_open() {
+        state.set_open(true);
+        state.store(ctx);
     }
 }

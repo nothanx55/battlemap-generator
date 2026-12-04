@@ -8,7 +8,8 @@ use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RootKind {
-    /// Files under a folder named `terrain` are terrains, under `icons` are icons.
+    /// Files under a folder named `terrain` (or `Terrains`, `Textures`...) are terrains, under
+    /// `icons` (or `Objects`...) are icons. The library folder itself may be such a folder.
     #[default]
     Auto,
     Terrain,
@@ -58,6 +59,16 @@ pub fn scan(roots: Vec<LibraryRoot>) -> Receiver<ScanEvent> {
     rx
 }
 
+/// What a folder's name says its images are: "terrain", "terrains", "textures", "tiles" hold
+/// terrain; "icons", "objects", "props", "tokens" hold icons (any letter case).
+pub fn folder_kind(name: &str) -> Option<AssetKind> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "terrain" | "terrains" | "texture" | "textures" | "tiles" => Some(AssetKind::Terrain),
+        "icon" | "icons" | "object" | "objects" | "props" | "tokens" => Some(AssetKind::Icon),
+        _ => None,
+    }
+}
+
 fn asset_from_path(ri: usize, root: &LibraryRoot, path: &Path) -> Option<Asset> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if !EXTS.contains(&ext.as_str()) {
@@ -70,14 +81,11 @@ fn asset_from_path(ri: usize, root: &LibraryRoot, path: &Path) -> Option<Asset> 
     let (kind, cat_start) = match root.kind {
         RootKind::Terrain => (AssetKind::Terrain, 0),
         RootKind::Icons => (AssetKind::Icon, 0),
-        RootKind::Auto => {
-            let pos = dirs.iter().position(|d| {
-                let d = d.to_ascii_lowercase();
-                d == "terrain" || d == "icons"
-            })?;
-            let k = if dirs[pos].eq_ignore_ascii_case("terrain") { AssetKind::Terrain } else { AssetKind::Icon };
-            (k, pos + 1)
-        }
+        RootKind::Auto => match dirs.iter().enumerate().find_map(|(i, d)| folder_kind(d).map(|k| (k, i + 1))) {
+            Some(found) => found,
+            // The library folder itself may be the terrain or icons folder.
+            None => (root.path.file_name().and_then(|n| folder_kind(&n.to_string_lossy()))?, 0),
+        },
     };
     let stem = path.file_stem()?.to_string_lossy();
     let (display, codes) = split_legacy_codes(&stem);
@@ -137,6 +145,35 @@ mod tests {
         assert_eq!(t.category, "(A) Floors");
         assert_eq!(t.name, "Stone");
         assert!(matches!(&t.attrs, Attrs::Terrain(a) if a.wall && a.straightness == 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_names_in_other_spellings() {
+        let dir = std::env::temp_dir().join(format!("bm-scan-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Resources/Terrains/Stone")).unwrap();
+        std::fs::create_dir_all(dir.join("Resources/Icons")).unwrap();
+        std::fs::write(dir.join("Resources/Terrains/Stone/Flags.png"), b"x").unwrap();
+        std::fs::write(dir.join("Resources/Icons/Barrel.png"), b"x").unwrap();
+        let count = |root: std::path::PathBuf| {
+            let mut found = Vec::new();
+            for ev in scan(vec![LibraryRoot { path: root, kind: RootKind::Auto }]) {
+                if let ScanEvent::Found(v) = ev {
+                    found.extend(v);
+                }
+            }
+            found.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            found
+        };
+        let all = count(dir.clone());
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].kind, AssetKind::Terrain);
+        assert_eq!(all[1].category, "Stone");
+        // The terrain folder chosen directly as a library folder.
+        let t = count(dir.join("Resources/Terrains"));
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].kind, t[0].category.as_str()), (AssetKind::Terrain, "Stone"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
