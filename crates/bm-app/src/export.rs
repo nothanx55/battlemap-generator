@@ -44,12 +44,12 @@ impl ExportOptions {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.label("Saves the current level of the map as one picture, exactly as it looks on screen.");
+                ui.label("Saves the current level of the map as one picture, as it looks on screen.");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Pixels per square");
                     ui.add(egui::DragValue::new(&mut self.px_per_square).range(8..=400).speed(1.0));
-                    for v in [50, 64, 100, 140] {
+                    for v in [64, 100, 140, 200, 256] {
                         if ui.selectable_label(self.px_per_square == v, v.to_string()).clicked() {
                             self.px_per_square = v;
                         }
@@ -69,16 +69,26 @@ impl ExportOptions {
                 if too_big {
                     ui.label(format!("That is too big: at most {MAX_SIDE} pixels a side. Use fewer pixels per square."));
                 }
-                ui.label(RichText::new("Foundry VTT and Roll20 work well with 100 or 140; 50–70 suits printing at 1 inch squares.").small().weak());
+                ui.label(
+                    RichText::new(
+                        "More pixels per square = sharper. For Foundry VTT, 140–256 keeps the detail you see zoomed in; \
+                         64 is fine for printing at 1 inch squares.",
+                    )
+                    .small()
+                    .weak(),
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!too_big, egui::Button::new("Export…")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
+                        // BATTLEMAP_EXPORT_TO skips the file dialog (for automated tests).
+                        let preset = std::env::var_os("BATTLEMAP_EXPORT_TO").map(PathBuf::from);
+                        if let Some(path) = preset.or_else(|| {
+                            rfd::FileDialog::new()
                             .set_title("Export as PNG")
                             .add_filter("PNG picture", &["png"])
                             .set_file_name(format!("{default_name}.png"))
-                            .save_file()
-                        {
+                                .save_file()
+                        }) {
                             let path = if path.extension().is_none() { path.with_extension("png") } else { path };
                             action = Some(ExportWindowAction::Start(path));
                         }
@@ -100,6 +110,9 @@ pub struct ExportJob {
     pub path: PathBuf,
     /// Pixels of the picture per square.
     px: u32,
+    /// Each piece is drawn this many times bigger, then shrunk with a sharp, careful filter:
+    /// much crisper than letting the graphics card shrink pictures on the fly.
+    over: u32,
     /// Picture size in pixels.
     size: [u32; 2],
     /// Pieces left to capture: top-left pixel of each.
@@ -134,6 +147,7 @@ impl ExportJob {
         Ok(Self {
             path,
             px,
+            over: oversample(px),
             size,
             tiles: Vec::new(),
             tile_size: [0, 0],
@@ -146,6 +160,11 @@ impl ExportJob {
             foundry: None,
             restore,
         })
+    }
+
+    /// How many times bigger each piece is drawn before it is shrunk.
+    pub fn oversampling(&self) -> u32 {
+        self.over
     }
 
     pub fn progress(&self) -> String {
@@ -168,10 +187,11 @@ impl ExportJob {
             };
         }
         if self.tile_size == [0, 0] {
-            // Pieces as big as the window (in screen pixels).
+            // Pieces as big as the window (in screen pixels) when drawn enlarged, less a margin
+            // on each side that the shrinking filter needs.
             let screen = ctx.content_rect().size() * ppp;
-            let tw = (screen.x.floor() as u32).max(64);
-            let th = (screen.y.floor() as u32).max(64);
+            let tw = ((screen.x.floor() as u32) / self.over).saturating_sub(2 * MARGIN).max(16);
+            let th = ((screen.y.floor() as u32) / self.over).saturating_sub(2 * MARGIN).max(16);
             self.tile_size = [tw, th];
             for y in (0..self.size[1]).step_by(th as usize) {
                 for x in (0..self.size[0]).step_by(tw as usize) {
@@ -197,8 +217,9 @@ impl ExportJob {
             self.saving = Some(rx);
             return Step::Saving;
         };
-        let zoom = self.px as f32 / ppp;
-        let pan = -vec2(tx as f32, ty as f32) / ppp;
+        let k = self.over as f32;
+        let zoom = self.px as f32 * k / ppp;
+        let pan = -vec2(tx as f32 - MARGIN as f32, ty as f32 - MARGIN as f32) * k / ppp;
 
         if let Some(rx) = &self.shot {
             if let Ok(shot) = rx.try_recv() {
@@ -223,15 +244,34 @@ impl ExportJob {
 
     fn paste(&mut self, shot: &ColorImage, [tx, ty]: [u32; 2]) {
         let Some(img) = &mut self.image else { return };
+        let k = self.over;
         let [sw, sh] = shot.resolution();
+        // The enlarged piece, margins included.
+        let (pw, ph) = (self.tile_size[0] + 2 * MARGIN, self.tile_size[1] + 2 * MARGIN);
+        let (bw, bh) = ((pw * k).min(sw as u32), (ph * k).min(sh as u32));
         let pixels = shot.pixels();
-        let w = (self.tile_size[0].min(sw as u32)).min(self.size[0] - tx);
-        let h = (self.tile_size[1].min(sh as u32)).min(self.size[1] - ty);
+        let mut big = image::RgbaImage::new(bw, bh);
+        for y in 0..bh {
+            for x in 0..bw {
+                let c = pixels[y as usize * sw + x as usize];
+                big.put_pixel(x, y, image::Rgba([c.r(), c.g(), c.b(), 255]));
+            }
+        }
+        let small = if k > 1 { image::imageops::resize(&big, bw / k, bh / k, image::imageops::FilterType::Lanczos3) } else { big };
+        let w = self.tile_size[0].min(small.width().saturating_sub(MARGIN)).min(self.size[0] - tx);
+        let h = self.tile_size[1].min(small.height().saturating_sub(MARGIN)).min(self.size[1] - ty);
         for y in 0..h {
             for x in 0..w {
-                let c = pixels[y as usize * sw + x as usize];
-                img.put_pixel(tx + x, ty + y, image::Rgba([c.r(), c.g(), c.b(), 255]));
+                img.put_pixel(tx + x, ty + y, *small.get_pixel(x + MARGIN, y + MARGIN));
             }
         }
     }
+}
+
+/// Picture pixels drawn around each piece and then cut off, so the filter has neighbours there.
+const MARGIN: u32 = 4;
+
+/// How many times bigger to draw: up to about 256 pixels per square, at most 4 times.
+fn oversample(px: u32) -> u32 {
+    ((256 + px / 2) / px.max(1)).clamp(1, 4)
 }

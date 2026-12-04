@@ -169,6 +169,9 @@ pub struct Canvas {
     pub locked: bool,
     /// Set while exporting: no input, no cursor preview, no selection outline.
     pub exporting: bool,
+    /// Line widths in screen pixels are multiplied by this (an export draws enlarged, then
+    /// shrinks the picture).
+    pub line_scale: f32,
     /// Markers of the scheme room being edited (None when editing an ordinary map).
     pub markers: Option<Vec<Marker>>,
     pub marker_kind: MarkerKind,
@@ -227,6 +230,7 @@ impl Default for Canvas {
             rotate_step: 15.0,
             locked: false,
             exporting: false,
+            line_scale: 1.0,
             markers: None,
             marker_kind: MarkerKind::Key,
             marker_number: 1,
@@ -1354,8 +1358,8 @@ impl Canvas {
         if self.grid_style.beveled {
             // Floorplan Generator's look: a dark line, and a light line just below / right of it,
             // each one image pixel wide at 64 pixels per square (never thinner than a screen pixel).
-            let px = 1.0 / painter.ctx().pixels_per_point();
-            let w = (z / 64.0).clamp(px, 1.5_f32.max(px));
+            let px = self.line_scale / painter.ctx().pixels_per_point();
+            let w = (z / 64.0).clamp(px, (1.5 * self.line_scale).max(px));
             let dark = Color32::from_rgba_unmultiplied(82, 82, 82, (125.0 * fade) as u8);
             let light = Color32::from_rgba_unmultiplied(185, 185, 185, (88.0 * fade) as u8);
             for x in x0..=x1 {
@@ -1370,7 +1374,7 @@ impl Canvas {
             }
         } else {
             let [r, g, b, a] = self.grid_style.color;
-            let c = Stroke::new(self.grid_style.width, Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * fade) as u8));
+            let c = Stroke::new(self.grid_style.width * self.line_scale, Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * fade) as u8));
             for x in x0..=x1 {
                 painter.line_segment([to_screen(x as f32, y0 as f32), to_screen(x as f32, y1 as f32)], c);
             }

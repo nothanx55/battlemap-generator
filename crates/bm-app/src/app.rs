@@ -1674,6 +1674,7 @@ impl BattlemapApp {
                 self.canvas.set_view(zoom, pan);
                 self.canvas.show_grid = job.grid;
                 self.canvas.exporting = true;
+                self.canvas.line_scale = job.oversampling() as f32;
             }
             crate::export::Step::Saving => {}
             crate::export::Step::Finished(result) => {
@@ -1681,6 +1682,7 @@ impl BattlemapApp {
                 self.canvas.set_view(zoom, pan);
                 self.canvas.show_grid = grid;
                 self.canvas.exporting = false;
+                self.canvas.line_scale = 1.0;
                 self.export_job = None;
                 self.message = Some(match result {
                     Ok(path) if self.export_opts.foundry => {
