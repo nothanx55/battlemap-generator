@@ -159,6 +159,8 @@ pub struct BattlemapApp {
     title: String,
     menu_open: bool,
     help_open: bool,
+    /// The reference maps and pictures window.
+    refs_open: bool,
     hide_ui: bool,
     renaming_plane: Option<String>,
     missing: crate::missing::Missing,
@@ -268,6 +270,7 @@ impl BattlemapApp {
             title: String::new(),
             menu_open: false,
             help_open: false,
+            refs_open: false,
             hide_ui: false,
             renaming_plane: None,
             missing: Default::default(),
@@ -437,6 +440,7 @@ impl BattlemapApp {
             doc.imported_from = Some(name);
         }
         self.canvas.markers = Some(markers);
+        self.canvas.keys.reset();
         self.canvas.tool = Tool::Markers;
         self.missing.check_after_open();
     }
@@ -452,6 +456,7 @@ impl BattlemapApp {
                     doc.imported_from = Some(r.name);
                 }
                 self.canvas.markers = Some(r.markers);
+                self.canvas.keys.reset();
                 self.canvas.tool = Tool::Markers;
                 self.missing.check_after_open();
             }
@@ -633,6 +638,15 @@ impl BattlemapApp {
     }
 
     fn undo(&mut self, redo: bool) {
+        // While putting keys in a scheme room, undo works on the keys first.
+        if self.canvas.tool == crate::canvas::Tool::Markers && self.canvas.keys.can_undo(redo) {
+            if let (Some(ms), Some(doc)) = (&mut self.canvas.markers, &mut self.doc) {
+                if self.canvas.keys.undo(ms, redo) {
+                    doc.dirty = true;
+                }
+                return;
+            }
+        }
         if let Some(doc) = &mut self.doc {
             let ok = if redo { doc.history.redo(&mut doc.map) } else { doc.history.undo(&mut doc.map) };
             if ok {
@@ -672,6 +686,9 @@ impl BattlemapApp {
         }
         if open {
             self.request(Pending::Open(None));
+        }
+        if self.doc.is_some() && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::R))) {
+            self.refs_open = !self.refs_open;
         }
     }
 
@@ -734,6 +751,14 @@ impl BattlemapApp {
                             }
                         }
                     });
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Reference maps and pictures…   Ctrl+R"))
+                    .on_hover_text("Show other maps beside this one (to continue their edges) or a map or picture over it (to copy it)")
+                    .clicked()
+                {
+                    self.menu_open = false;
+                    self.refs_open = true;
                 }
                 if ui.add_enabled(has_doc, egui::Button::new("Missing images…")).on_hover_text("Replace images this map uses that are not in your library").clicked() {
                     self.menu_open = false;
@@ -827,6 +852,8 @@ impl BattlemapApp {
                         ("Esc", "menu, or close what is open"),
                         ("Ctrl+S / O / N", "save / open / new"),
                         ("Ctrl+Z / Ctrl+Y", "undo / redo"),
+                        ("Ctrl+R", "reference maps and pictures"),
+                        ("Alt+drag", "move the chosen reference map or picture"),
                     ]),
                 ];
                 let col_w = 390.0;
@@ -1472,6 +1499,18 @@ impl eframe::App for BattlemapApp {
             self.info_panel(&ctx);
             self.tool_column(&ctx);
             self.plane_tabs(&ctx);
+        }
+        if let Some(doc) = &mut self.doc {
+            if crate::reference::window(&ctx, framed(), &mut self.refs_open, &mut doc.map, &mut self.canvas) {
+                doc.dirty = true;
+            }
+            let c = &mut self.canvas;
+            if let (false, crate::canvas::Tool::Markers, Some(ms)) = (self.hide_ui, c.tool, &mut c.markers) {
+                let size = doc.map.planes.get(c.plane).map_or((0, 0), |p| (p.width, p.height));
+                if c.keys.window(&ctx, framed(), ms, &mut c.marker_number, &mut c.marker_kind, size) {
+                    doc.dirty = true;
+                }
+            }
         }
         if !self.hide_ui {
             self.status_line(&ctx);

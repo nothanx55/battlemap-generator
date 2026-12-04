@@ -360,13 +360,66 @@ pub struct Map {
     pub terrain_palette: Vec<AssetRef>,
     pub icon_palette: Vec<AssetRef>,
     pub planes: Vec<Plane>,
+    /// Other maps or pictures shown beside, under or over this one while editing (never part of
+    /// the map itself, never exported).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<Reference>,
+}
+
+/// Another map (.bmap / .illf) or a picture shown with the map as a guide: beside it, to
+/// continue its edges, or over it, to copy it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    /// Full path of the file.
+    pub path: String,
+    /// Where its top-left corner is, in squares of this map (may be negative or fractional).
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    /// 0..=1.
+    #[serde(default = "one")]
+    pub opacity: f32,
+    /// Drawn over this map (to copy it) instead of under it.
+    #[serde(default)]
+    pub over: bool,
+    /// Drawn as outlines (walls, floor borders, icon outlines) instead of as a picture.
+    #[serde(default)]
+    pub outlines: bool,
+    /// Level of the other map to show.
+    #[serde(default)]
+    pub plane: usize,
+    /// Pictures: how many of its pixels make one square.
+    #[serde(default = "sixty_four")]
+    pub px_per_square: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn sixty_four() -> f32 {
+    64.0
+}
+
+impl Reference {
+    pub fn new(path: String) -> Self {
+        Self { path, x: 0.0, y: 0.0, visible: true, opacity: 1.0, over: false, outlines: false, plane: 0, px_per_square: 64.0 }
+    }
+
+    /// File name without folders.
+    pub fn name(&self) -> &str {
+        self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path)
+    }
 }
 
 pub const FORMAT_VERSION: u32 = 1;
 
 impl Map {
     pub fn new(width: u32, height: u32, base: Option<AssetRef>) -> Self {
-        let mut m = Map { version: FORMAT_VERSION, terrain_palette: Vec::new(), icon_palette: Vec::new(), planes: Vec::new() };
+        let mut m = Map { version: FORMAT_VERSION, terrain_palette: Vec::new(), icon_palette: Vec::new(), planes: Vec::new(), references: Vec::new() };
         let floor = base.map_or(NONE, |r| m.terrain_index(r));
         m.planes.push(Plane::new("Ground", width, height, floor));
         m

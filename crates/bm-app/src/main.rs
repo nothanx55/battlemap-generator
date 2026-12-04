@@ -10,11 +10,13 @@ mod app;
 mod canvas;
 mod export;
 mod generate;
+mod keys;
 mod missing;
 mod render;
 mod rooms;
 mod textures;
 mod picker;
+mod reference;
 mod thumbs;
 
 /// Set once the first frame has been drawn. A crash before that is treated as a graphics

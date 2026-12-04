@@ -1,10 +1,10 @@
 //! The map view: drawing the map and handling the editing tools.
 
-use crate::render::{Detail, Look, MapRenderer};
+use crate::render::{Detail, Frame, Look, MapRenderer};
 use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
-use bm_core::map::{AssetRef, Edge, History, IconInstance, IconLink, Map, Turn, MAX_ELEVATION, MIN_ELEVATION, NONE};
+use bm_core::map::{AssetRef, Edge, History, IconInstance, IconLink, Map, Plane, Turn, MAX_ELEVATION, MIN_ELEVATION, NONE};
 use bm_core::scheme::{Marker, MarkerKind};
 use eframe::egui::{
     self, epaint::Vertex, pos2, vec2, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureId,
@@ -176,6 +176,8 @@ pub struct Canvas {
     pub markers: Option<Vec<Marker>>,
     pub marker_kind: MarkerKind,
     pub marker_number: u32,
+    /// Colours, finding, selecting and moving keys of the scheme room.
+    pub keys: crate::keys::KeyTools,
     /// Waiting for a click on the icon that the icon with this index should depend on.
     pub linking: Option<(usize, bool)>,
     ctrl_held: bool,
@@ -186,12 +188,13 @@ pub struct Canvas {
     stroke: Option<StrokeState>,
     pending_rotate: f32,
     pending_scale: f32,
-    resolved_terrain: Vec<Option<u32>>,
-    /// Orientation of each terrain palette entry.
-    terrain_turns: Vec<Turn>,
-    resolved_icons: Vec<Option<u32>>,
-    resolved_key: (usize, usize, usize),
-    renderer: MapRenderer,
+    layer: MapLayer,
+    /// Loaded reference maps and pictures, by path.
+    pub refs: std::collections::HashMap<String, crate::reference::RefView>,
+    /// Reference (index in the map's list) that Alt+drag moves.
+    pub ref_move: Option<usize>,
+    /// Alt+drag in progress: pointer start and the reference's start position.
+    ref_drag: Option<(Pos2, f32, f32)>,
 }
 
 struct StrokeState {
@@ -234,6 +237,7 @@ impl Default for Canvas {
             markers: None,
             marker_kind: MarkerKind::Key,
             marker_number: 1,
+            keys: Default::default(),
             linking: None,
             ctrl_held: false,
             shift_held: false,
@@ -243,11 +247,10 @@ impl Default for Canvas {
             stroke: None,
             pending_rotate: 0.0,
             pending_scale: 1.0,
-            resolved_terrain: Vec::new(),
-            terrain_turns: Vec::new(),
-            resolved_icons: Vec::new(),
-            resolved_key: (usize::MAX, 0, 0),
-            renderer: MapRenderer::default(),
+            layer: MapLayer::default(),
+            refs: Default::default(),
+            ref_move: None,
+            ref_drag: None,
         }
     }
 }
@@ -283,12 +286,11 @@ const MISSING: Color32 = Color32::from_rgb(110, 40, 60);
 impl Canvas {
     /// Call when a different map is loaded.
     pub fn reset_view(&mut self) {
-        self.renderer.clear();
+        self.layer.invalidate();
         self.fitted = false;
         self.plane = 0;
         self.selected_icon = None;
         self.stroke = None;
-        self.resolved_key = (usize::MAX, 0, 0);
     }
 
     pub fn view(&self) -> (f32, Vec2) {
@@ -303,28 +305,27 @@ impl Canvas {
 
     /// Call after the library changes, so map references are looked up again.
     pub fn library_changed(&mut self) {
-        self.renderer.clear();
-        self.resolved_key = (usize::MAX, 0, 0);
+        self.layer.invalidate();
     }
 
     /// Number of map references not found in the library.
     pub fn missing_count(&self) -> usize {
-        self.resolved_terrain.iter().chain(&self.resolved_icons).filter(|r| r.is_none()).count()
+        self.layer.resolved_terrain.iter().chain(&self.layer.resolved_icons).filter(|r| r.is_none()).count()
     }
 
     fn resolve(&mut self, map: &Map, env: &Env) {
-        let key = (env.assets.len(), map.terrain_palette.len(), map.icon_palette.len());
-        if key == self.resolved_key {
-            return;
-        }
-        self.resolved_key = key;
-        self.terrain_turns = map.terrain_palette.iter().map(|r| r.turn).collect();
-        self.resolved_terrain = map.terrain_palette.iter().map(|r| env.index.find(AssetKind::Terrain, r)).collect();
-        self.resolved_icons = map.icon_palette.iter().map(|r| env.index.find(AssetKind::Icon, r)).collect();
+        self.layer.resolve(map, env);
     }
 
     /// Icon size in squares at scale 1, from the image's pixel size (64 px per square).
     fn icon_size(icon_tex: &TextureCache, assets: &[Asset], asset: Option<u32>) -> (f32, f32) {
+        icon_size(icon_tex, assets, asset)
+    }
+}
+
+/// Icon size in squares at scale 1, from the image's pixel size (64 px per square).
+fn icon_size(icon_tex: &TextureCache, assets: &[Asset], asset: Option<u32>) -> (f32, f32) {
+    {
         let Some(id) = asset else { return (1.0, 1.0) };
         match icon_tex.original_size(id) {
             Some([w, h]) => (w as f32 / 64.0, h as f32 / 64.0),
@@ -334,7 +335,9 @@ impl Canvas {
             },
         }
     }
+}
 
+impl Canvas {
     /// Default size for a newly placed icon: fits its footprint when the name gives one
     /// (e.g. "Table 2x1"), otherwise the image's own size at 64 pixels per square.
     fn auto_scale(env: &Env, id: u32) -> f32 {
@@ -422,6 +425,12 @@ impl Canvas {
             ui.checkbox(&mut self.snap, "Snap to half squares (G)");
         }
         if self.tool == Tool::Markers {
+            ui.horizontal(|ui| {
+                use crate::keys::MarkerMode;
+                ui.selectable_value(&mut self.keys.mode, MarkerMode::Paint, "Paint").on_hover_text("Click or drag to put markers; right button removes");
+                ui.selectable_value(&mut self.keys.mode, MarkerMode::Select, "Select & move")
+                    .on_hover_text("Click a key or drag a box; then drag, arrow keys, flip, turn, copy (Ctrl+C) and paste (Ctrl+V)");
+            });
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.marker_kind, MarkerKind::Key, "Key");
                 ui.selectable_value(&mut self.marker_kind, MarkerKind::PriorityKey, "Priority key")
@@ -606,9 +615,16 @@ impl Canvas {
             self.fitted = true;
         }
 
+        if let Some((x, y)) = self.keys.fly_to.take() {
+            self.zoom = self.zoom.max(24.0);
+            self.pan = rect.size() / 2.0 - vec2(x, y) * self.zoom;
+        }
+        self.sync_references(ui.ctx(), map, &mut out);
         if !self.exporting {
             self.handle_view_input(ui, &resp, rect, env);
-            self.handle_edit_input(ui, &resp, map, history, env, rect.min + self.pan, &mut out);
+            if !self.move_reference(ui, &resp, map, &mut out) {
+                self.handle_edit_input(ui, &resp, map, history, env, rect.min + self.pan, &mut out);
+            }
         }
         self.resolve(map, env);
         let origin = rect.min + self.pan;
@@ -668,7 +684,7 @@ impl Canvas {
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
                             above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None,
                         };
-                        self.draw_icon(&painter, env, Some(id), &ghost, origin, 0.6);
+                        draw_icon(&painter, env, Some(id), &ghost, origin, self.zoom, 0.6);
                     }
                 }
                 Tool::Markers => {
@@ -678,6 +694,59 @@ impl Canvas {
             }
         }
         out
+    }
+
+    /// Loads references the map lists, forgets the others, and picks up finished loads.
+    fn sync_references(&mut self, ctx: &egui::Context, map: &mut Map, out: &mut Output) {
+        let max_side = ctx.input(|i| i.max_texture_side).min(16384);
+        self.refs.retain(|k, _| map.references.iter().any(|r| &r.path == k));
+        for r in &mut map.references {
+            let view = self.refs.entry(r.path.clone()).or_insert_with(|| crate::reference::RefView::load(&r.path, max_side));
+            view.poll(ctx, r.name());
+            // A new picture starts as wide as the map.
+            if r.px_per_square <= 0.0 {
+                if let (Some([w, _]), Some(p)) = (view.picture_size(), map.planes.first()) {
+                    r.px_per_square = w as f32 / p.width.max(1) as f32;
+                    out.changed = true;
+                }
+            }
+        }
+        if self.ref_move.is_some_and(|i| i >= map.references.len()) {
+            self.ref_move = None;
+        }
+    }
+
+    /// Alt+drag moves the chosen reference (by whole squares for maps; Shift: freely).
+    /// Returns true while it takes the mouse.
+    fn move_reference(&mut self, ui: &egui::Ui, resp: &egui::Response, map: &mut Map, out: &mut Output) -> bool {
+        let Some(ri) = self.ref_move else {
+            self.ref_drag = None;
+            return false;
+        };
+        let (alt, shift, pressed, down, pos) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
+        if !down {
+            self.ref_drag = None;
+        }
+        if self.locked || !(alt || self.ref_drag.is_some()) {
+            return false;
+        }
+        let Some(r) = map.references.get_mut(ri) else { return false };
+        if pressed && resp.hovered() {
+            if let Some(p) = pos {
+                self.ref_drag = Some((p, r.x, r.y));
+            }
+        }
+        if let (Some((p0, x0, y0)), Some(p)) = (self.ref_drag, pos) {
+            let d = (p - p0) / self.zoom;
+            let free = shift || crate::reference::is_picture(&r.path);
+            let (nx, ny) = if free { (x0 + d.x, y0 + d.y) } else { ((x0 + d.x).round(), (y0 + d.y).round()) };
+            if (nx, ny) != (r.x, r.y) {
+                r.x = nx;
+                r.y = ny;
+                out.changed = true;
+            }
+        }
+        true
     }
 
     fn snap_point(&self, x: f32, y: f32) -> (f32, f32) {
@@ -898,11 +967,11 @@ impl Canvas {
                     self.ghost_layer = layer(self.ghost_layer);
                 }
             }
-            if k.del {
+            if k.del && self.tool != Tool::Markers {
                 // The selected icon, or else the icon under the cursor.
                 let target = self.selected_icon.filter(|_| self.tool == Tool::Select).or_else(|| {
                     let h = hover?;
-                    let (resolved, icon_tex, assets) = (&self.resolved_icons, &*env.icon_tex, env.assets);
+                    let (resolved, icon_tex, assets) = (&self.layer.resolved_icons, &*env.icon_tex, env.assets);
                     map.planes[pi].icon_at(h.x, h.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()))
                 });
                 if let Some(i) = target.filter(|&i| i < map.planes[pi].icons.len()) {
@@ -960,9 +1029,27 @@ impl Canvas {
 
         // Room markers: put or remove while a button is held.
         if self.tool == Tool::Markers {
+            let size = (map.planes[pi].width, map.planes[pi].height);
+            if let Some(ms) = &mut self.markers {
+                if !typing && !self.locked {
+                    let h = hover.map(|h| (h.x.floor() as i32, h.y.floor() as i32));
+                    out.changed |= self.keys.keys(ui, ms, h, size);
+                }
+                if self.keys.mode == crate::keys::MarkerMode::Select {
+                    if let Some(p) = pos {
+                        let active = !self.locked && resp.hovered() && !(space && !typing);
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        out.changed |= self.keys.select_input(ms, p, active, p_pressed, p_down, s_pressed, shift, size);
+                    }
+                    return;
+                }
+            }
             if let (Some(ms), Some(p)) = (&mut self.markers, pos) {
                 let plane = &map.planes[pi];
                 let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+                if (p_pressed || s_pressed) && resp.hovered() && plane.contains(x, y) && !self.locked && !(space && !typing) {
+                    self.keys.snapshot(ms);
+                }
                 if !self.locked && resp.hovered() && !(space && !typing) && plane.contains(x, y) && (p_down || s_down || p_pressed || s_pressed) {
                     let (x, y) = (x as u32, y as u32);
                     let before = ms.len();
@@ -1046,7 +1133,7 @@ impl Canvas {
         let picks = !primary && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
         if picks {
             let (ctrl, shift) = (self.ctrl_held, self.shift_held);
-            let (resolved, icon_tex) = (&self.resolved_icons, &*env.icon_tex);
+            let (resolved, icon_tex) = (&self.layer.resolved_icons, &*env.icon_tex);
             let hit = if self.tool == Tool::Wall {
                 None
             } else {
@@ -1060,7 +1147,7 @@ impl Canvas {
                     return;
                 }
                 let ic = map.planes[pi].icons[i].clone();
-                out.picked_icon = self.resolved_icons.get(ic.icon as usize).copied().flatten();
+                out.picked_icon = self.layer.resolved_icons.get(ic.icon as usize).copied().flatten();
                 out.picked_scale = Some(ic.scale);
                 self.ghost_angle = ic.angle;
                 self.ghost_mirror_x = ic.mirror_x;
@@ -1155,7 +1242,7 @@ impl Canvas {
                     self.linking = None;
                     return;
                 }
-                let (resolved, icon_tex) = (&self.resolved_icons, &*env.icon_tex);
+                let (resolved, icon_tex) = (&self.layer.resolved_icons, &*env.icon_tex);
                 let hit = map.planes[pi]
                     .icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()));
                 // Finishing a link: the clicked icon becomes the condition of the selected one.
@@ -1245,93 +1332,39 @@ impl Canvas {
 
     // ------------------------------------------------------------------ drawing
 
-    fn look(&self, t: u16, env: &mut Env, screen_px_per_square: f32) -> Look {
-        let id = self.resolved_terrain.get(t as usize).copied().flatten();
-        let attrs = id.and_then(|id| match &env.assets[id as usize].attrs {
-            Attrs::Terrain(a) => Some(a.clone()),
-            _ => None,
-        });
-        let attrs = attrs.unwrap_or_default();
-        // Sharpest copy that the current zoom can show (screen pixels per pixel of the original).
-        let tex = id.and_then(|id| {
-            let t = env.terrain_tex.get(id, || asset_path(env.roots, &env.assets[id as usize]))?;
-            let per_square = t.original[0] as f32 / repeat(t.original, attrs.px_per_square).0;
-            Some((t.for_scale(screen_px_per_square / per_square.max(1.0)), t.original))
-        });
-        let missing = id.is_none_or(|id| env.terrain_tex.failed(id));
-        let (rw, rh) = tex.map_or((1.0, 1.0), |(_, o)| repeat(o, attrs.px_per_square));
-        Look {
-            tex: tex.map(|(t, _)| t),
-            repeat: (rw, rh),
-            placeholder: if missing { MISSING } else { LOADING },
-            straightness: attrs.straightness,
-            fuzziness: attrs.fuzziness,
-            wall: attrs.wall,
-            casts_no_shadow: attrs.casts_no_shadow,
-            black_border: attrs.black_border,
-            turn: self.terrain_turns.get(t as usize).copied().unwrap_or_default(),
-            turn_on_vertical_walls: attrs.turn_on_vertical_walls,
-        }
-    }
-
     fn draw(&mut self, painter: &egui::Painter, clip: Rect, map: &Map, env: &mut Env, origin: Pos2) {
         let plane = &map.planes[self.plane];
         let z = self.zoom;
         let to_screen = |x: f32, y: f32| origin + vec2(x, y) * z;
 
-        // Visible squares only.
-        let x0 = (((clip.min.x - origin.x) / z).floor().max(0.0) as u32).min(plane.width);
-        let x1 = (((clip.max.x - origin.x) / z).ceil().max(0.0) as u32).min(plane.width);
-        let y0 = (((clip.min.y - origin.y) / z).floor().max(0.0) as u32).min(plane.height);
-        let y1 = (((clip.max.y - origin.y) / z).ceil().max(0.0) as u32).min(plane.height);
-
         let map_rect = Rect::from_min_max(to_screen(0.0, 0.0), to_screen(plane.width as f32, plane.height as f32));
         painter.rect_filled(map_rect, 0.0, Color32::from_gray(30));
 
-        // Floors, borders, shadows: built in blocks and kept until something changes.
-        let world_clip = Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32));
-        let range = MapRenderer::block_range(plane, world_clip);
-        let mut looks: Vec<Option<Look>> = vec![None; map.terrain_palette.len()];
-        for t in MapRenderer::visible_terrains(plane, range) {
-            if let Some(slot) = looks.get_mut(t as usize) {
-                *slot = Some(self.look(t, env, z * painter.ctx().pixels_per_point()));
-            }
+        // Reference maps and pictures under the map (beside it, or showing through empty squares).
+        if !self.exporting {
+            self.draw_references(painter, clip, map, env, origin, false);
         }
-        let frame = self.renderer.prepare(painter.ctx(), self.plane, plane, &looks, range, Detail::for_zoom(z), origin, z);
-        self.renderer.draw_floors(painter, &frame);
 
+        let (frame, range) = self.layer.draw_floors(painter, clip, map, self.plane, env, origin, z);
         if self.show_grid && z >= 6.0 {
-            self.draw_grid(painter, (x0, x1, y0, y1), &to_screen);
+            self.draw_grid(painter, range, &to_screen);
         }
+        self.layer.draw_rest(painter, &frame, map, self.plane, env, origin, z, range);
 
-        // Icons below walls, walls, then the other icons.
-        let visible = |ic: &IconInstance| {
-            let r = 4.0 * ic.scale.max(1.0) + 8.0;
-            ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32
-        };
-        let order = plane.draw_order();
-        for &i in order.iter().filter(|&&i| !plane.icons[i].above_walls && visible(&plane.icons[i])) {
-            let ic = &plane.icons[i];
-            let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
-            self.draw_icon(painter, env, a, ic, origin, 1.0);
-        }
-        self.renderer.draw_walls(painter, &frame);
-        for &i in order.iter().filter(|&&i| plane.icons[i].above_walls && visible(&plane.icons[i])) {
-            let ic = &plane.icons[i];
-            let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
-            self.draw_icon(painter, env, a, ic, origin, 1.0);
+        if !self.exporting {
+            self.draw_references(painter, clip, map, env, origin, true);
         }
 
         // Selection outline.
         if let Some(ic) = self.selected_icon.filter(|_| !self.exporting).and_then(|i| plane.icons.get(i)) {
-            let a = self.resolved_icons.get(ic.icon as usize).copied().flatten();
-            let (w, h) = Self::icon_size(env.icon_tex, env.assets, a);
-            let pts = self.icon_corners(ic, w, h, origin, 1.0).to_vec();
+            let a = self.layer.icon_asset(ic.icon);
+            let (w, h) = icon_size(env.icon_tex, env.assets, a);
+            let pts = icon_corners(ic, w, h, origin, z, 1.0).to_vec();
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, Color32::from_rgb(90, 200, 255))));
         }
 
         if let Some(ms) = self.markers.as_ref().filter(|_| !self.exporting) {
-            draw_markers(painter, ms, &to_screen, z);
+            self.keys.draw(painter, ms, &to_screen, z);
             // Icon links: a line from the icon that decides to the icon that depends on it.
             for ic in &plane.icons {
                 let Some(l) = ic.link else { continue };
@@ -1346,6 +1379,18 @@ impl Canvas {
         }
 
         painter.rect_stroke(map_rect, 0.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
+    }
+
+    /// The map's references that are drawn under (`over` false) or over it.
+    fn draw_references(&mut self, painter: &egui::Painter, clip: Rect, map: &Map, env: &mut Env, origin: Pos2, over: bool) {
+        let z = self.zoom;
+        for r in map.references.iter().filter(|r| r.visible && r.over == over) {
+            let Some(view) = self.refs.get_mut(&r.path) else { continue };
+            let o = origin + vec2(r.x, r.y) * z;
+            let mut p = painter.clone();
+            p.set_opacity(r.opacity);
+            view.draw(&p, clip, r, env, o, z);
+        }
     }
 
     /// Grid lines over the floors.
@@ -1384,81 +1429,227 @@ impl Canvas {
         }
     }
 
-    fn icon_corners(&self, ic: &IconInstance, w: f32, h: f32, origin: Pos2, grow: f32) -> [Pos2; 4] {
-        let (hw, hh) = (w * ic.scale * grow / 2.0, h * ic.scale * grow / 2.0);
-        let (s, c) = ic.angle.to_radians().sin_cos();
-        let centre = origin + vec2(ic.x, ic.y) * self.zoom;
-        [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(lx, ly)| centre + vec2(lx * c - ly * s, lx * s + ly * c) * self.zoom)
-    }
+}
 
-    fn draw_icon(&self, painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &IconInstance, origin: Pos2, alpha: f32) {
-        let info = asset.and_then(|id| tex_info(env.icon_tex, env.assets, env.roots, id));
-        let (w, h) = Self::icon_size(env.icon_tex, env.assets, asset);
-        let Some((tex, _)) = info else {
-            // Not loaded yet (or missing): an outline as placeholder.
-            let col = if asset.is_none_or(|id| env.icon_tex.failed(id)) { MISSING } else { Color32::from_gray(120) };
-            let pts = self.icon_corners(ic, w, h, origin, 1.0).to_vec();
-            painter.add(Shape::closed_line(pts, Stroke::new(1.0, col)));
-            return;
-        };
-        let (u0, u1) = if ic.mirror_x { (1.0, 0.0) } else { (0.0, 1.0) };
-        let (v0, v1) = if ic.mirror_y { (1.0, 0.0) } else { (0.0, 1.0) };
-        let uvs = [pos2(u0, v0), pos2(u1, v0), pos2(u1, v1), pos2(u0, v1)];
-        let quad = |grow: f32, color: Color32| {
-            let mut m = Mesh::with_texture(tex);
-            for (p, uv) in self.icon_corners(ic, w, h, origin, grow).into_iter().zip(uvs) {
-                m.vertices.push(Vertex { pos: p, uv, color });
-            }
-            m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-            Shape::mesh(m)
-        };
-        if ic.glow && alpha >= 1.0 {
-            // Shadow in two parts, each built from copies of the icon in black: a tight, dark
-            // contact shadow that hugs its outline (so it sits on the ground instead of floating
-            // over it), and a wider, soft shadow falling down and to the right.
-            let z = self.zoom;
-            let ring = |count: usize, centre: Vec2, radius: f32, a: u8| {
-                for k in 0..count {
-                    let ang = k as f32 * std::f32::consts::TAU / count as f32 + 0.3;
-                    let off = (centre + vec2(ang.cos(), ang.sin()) * radius) * z;
-                    if let Shape::Mesh(mut m) = quad(1.0, Color32::from_black_alpha(a)) {
-                        let m = std::sync::Arc::make_mut(&mut m);
-                        m.translate(off);
-                        painter.add(Shape::mesh(m.clone()));
-                    }
-                }
-            };
-            ring(8, vec2(0.03, 0.055), 0.07, 9);
-            ring(8, vec2(0.02, 0.035), 0.04, 13);
-            ring(6, vec2(0.006, 0.012), 0.014, 24);
+/// Everything needed to draw one map: its palette looked up in the library, and its floors and
+/// walls built into blocks (kept until something changes).
+pub struct MapLayer {
+    pub resolved_terrain: Vec<Option<u32>>,
+    /// Orientation of each terrain palette entry.
+    terrain_turns: Vec<Turn>,
+    pub resolved_icons: Vec<Option<u32>>,
+    resolved_key: (usize, usize, usize),
+    renderer: MapRenderer,
+}
+
+impl Default for MapLayer {
+    fn default() -> Self {
+        Self {
+            resolved_terrain: Vec::new(),
+            terrain_turns: Vec::new(),
+            resolved_icons: Vec::new(),
+            resolved_key: (usize::MAX, 0, 0),
+            renderer: MapRenderer::default(),
         }
-        painter.add(quad(1.0, Color32::from_white_alpha((alpha * 255.0) as u8)));
     }
 }
 
-/// Keys, priority keys and blocked squares of a scheme room, drawn over the map.
-fn draw_markers(painter: &egui::Painter, markers: &[Marker], to_screen: &dyn Fn(f32, f32) -> Pos2, z: f32) {
-    for m in markers {
-        let r = Rect::from_min_max(to_screen(m.x as f32, m.y as f32), to_screen(m.x as f32 + 1.0, m.y as f32 + 1.0));
-        match m.kind {
-            MarkerKind::Blocked => {
-                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(200, 40, 40, 70));
-                if z >= 10.0 {
-                    let s = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 90, 90, 200));
-                    let d = r.shrink(r.width() * 0.3);
-                    painter.line_segment([d.left_top(), d.right_bottom()], s);
-                    painter.line_segment([d.right_top(), d.left_bottom()], s);
-                }
+impl MapLayer {
+    pub fn invalidate(&mut self) {
+        self.renderer.clear();
+        self.resolved_key = (usize::MAX, 0, 0);
+    }
+
+    pub fn resolve(&mut self, map: &Map, env: &Env) {
+        let key = (env.assets.len(), map.terrain_palette.len(), map.icon_palette.len());
+        if key == self.resolved_key {
+            return;
+        }
+        self.resolved_key = key;
+        self.terrain_turns = map.terrain_palette.iter().map(|r| r.turn).collect();
+        self.resolved_terrain = map.terrain_palette.iter().map(|r| env.index.find(AssetKind::Terrain, r)).collect();
+        self.resolved_icons = map.icon_palette.iter().map(|r| env.index.find(AssetKind::Icon, r)).collect();
+    }
+
+    pub fn icon_asset(&self, i: u16) -> Option<u32> {
+        self.resolved_icons.get(i as usize).copied().flatten()
+    }
+
+    fn look(&self, t: u16, env: &mut Env, screen_px_per_square: f32) -> Look {
+        let id = self.resolved_terrain.get(t as usize).copied().flatten();
+        let attrs = id.and_then(|id| match &env.assets[id as usize].attrs {
+            Attrs::Terrain(a) => Some(a.clone()),
+            _ => None,
+        });
+        let attrs = attrs.unwrap_or_default();
+        // Sharpest copy that the current zoom can show (screen pixels per pixel of the original).
+        let tex = id.and_then(|id| {
+            let t = env.terrain_tex.get(id, || asset_path(env.roots, &env.assets[id as usize]))?;
+            let per_square = t.original[0] as f32 / repeat(t.original, attrs.px_per_square).0;
+            Some((t.for_scale(screen_px_per_square / per_square.max(1.0)), t.original))
+        });
+        let missing = id.is_none_or(|id| env.terrain_tex.failed(id));
+        let (rw, rh) = tex.map_or((1.0, 1.0), |(_, o)| repeat(o, attrs.px_per_square));
+        Look {
+            tex: tex.map(|(t, _)| t),
+            repeat: (rw, rh),
+            placeholder: if missing { MISSING } else { LOADING },
+            straightness: attrs.straightness,
+            fuzziness: attrs.fuzziness,
+            wall: attrs.wall,
+            casts_no_shadow: attrs.casts_no_shadow,
+            black_border: attrs.black_border,
+            turn: self.terrain_turns.get(t as usize).copied().unwrap_or_default(),
+            turn_on_vertical_walls: attrs.turn_on_vertical_walls,
+        }
+    }
+
+    /// Squares of the plane inside `clip` (screen), as x0, x1, y0, y1.
+    pub fn visible_squares(plane: &Plane, clip: Rect, origin: Pos2, z: f32) -> (u32, u32, u32, u32) {
+        let x0 = (((clip.min.x - origin.x) / z).floor().max(0.0) as u32).min(plane.width);
+        let x1 = (((clip.max.x - origin.x) / z).ceil().max(0.0) as u32).min(plane.width);
+        let y0 = (((clip.min.y - origin.y) / z).floor().max(0.0) as u32).min(plane.height);
+        let y1 = (((clip.max.y - origin.y) / z).ceil().max(0.0) as u32).min(plane.height);
+        (x0, x1, y0, y1)
+    }
+
+    /// Floors, borders and shadows of the visible part. Returns what `draw_rest` needs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_floors(&mut self, painter: &egui::Painter, clip: Rect, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32) -> (Frame, (u32, u32, u32, u32)) {
+        self.resolve(map, env);
+        let plane = &map.planes[pi];
+        let (x0, x1, y0, y1) = Self::visible_squares(plane, clip, origin, z);
+        let world_clip = Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32));
+        let range = MapRenderer::block_range(plane, world_clip);
+        let mut looks: Vec<Option<Look>> = vec![None; map.terrain_palette.len()];
+        for t in MapRenderer::visible_terrains(plane, range) {
+            if let Some(slot) = looks.get_mut(t as usize) {
+                *slot = Some(self.look(t, env, z * painter.ctx().pixels_per_point()));
             }
-            MarkerKind::Key | MarkerKind::PriorityKey => {
-                let priority = m.kind == MarkerKind::PriorityKey;
-                let fill = if priority { Color32::from_rgb(240, 130, 40) } else { Color32::from_rgb(235, 200, 70) };
-                painter.circle(r.center(), (r.width() * 0.38).max(3.0), fill, Stroke::new(1.5, Color32::BLACK));
-                if z >= 14.0 {
-                    let text = if priority { format!("!{}", m.number) } else { m.number.to_string() };
-                    painter.text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional((r.width() * 0.42).clamp(8.0, 22.0)), Color32::BLACK);
+        }
+        let frame = self.renderer.prepare(painter.ctx(), pi, plane, &looks, range, Detail::for_zoom(z), origin, z);
+        self.renderer.draw_floors(painter, &frame);
+        (frame, (x0, x1, y0, y1))
+    }
+
+    /// Icons below walls, walls, then the other icons.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rest(&self, painter: &egui::Painter, frame: &Frame, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, (x0, x1, y0, y1): (u32, u32, u32, u32)) {
+        let plane = &map.planes[pi];
+        let visible = |ic: &IconInstance| {
+            let r = 4.0 * ic.scale.max(1.0) + 8.0;
+            ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32
+        };
+        let order = plane.draw_order();
+        for &i in order.iter().filter(|&&i| !plane.icons[i].above_walls && visible(&plane.icons[i])) {
+            let ic = &plane.icons[i];
+            draw_icon(painter, env, self.icon_asset(ic.icon), ic, origin, z, 1.0);
+        }
+        self.renderer.draw_walls(painter, frame);
+        for &i in order.iter().filter(|&&i| plane.icons[i].above_walls && visible(&plane.icons[i])) {
+            let ic = &plane.icons[i];
+            draw_icon(painter, env, self.icon_asset(ic.icon), ic, origin, z, 1.0);
+        }
+    }
+
+    /// The map as lines: walls, borders between different floors or heights, icon outlines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_outlines(&mut self, painter: &egui::Painter, clip: Rect, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32) {
+        self.resolve(map, env);
+        let plane = &map.planes[pi];
+        let (x0, x1, y0, y1) = Self::visible_squares(plane, clip, origin, z);
+        let pt = |x: u32, y: u32| origin + vec2(x as f32, y as f32) * z;
+        let border = Stroke::new(1.2, Color32::from_rgb(255, 235, 160));
+        let wall = Stroke::new(3.0, Color32::from_rgb(90, 220, 255));
+        let key = |x: u32, y: u32| (plane.floor_at(x, y), plane.elevation_at(x, y));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if x + 1 < plane.width && key(x, y) != key(x + 1, y) {
+                    painter.line_segment([pt(x + 1, y), pt(x + 1, y + 1)], border);
+                }
+                if y + 1 < plane.height && key(x, y) != key(x, y + 1) {
+                    painter.line_segment([pt(x, y + 1), pt(x + 1, y + 1)], border);
                 }
             }
         }
+        for y in y0..y1 {
+            for x in x0..=x1.min(plane.width) {
+                if plane.wall(Edge::V { x, y }) != NONE {
+                    painter.line_segment([pt(x, y), pt(x, y + 1)], wall);
+                }
+            }
+        }
+        for y in y0..=y1.min(plane.height) {
+            for x in x0..x1 {
+                if plane.wall(Edge::H { x, y }) != NONE {
+                    painter.line_segment([pt(x, y), pt(x + 1, y)], wall);
+                }
+            }
+        }
+        let icon_line = Stroke::new(1.5, Color32::from_rgb(255, 140, 200));
+        for ic in &plane.icons {
+            if ic.x < x0 as f32 - 4.0 || ic.x > x1 as f32 + 4.0 || ic.y < y0 as f32 - 4.0 || ic.y > y1 as f32 + 4.0 {
+                continue;
+            }
+            let a = self.icon_asset(ic.icon);
+            if let Some(id) = a {
+                tex_info(env.icon_tex, env.assets, env.roots, id);
+            }
+            let (w, h) = icon_size(env.icon_tex, env.assets, a);
+            let pts = icon_corners(ic, w, h, origin, z, 1.0).to_vec();
+            painter.add(Shape::closed_line(pts, icon_line));
+            painter.circle_filled(origin + vec2(ic.x, ic.y) * z, 2.0, icon_line.color);
+        }
     }
+}
+
+fn icon_corners(ic: &IconInstance, w: f32, h: f32, origin: Pos2, zoom: f32, grow: f32) -> [Pos2; 4] {
+    let (hw, hh) = (w * ic.scale * grow / 2.0, h * ic.scale * grow / 2.0);
+    let (s, c) = ic.angle.to_radians().sin_cos();
+    let centre = origin + vec2(ic.x, ic.y) * zoom;
+    [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(lx, ly)| centre + vec2(lx * c - ly * s, lx * s + ly * c) * zoom)
+}
+
+fn draw_icon(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &IconInstance, origin: Pos2, zoom: f32, alpha: f32) {
+    let info = asset.and_then(|id| tex_info(env.icon_tex, env.assets, env.roots, id));
+    let (w, h) = icon_size(env.icon_tex, env.assets, asset);
+    let Some((tex, _)) = info else {
+        // Not loaded yet (or missing): an outline as placeholder.
+        let col = if asset.is_none_or(|id| env.icon_tex.failed(id)) { MISSING } else { Color32::from_gray(120) };
+        let pts = icon_corners(ic, w, h, origin, zoom, 1.0).to_vec();
+        painter.add(Shape::closed_line(pts, Stroke::new(1.0, col)));
+        return;
+    };
+    let (u0, u1) = if ic.mirror_x { (1.0, 0.0) } else { (0.0, 1.0) };
+    let (v0, v1) = if ic.mirror_y { (1.0, 0.0) } else { (0.0, 1.0) };
+    let uvs = [pos2(u0, v0), pos2(u1, v0), pos2(u1, v1), pos2(u0, v1)];
+    let quad = |grow: f32, color: Color32| {
+        let mut m = Mesh::with_texture(tex);
+        for (p, uv) in icon_corners(ic, w, h, origin, zoom, grow).into_iter().zip(uvs) {
+            m.vertices.push(Vertex { pos: p, uv, color });
+        }
+        m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        Shape::mesh(m)
+    };
+    if ic.glow && alpha >= 1.0 {
+        // Shadow in two parts, each built from copies of the icon in black: a tight, dark
+        // contact shadow that hugs its outline (so it sits on the ground instead of floating
+        // over it), and a wider, soft shadow falling down and to the right.
+        let z = zoom;
+        let ring = |count: usize, centre: Vec2, radius: f32, a: u8| {
+            for k in 0..count {
+                let ang = k as f32 * std::f32::consts::TAU / count as f32 + 0.3;
+                let off = (centre + vec2(ang.cos(), ang.sin()) * radius) * z;
+                if let Shape::Mesh(mut m) = quad(1.0, Color32::from_black_alpha(a)) {
+                    let m = std::sync::Arc::make_mut(&mut m);
+                    m.translate(off);
+                    painter.add(Shape::mesh(m.clone()));
+                }
+            }
+        };
+        ring(8, vec2(0.03, 0.055), 0.07, 9);
+        ring(8, vec2(0.02, 0.035), 0.04, 13);
+        ring(6, vec2(0.006, 0.012), 0.014, 24);
+    }
+    painter.add(quad(1.0, Color32::from_white_alpha((alpha * 255.0) as u8)));
 }
