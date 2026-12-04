@@ -76,6 +76,7 @@ impl Tool {
                 "Raises or lowers ground whatever its terrain",
                 "Right click: the opposite · 1-5: brush size",
                 "Ctrl +/-: raise / lower under cursor",
+                "S over a height edge: slope on / off (hold S and move along it)",
             ],
             Tool::Icon => &[
                 "Click to place · Right click: pick icon under cursor",
@@ -102,6 +103,8 @@ pub enum ElevationMode {
     Raise,
     Lower,
     Set,
+    /// Click or drag over height edges to make the ground slope there (right button: undo).
+    Slope,
 }
 
 pub struct Env<'a> {
@@ -183,6 +186,8 @@ pub struct Canvas {
     pub wall_level: Option<i8>,
     /// The terrain patch picked with P: level and one of its squares.
     pub selected_patch: Option<(usize, u32, u32)>,
+    /// While S is held: whether edges passed over become slopes (true) or edges again.
+    slope_drag: Option<bool>,
     pub ghost_layer: i8,
     /// Height that painted floors get (picked up with the right mouse button); None keeps heights.
     pub paint_level: Option<i8>,
@@ -260,6 +265,7 @@ impl Default for Canvas {
             window_size: 0.5,
             wall_level: None,
             selected_patch: None,
+            slope_drag: None,
             ghost_layer: 0,
             paint_level: None,
             rotate_step: 15.0,
@@ -481,6 +487,8 @@ impl Canvas {
                 ui.selectable_value(&mut self.elevation_mode, ElevationMode::Lower, "Lower");
                 ui.selectable_value(&mut self.elevation_mode, ElevationMode::Set, "Set to")
                     .on_hover_text("Paint an exact height. Right-click picks up the height under the cursor.");
+                ui.selectable_value(&mut self.elevation_mode, ElevationMode::Slope, "Slopes")
+                    .on_hover_text("Click or drag along height edges: the ground slopes there instead of dropping. Right button: back to an edge. (S over an edge does the same with any tool.)");
             });
             if self.elevation_mode == ElevationMode::Set {
                 ui.add(egui::Slider::new(&mut self.set_level, MIN_ELEVATION..=MAX_ELEVATION).text("height"));
@@ -545,17 +553,18 @@ impl Canvas {
 
     /// Settings of the picked terrain patch (P). Returns whether the map changed.
     /// `terrain` gives a terrain's name and whole-map look (edges, blend, black border, no shadow).
+    /// Returns whether the map changed, and a new whole-map look for a terrain, if one was set.
     #[allow(clippy::type_complexity)]
-    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (u8, u8, bool, bool))) -> bool {
-        let Some((pi, x, y)) = self.selected_patch else { return false };
+    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (u8, u8, bool, bool))) -> (bool, Option<(u16, (u8, u8, bool, bool))>) {
+        let Some((pi, x, y)) = self.selected_patch else { return (false, None) };
         let Some(plane) = map.planes.get(pi).filter(|p| x < p.width && y < p.height) else {
             self.selected_patch = None;
-            return false;
+            return (false, None);
         };
         let t = plane.floor_at(x, y);
         if t == NONE {
             self.selected_patch = None;
-            return false;
+            return (false, None);
         }
         let size = plane.patch_squares(x, y).len();
         let before = plane.clone();
@@ -567,7 +576,7 @@ impl Canvas {
             y,
             t,
             name: String::new(),
-            own: false,
+            own: true,
             straightness: whole.0,
             fuzziness: whole.1,
             black_border: whole.2,
@@ -586,30 +595,42 @@ impl Canvas {
             ui.label("Name");
             changed |= ui.add(egui::TextEdit::singleline(&mut rec.name).desired_width(140.0).hint_text("e.g. Courtyard lawn")).changed();
         });
-        changed |= ui
-            .checkbox(&mut rec.own, "Own look for this patch")
-            .on_hover_text("Off: the patch looks like the rest of its terrain (the whole-map look). On: the settings below apply to this patch only.")
-            .changed();
-        if rec.own {
-            let row = |ui: &mut egui::Ui, label: &str, v: &mut u8, names: [&str; 4]| -> bool {
-                let mut c = false;
-                ui.horizontal(|ui| {
-                    ui.add_sized(vec2(52.0, 18.0), egui::Label::new(label));
-                    for (k, n) in (1..=4u8).zip(names) {
-                        c |= ui.selectable_value(v, k, n).changed();
-                    }
-                });
-                c
-            };
-            changed |= row(ui, "Edges", &mut rec.straightness, ["Ragged", "Rough", "Slight", "Straight"]);
-            changed |= row(ui, "Blend", &mut rec.fuzziness, ["Crisp", "Soft", "Softer", "Softest"]);
+        // Each patch has its own look; or every patch of this terrain shares the whole-map look.
+        let mut same = !rec.own;
+        let mut global = None;
+        let mut equalize = false;
+        if ui
+            .checkbox(&mut same, format!("Same look for all {tname} on this level"))
+            .on_hover_text("On: every patch of this terrain looks the same (the settings below change them all). Off: this patch has its own look.")
+            .changed()
+        {
+            rec.own = !same;
+            (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) = whole;
+            equalize = same;
+            changed = true;
+        }
+        let mut v = if same { whole } else { (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) };
+        let row = |ui: &mut egui::Ui, label: &str, v: &mut u8, names: [&str; 4]| -> bool {
+            let mut c = false;
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut rec.black_border, "Black border").changed();
-                changed |= ui.checkbox(&mut rec.casts_no_shadow, "No shadow").changed();
+                ui.add_sized(vec2(52.0, 18.0), egui::Label::new(label));
+                for (k, n) in (1..=4u8).zip(names) {
+                    c |= ui.selectable_value(v, k, n).changed();
+                }
             });
-            if ui.small_button("Back to the whole-map look").clicked() {
-                rec.own = false;
-                (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) = whole;
+            c
+        };
+        let mut edited = row(ui, "Edges", &mut v.0, ["Ragged", "Rough", "Slight", "Straight"]);
+        edited |= row(ui, "Blend", &mut v.1, ["Crisp", "Soft", "Softer", "Softest"]);
+        ui.horizontal(|ui| {
+            edited |= ui.checkbox(&mut v.2, "Black border").changed();
+            edited |= ui.checkbox(&mut v.3, "No shadow").changed();
+        });
+        if edited {
+            if same {
+                global = Some((t, v));
+            } else {
+                (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) = v;
                 changed = true;
             }
         }
@@ -636,9 +657,14 @@ impl Canvas {
             self.selected_patch = None;
         }
         if !changed {
-            return false;
+            return (false, global);
         }
         let plane = &mut map.planes[pi];
+        if equalize {
+            for p in plane.patches.iter_mut().filter(|p| p.t == t) {
+                p.own = false;
+            }
+        }
         // Keep one record per patch: a record whose square was painted over (or that is now
         // plain again) is dropped.
         let keep = rec.own || !rec.name.is_empty();
@@ -657,7 +683,7 @@ impl Canvas {
             labels_ok[i - 1]
         });
         history.record(pi, &before);
-        true
+        (true, global)
     }
 
     pub fn selection_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History) -> bool {
@@ -907,6 +933,12 @@ impl Canvas {
             let outline = Stroke::new(1.5, col);
             let cell = |x: i32, y: i32| Rect::from_min_max(to_screen(x as f32, y as f32), to_screen(x as f32 + 1.0, y as f32 + 1.0));
             match self.tool {
+                Tool::Elevation if self.elevation_mode == ElevationMode::Slope => {
+                    if let Some(e) = plane.nearest_edge(h.x, h.y, 0.35) {
+                        let (a, b) = edge_points(e);
+                        painter.line_segment([to_screen(a.0, a.1), to_screen(b.0, b.1)], Stroke::new(4.0, col));
+                    }
+                }
                 Tool::Floor | Tool::Elevation => {
                     let lo = -(self.brush - 1) / 2;
                     let r = Rect::from_min_max(
@@ -1163,6 +1195,8 @@ impl Canvas {
                 up: bool,
                 down: bool,
                 patch: bool,
+                slope: bool,
+                slope_held: bool,
             }
             let k = ui.input(|i| {
                 let m = i.modifiers;
@@ -1211,8 +1245,26 @@ impl Canvas {
                     up: (ctrl || plain) && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                     down: (ctrl || plain) && i.key_pressed(Key::Minus),
                     patch: plain && i.key_pressed(Key::P),
+                    slope: plain && i.key_pressed(Key::S),
+                    slope_held: i.key_down(Key::S) && !m.shift && !ctrl,
                 }
             });
+            // S over a height edge: slope on / off; holding S and moving does the same along it.
+            let edge = hover.and_then(|h| map.planes[pi].nearest_edge(h.x, h.y, 0.35));
+            if k.slope {
+                if let Some(e) = edge {
+                    history.record(pi, &map.planes[pi]);
+                    let on = !map.planes[pi].slope(e);
+                    map.planes[pi].set_slope(e, on);
+                    self.slope_drag = Some(on);
+                    out.changed = true;
+                }
+            } else if let (Some(on), true, Some(e)) = (self.slope_drag, k.slope_held, edge) {
+                out.changed |= map.planes[pi].set_slope(e, on);
+            }
+            if !k.slope_held {
+                self.slope_drag = None;
+            }
             if k.patch {
                 // Pick the patch under the cursor (or let go of it).
                 let at = hover.filter(|h| map.planes[pi].contains(h.x.floor() as i32, h.y.floor() as i32)).map(|h| (h.x as u32, h.y as u32));
@@ -1640,6 +1692,11 @@ impl Canvas {
                     }
                 }
             }
+            Tool::Elevation if self.elevation_mode == ElevationMode::Slope => {
+                if let Some(e) = plane.nearest_edge(p.x, p.y, 0.35) {
+                    s.changed |= plane.set_slope(e, primary);
+                }
+            }
             Tool::Elevation => {
                 for (x, y) in brush_cells(cx, cy, self.brush) {
                     // Each square changes at most once per stroke.
@@ -1648,6 +1705,7 @@ impl Canvas {
                             (ElevationMode::Raise, true) | (ElevationMode::Lower, false) => plane.raise(x, y, 1),
                             (ElevationMode::Lower, true) | (ElevationMode::Raise, false) => plane.raise(x, y, -1),
                             (ElevationMode::Set, _) => plane.set_elevation(x, y, self.set_level),
+                            (ElevationMode::Slope, _) => false,
                         };
                     }
                 }

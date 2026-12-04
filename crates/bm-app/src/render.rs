@@ -303,6 +303,7 @@ fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
             row.extend_from_slice(&plane.wall(Edge::H { x, y }).to_le_bytes());
             for e in [Edge::V { x, y }, Edge::H { x, y }] {
                 row.push(plane.wall_height(e) as u8);
+                row.push(plane.slope(e) as u8);
                 if let Some(w) = plane.window(e) {
                     row.push(w.align as u8 + 1);
                     row.extend_from_slice(&w.size.to_bits().to_le_bytes());
@@ -428,36 +429,62 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> 
     if !any {
         return;
     }
-    let avg = |cells: &[(i32, i32)]| -> Color32 {
-        let mut acc = [0.0f32; 4];
-        for &(dx, dy) in cells {
-            let t = tint_of(e(dx, dy));
-            for k in 0..4 {
-                acc[k] += t[k] / cells.len() as f32;
+    // Sloped sides (left, right, top, bottom): the height runs smoothly across them, from the
+    // middle of this square to the middle of the neighbour, instead of stepping.
+    let slope = [
+        plane.slope(Edge::V { x, y }),
+        plane.slope(Edge::V { x: x + 1, y }),
+        plane.slope(Edge::H { x, y }),
+        plane.slope(Edge::H { x, y: y + 1 }),
+    ];
+    // The tint of a height between whole levels: in between the tints of the levels around it.
+    let tint_at = |h: f32| -> [f32; 4] {
+        let (lo, hi) = (h.floor(), h.ceil());
+        let (a, b) = (tint_of(lo as i32), tint_of(hi as i32));
+        let k = h - lo;
+        [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * k)
+    };
+    // Height inside this square at (fx, fy), with its sloped sides.
+    let e0 = e(0, 0) as f32;
+    let height = |fx: f32, fy: f32| -> f32 {
+        let mut h = e0;
+        for (k, (dx, dy, d)) in [(-1, 0, fx), (1, 0, 1.0 - fx), (0, -1, fy), (0, 1, 1.0 - fy)].into_iter().enumerate() {
+            if slope[k] {
+                h += (e(dx, dy) as f32 - e0) / 2.0 * (1.0 - d).max(0.0);
             }
         }
-        Color32::from_rgba_premultiplied(acc[0] as u8, acc[1] as u8, acc[2] as u8, acc[3] as u8)
+        h
     };
     const F: f32 = 0.22;
-    let xs = [0.0, F, 1.0 - F, 1.0];
+    let sloped = slope.iter().any(|&s| s);
+    let xs: &[f32] = if sloped { &[0.0, F, 0.5, 1.0 - F, 1.0] } else { &[0.0, F, 1.0 - F, 1.0] };
+    let n = xs.len();
     let start = m.vertices.len() as u32;
-    for (j, fy) in xs.iter().enumerate() {
-        for (i, fx) in xs.iter().enumerate() {
-            // Which neighbours this point is shared with.
-            let sx = if i == 0 { -1 } else if i == 3 { 1 } else { 0 };
-            let sy = if j == 0 { -1 } else if j == 3 { 1 } else { 0 };
-            let mut cells = vec![(0, 0)];
-            if sx != 0 { cells.push((sx, 0)); }
-            if sy != 0 { cells.push((0, sy)); }
-            if sx != 0 && sy != 0 { cells.push((sx, sy)); }
+    for (j, &fy) in xs.iter().enumerate() {
+        for (i, &fx) in xs.iter().enumerate() {
+            // Which neighbours this point is shared with (none across sloped sides: the height
+            // there already runs over smoothly).
+            let sx = if i == 0 && !slope[0] { -1 } else if i == n - 1 && !slope[1] { 1 } else { 0 };
+            let sy = if j == 0 && !slope[2] { -1 } else if j == n - 1 && !slope[3] { 1 } else { 0 };
+            let mut tints = vec![tint_at(height(fx, fy))];
+            if sx != 0 { tints.push(tint_of(e(sx, 0))); }
+            if sy != 0 { tints.push(tint_of(e(0, sy))); }
+            if sx != 0 && sy != 0 { tints.push(tint_of(e(sx, sy))); }
+            let mut acc = [0.0f32; 4];
+            for t in &tints {
+                for k in 0..4 {
+                    acc[k] += t[k] / tints.len() as f32;
+                }
+            }
             let pos = pos2(x as f32 + fx, y as f32 + fy);
-            m.vertices.push(Vertex { pos, uv: uv(pos), color: avg(&cells) });
+            m.vertices.push(Vertex { pos, uv: uv(pos), color: Color32::from_rgba_premultiplied(acc[0] as u8, acc[1] as u8, acc[2] as u8, acc[3] as u8) });
         }
     }
-    for j in 0..3u32 {
-        for i in 0..3u32 {
-            let a = start + j * 4 + i;
-            m.indices.extend_from_slice(&[a, a + 1, a + 5, a, a + 5, a + 4]);
+    let n = n as u32;
+    for j in 0..n - 1 {
+        for i in 0..n - 1 {
+            let a = start + j * n + i;
+            m.indices.extend_from_slice(&[a, a + 1, a + n + 1, a, a + n + 1, a + n]);
         }
     }
 }
@@ -795,8 +822,10 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     }
                 }
 
-                // Shadow from the higher side onto the lower side, starting at the rough edge.
-                if a.height != b.height {
+                // Shadow from the higher side onto the lower side, starting at the rough edge
+                // (none where the ground slopes).
+                let sloped = plane.slope(if vertical { Edge::V { x, y } } else { Edge::H { x, y } });
+                if a.height != b.height && !sloped {
                     let (high, sign) = if a.height > b.height { (&a, 1.0f32) } else { (&b, -1.0f32) };
                     if !high.look.is_some_and(|l| l.casts_no_shadow) {
                         let prof = cliff_profile(a.height - b.height);
@@ -870,8 +899,9 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     }
                 }
             }
-            // Shadow along the curve, on the lower side.
-            if c.cut.height != c.rest.height {
+            // Shadow along the curve, on the lower side (none where the ground slopes).
+            let sloped = [Edge::V { x, y: y - 1 }, Edge::V { x, y }, Edge::H { x: x - 1, y }, Edge::H { x, y }].iter().any(|&e| plane.slope(e));
+            if c.cut.height != c.rest.height && !sloped {
                 let cut_high = c.cut.height > c.rest.height;
                 let high = if cut_high { &c.cut } else { &c.rest };
                 if !high.look.is_some_and(|l| l.casts_no_shadow) {
@@ -993,8 +1023,8 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
 }
 
 /// A window in a wall piece: the top of the wall looks cut down over part of its length, like a
-/// sill. A darker, sunken strip with a shadowed upper / left rim and a lit lower / right rim
-/// (light comes from the top left, as for all shadows).
+/// sill: darker, with a soft shadow from its upper / left rim (light comes from the top left,
+/// as for all shadows).
 fn window_mesh(m: &mut Mesh, vertical: bool, r: Rect, edge: Edge, (s0, s1): (f32, f32)) {
     // Along the wall (a) and across it (b), in world squares.
     let start = match edge {
@@ -1019,27 +1049,15 @@ fn window_mesh(m: &mut Mesh, vertical: bool, r: Rect, edge: Edge, (s0, s1): (f32
         m.indices.extend_from_slice(&[s, s + 1, s + 2, s, s + 2, s + 3]);
     };
     let black = Color32::from_black_alpha;
-    let light = |a: u8| Color32::from_rgba_premultiplied(a, a, a, a);
     let clear = Color32::TRANSPARENT;
     let wb = b1 - b0;
     // The lowered part of the wall: darker.
-    quad([(a0, b0), (a1, b0), (a1, b1), (a0, b1)], [black(80); 4]);
+    quad([(a0, b0), (a1, b0), (a1, b1), (a0, b1)], [black(95); 4]);
     // Shadow cast onto it by the upper / left rim, and by the wall at its first end.
     let sb = wb * 0.55;
-    quad([(a0, b0), (a1, b0), (a1, b0 + sb), (a0, b0 + sb)], [black(150), black(150), clear, clear]);
+    quad([(a0, b0), (a1, b0), (a1, b0 + sb), (a0, b0 + sb)], [black(125), black(125), clear, clear]);
     let sa = (wb * 0.6).min((a1 - a0) / 2.0);
-    quad([(a0, b0), (a0 + sa, b0), (a0 + sa, b1), (a0, b1)], [black(130), clear, clear, black(130)]);
-    // The lit faces: lower / right rim and the far end.
-    let lb = wb * 0.2;
-    quad([(a0, b1 - lb), (a1, b1 - lb), (a1, b1), (a0, b1)], [clear, clear, light(120), light(120)]);
-    let la = (wb * 0.2).min((a1 - a0) / 4.0);
-    quad([(a1 - la, b0), (a1, b0), (a1, b1), (a1 - la, b1)], [clear, light(100), light(100), clear]);
-    // Crisp lines where the wall steps down (dark on the shaded sides, light on the lit ones).
-    let line = wb * 0.06;
-    quad([(a0, b0), (a1, b0), (a1, b0 + line), (a0, b0 + line)], [black(185); 4]);
-    quad([(a0, b0), (a0 + line, b0), (a0 + line, b1), (a0, b1)], [black(170); 4]);
-    quad([(a0, b1 - line), (a1, b1 - line), (a1, b1), (a0, b1)], [light(90); 4]);
-    quad([(a1 - line, b0), (a1, b0), (a1, b1), (a1 - line, b1)], [light(70); 4]);
+    quad([(a0, b0), (a0 + sa, b0), (a0 + sa, b1), (a0, b1)], [black(110), clear, clear, black(110)]);
 }
 
 /// The rectangles of the edge walls on the grid lines in `xa..xb` x `ya..yb`.

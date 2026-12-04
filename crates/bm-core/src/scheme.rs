@@ -340,6 +340,10 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
         } else {
             (Edge::H { x: a.0.min(b.0).round() as u32, y: a.1.round() as u32 }, a.0 > b.0)
         };
+        np.set_slope(ne, p.slope(e));
+        if v == NONE {
+            return;
+        }
         np.set_wall(ne, v);
         np.set_wall_height(ne, p.wall_height(e));
         if let Some(w) = p.window(e) {
@@ -355,7 +359,7 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
     for y in 0..h {
         for x in 0..=w {
             let v = p.wall(Edge::V { x, y });
-            if v != NONE {
+            if v != NONE || p.slope(Edge::V { x, y }) {
                 put(Edge::V { x, y }, v);
             }
         }
@@ -363,7 +367,7 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
     for y in 0..=h {
         for x in 0..w {
             let v = p.wall(Edge::H { x, y });
-            if v != NONE {
+            if v != NONE || p.slope(Edge::H { x, y }) {
                 put(Edge::H { x, y }, v);
             }
         }
@@ -410,9 +414,16 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
         for x in 0..=rp.width {
             let (ex, ey) = (x, y);
             let v = rp.wall(Edge::V { x, y });
-            if let (true, Some((x, y))) = (v != NONE, shift(x, y)) {
-                let i = tindex(map, v);
+            let sloped = rp.slope(Edge::V { x, y });
+            if let (true, Some((x, y))) = (v != NONE || sloped, shift(x, y)) {
                 let (from, to) = (Edge::V { x: ex, y: ey }, Edge::V { x, y });
+                if sloped {
+                    map.planes[pi].set_slope(to, true);
+                }
+                if v == NONE {
+                    continue;
+                }
+                let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
                 map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow::on(to, w.align, w.size)));
@@ -423,9 +434,16 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
         for x in 0..rp.width {
             let (ex, ey) = (x, y);
             let v = rp.wall(Edge::H { x, y });
-            if let (true, Some((x, y))) = (v != NONE, shift(x, y)) {
-                let i = tindex(map, v);
+            let sloped = rp.slope(Edge::H { x, y });
+            if let (true, Some((x, y))) = (v != NONE || sloped, shift(x, y)) {
                 let (from, to) = (Edge::H { x: ex, y: ey }, Edge::H { x, y });
+                if sloped {
+                    map.planes[pi].set_slope(to, true);
+                }
+                if v == NONE {
+                    continue;
+                }
+                let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
                 map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow::on(to, w.align, w.size)));

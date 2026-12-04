@@ -187,6 +187,12 @@ pub struct Plane {
     pub wall_heights_v: Vec<i8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wall_heights_h: Vec<i8>,
+    /// Edges where the ground slopes from one height to the other instead of dropping (no
+    /// cliff edge), laid out as `walls_v` / `walls_h`. Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slopes_v: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slopes_h: Vec<bool>,
     /// Wall sections that hold a window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<WallWindow>,
@@ -294,6 +300,8 @@ impl Plane {
             wall_heights_v: Vec::new(),
             wall_heights_h: Vec::new(),
             windows: Vec::new(),
+            slopes_v: Vec::new(),
+            slopes_h: Vec::new(),
             patches: Vec::new(),
         }
     }
@@ -440,6 +448,29 @@ impl Plane {
             list.resize(n, 0);
         }
         list[i] = h;
+        true
+    }
+
+    /// Does the ground slope across edge `e` (instead of a cliff edge)?
+    pub fn slope(&self, e: Edge) -> bool {
+        match self.wall_slot(e) {
+            Some((true, i)) => self.slopes_v.get(i).copied().unwrap_or(false),
+            Some((false, i)) => self.slopes_h.get(i).copied().unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Makes the ground slope across edge `e` (or not). Returns whether anything changed.
+    pub fn set_slope(&mut self, e: Edge, on: bool) -> bool {
+        let Some((v, i)) = self.wall_slot(e) else { return false };
+        let (list, n) = if v { (&mut self.slopes_v, self.walls_v.len()) } else { (&mut self.slopes_h, self.walls_h.len()) };
+        if list.get(i).copied().unwrap_or(false) == on {
+            return false;
+        }
+        if list.len() != n {
+            list.resize(n, false);
+        }
+        list[i] = on;
         true
     }
 
@@ -672,6 +703,8 @@ impl Map {
                 || p.walls_h.len() != (p.width * (p.height + 1)) as usize
                 || !(p.wall_heights_v.is_empty() || p.wall_heights_v.len() == p.walls_v.len())
                 || !(p.wall_heights_h.is_empty() || p.wall_heights_h.len() == p.walls_h.len())
+                || !(p.slopes_v.is_empty() || p.slopes_v.len() == p.walls_v.len())
+                || !(p.slopes_h.is_empty() || p.slopes_h.len() == p.walls_h.len())
             {
                 return Err(format!("Plane '{}' is damaged (wrong size).", p.name));
             }

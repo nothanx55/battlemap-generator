@@ -838,6 +838,7 @@ impl BattlemapApp {
                         ("D", "delete the wall under the cursor"),
                         ("H", "elevation brush"),
                         ("P", "pick the terrain patch under the cursor (own name and look)"),
+                        ("S", "slope on / off over a height edge (hold and move along it)"),
                         ("V", "select and move icons"),
                         ("1-5,  [ ]", "brush size"),
                         ("+ / -", "raise / lower the ground under the cursor"),
@@ -1087,8 +1088,18 @@ impl BattlemapApp {
                         };
                         (name, look)
                     };
-                    if self.canvas.patch_ui(ui, &mut doc.map, &mut doc.history, &info) {
+                    let (changed, global) = self.canvas.patch_ui(ui, &mut doc.map, &mut doc.history, &info);
+                    if changed {
                         doc.dirty = true;
+                    }
+                    // A new whole-map look for a terrain: saved in the settings, as in "Terrain look".
+                    if let Some((id, (st, fz, bb, ns))) = global.and_then(|(t, v)| ids.get(t as usize).copied().flatten().map(|id| (id, v))) {
+                        if let Some(Attrs::Terrain(a)) = self.assets.get_mut(id as usize).map(|a| &mut a.attrs) {
+                            (a.straightness, a.fuzziness, a.black_border, a.casts_no_shadow) = (st, fz, bb, ns);
+                        }
+                        let key = override_key(&self.settings.roots, &self.assets[id as usize]);
+                        self.settings.overrides.insert(key, self.assets[id as usize].attrs.clone());
+                        self.settings.save();
                     }
                 }
                 ui.add_space(4.0);
