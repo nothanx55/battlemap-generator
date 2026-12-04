@@ -739,7 +739,7 @@ impl BattlemapApp {
                     self.menu_open = false;
                     self.missing.open = true;
                 }
-                if ui.add_enabled(has_doc, egui::Button::new("Export as PNG…")).on_hover_text("Save the map as one picture").clicked() {
+                if ui.add_enabled(has_doc, egui::Button::new("Export picture…")).on_hover_text("Save the map as one picture").clicked() {
                     self.menu_open = false;
                     self.export_opts.open = true;
                 }

@@ -1,4 +1,4 @@
-//! "Export as PNG": draws the map piece by piece with the normal map view at a fixed number of
+//! "Export picture": draws the map piece by piece with the normal map view at a fixed number of
 //! pixels per square, captures each piece and joins them into one picture, so the export looks
 //! exactly like the screen.
 
@@ -14,11 +14,32 @@ pub struct ExportOptions {
     pub grid: bool,
     /// Also save a Foundry VTT scene (walls) next to the picture.
     pub foundry: bool,
+    pub format: Format,
 }
+
+/// File type of the exported picture. Both keep every pixel exactly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Png,
+    /// Lossless WebP: about a third smaller than PNG, but at most 16383 pixels a side.
+    Webp,
+}
+
+impl Format {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::Png => "png",
+            Format::Webp => "webp",
+        }
+    }
+}
+
+/// Largest side a WebP picture can have.
+pub const WEBP_MAX_SIDE: u32 = 16_383;
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { open: false, px_per_square: 64, grid: true, foundry: true }
+        Self { open: false, px_per_square: 64, grid: true, foundry: true, format: Format::Png }
     }
 }
 
@@ -36,7 +57,7 @@ impl ExportOptions {
         }
         let mut action = None;
         let mut open = true;
-        egui::Window::new("Export as PNG")
+        egui::Window::new("Export picture")
             .frame(frame)
             .collapsible(false)
             .resizable(false)
@@ -61,6 +82,24 @@ impl ExportOptions {
                      Then set the scene's background to the exported picture if it is not found.",
                 );
                 let (w, h) = (map_size.0 * self.px_per_square, map_size.1 * self.px_per_square);
+                let webp_fits = w <= WEBP_MAX_SIDE && h <= WEBP_MAX_SIDE;
+                ui.horizontal(|ui| {
+                    ui.label("File type");
+                    ui.selectable_value(&mut self.format, Format::Png, "PNG").on_hover_text(
+                        "Opens everywhere. Every pixel kept exactly.",
+                    );
+                    ui.add_enabled_ui(webp_fits, |ui| {
+                        ui.selectable_value(&mut self.format, Format::Webp, "WebP (smaller)")
+                            .on_hover_text(
+                                "Also keeps every pixel exactly, but the file is about a third smaller than PNG. \
+                                 Foundry VTT, Roll20, Owlbear Rodeo and web browsers open it. Slower to save.",
+                            )
+                            .on_disabled_hover_text(format!("WebP pictures can be at most {WEBP_MAX_SIDE} pixels a side."));
+                    });
+                });
+                if !webp_fits && self.format == Format::Webp {
+                    self.format = Format::Png;
+                }
                 let too_big = w > MAX_SIDE || h > MAX_SIDE;
                 ui.label(
                     RichText::new(format!("Picture size: {w} × {h} pixels"))
@@ -82,14 +121,22 @@ impl ExportOptions {
                     if ui.add_enabled(!too_big, egui::Button::new("Export…")).clicked() {
                         // BATTLEMAP_EXPORT_TO skips the file dialog (for automated tests).
                         let preset = std::env::var_os("BATTLEMAP_EXPORT_TO").map(PathBuf::from);
+                        let ext = self.format.ext();
                         if let Some(path) = preset.or_else(|| {
                             rfd::FileDialog::new()
-                            .set_title("Export as PNG")
-                            .add_filter("PNG picture", &["png"])
-                            .set_file_name(format!("{default_name}.png"))
+                                .set_title("Export picture")
+                                .add_filter(format!("{} picture", ext.to_uppercase()), &[ext])
+                                .set_file_name(format!("{default_name}.{ext}"))
                                 .save_file()
                         }) {
-                            let path = if path.extension().is_none() { path.with_extension("png") } else { path };
+                            let has_ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+                            let path = if has_ext {
+                                path
+                            } else {
+                                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                                name.push(format!(".{ext}"));
+                                path.with_file_name(name)
+                            };
                             action = Some(ExportWindowAction::Start(path));
                         }
                     }
@@ -119,7 +166,8 @@ pub struct ExportJob {
     tiles: Vec<[u32; 2]>,
     tile_size: [u32; 2],
     total: usize,
-    image: Option<image::RgbaImage>,
+    image: Option<image::RgbImage>,
+    format: Format,
     /// Frames drawn since the current piece was set up.
     settled: u32,
     shot: Option<Receiver<Arc<ColorImage>>>,
@@ -143,7 +191,7 @@ impl ExportJob {
     pub fn new(path: PathBuf, opts: &ExportOptions, map_size: (u32, u32), restore: (f32, Vec2, bool, bool)) -> Result<Self, String> {
         let px = opts.px_per_square;
         let size = [map_size.0 * px, map_size.1 * px];
-        let image = image::RgbaImage::new(size[0], size[1]);
+        let image = image::RgbImage::new(size[0], size[1]);
         Ok(Self {
             path,
             px,
@@ -158,6 +206,7 @@ impl ExportJob {
             saving: None,
             grid: opts.grid,
             foundry: None,
+            format: opts.format,
             restore,
         })
     }
@@ -206,9 +255,10 @@ impl ExportJob {
             let img = self.image.take().unwrap_or_default();
             let path = self.path.clone();
             let foundry = self.foundry.take();
+            let format = self.format;
             let (tx, rx) = bounded(1);
             std::thread::spawn(move || {
-                let mut r = img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string());
+                let mut r = save(&img, &path, format);
                 if let (Ok(()), Some(text)) = (&r, foundry) {
                     r = std::fs::write(path.with_extension("json"), text).map_err(|e| e.to_string());
                 }
@@ -250,11 +300,11 @@ impl ExportJob {
         let (pw, ph) = (self.tile_size[0] + 2 * MARGIN, self.tile_size[1] + 2 * MARGIN);
         let (bw, bh) = ((pw * k).min(sw as u32), (ph * k).min(sh as u32));
         let pixels = shot.pixels();
-        let mut big = image::RgbaImage::new(bw, bh);
+        let mut big = image::RgbImage::new(bw, bh);
         for y in 0..bh {
             for x in 0..bw {
                 let c = pixels[y as usize * sw + x as usize];
-                big.put_pixel(x, y, image::Rgba([c.r(), c.g(), c.b(), 255]));
+                big.put_pixel(x, y, image::Rgb([c.r(), c.g(), c.b()]));
             }
         }
         let small = if k > 1 { image::imageops::resize(&big, bw / k, bh / k, image::imageops::FilterType::Lanczos3) } else { big };
@@ -274,4 +324,37 @@ const MARGIN: u32 = 4;
 /// How many times bigger to draw: up to about 256 pixels per square, at most 4 times.
 fn oversample(px: u32) -> u32 {
     ((256 + px / 2) / px.max(1)).clamp(1, 4)
+}
+
+/// Writes the picture. Both kinds are lossless; the settings trade a little time for a much
+/// smaller file than the defaults (the picture has no transparency, so none is stored).
+fn save(img: &image::RgbImage, path: &std::path::Path, format: Format) -> Result<(), String> {
+    use image::ImageEncoder;
+    let (w, h) = img.dimensions();
+    match format {
+        Format::Png => {
+            let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let out = std::io::BufWriter::with_capacity(1 << 20, file);
+            image::codecs::png::PngEncoder::new_with_quality(
+                out,
+                image::codecs::png::CompressionType::Default,
+                image::codecs::png::FilterType::Adaptive,
+            )
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())
+        }
+        Format::Webp => {
+            let mut config = webp::WebPConfig::new().map_err(|_| "WebP could not start.".to_string())?;
+            config.lossless = 1;
+            config.exact = 1;
+            // Effort: close to the smallest file at a fraction of the slowest setting's time.
+            config.method = 2;
+            config.quality = 75.0;
+            config.thread_level = 1;
+            let data = webp::Encoder::from_rgb(img.as_raw(), w, h)
+                .encode_advanced(&config)
+                .map_err(|e| format!("WebP could not save the picture ({e:?})."))?;
+            std::fs::write(path, &*data).map_err(|e| e.to_string())
+        }
+    }
 }
