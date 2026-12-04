@@ -243,6 +243,9 @@ pub struct WallWindow {
     pub align: WindowAlign,
     /// Share of the wall section the window takes, 0.2..=1.
     pub size: f32,
+    /// The wall's picture starts anew in the window (its bricks do not run on into the sill).
+    #[serde(default = "yes")]
+    pub fresh_pattern: bool,
 }
 
 impl WallWindow {
@@ -252,8 +255,8 @@ impl WallWindow {
 
     pub fn on(e: Edge, align: WindowAlign, size: f32) -> Self {
         match e {
-            Edge::V { x, y } => Self { vertical: true, x, y, align, size },
-            Edge::H { x, y } => Self { vertical: false, x, y, align, size },
+            Edge::V { x, y } => Self { vertical: true, x, y, align, size, fresh_pattern: true },
+            Edge::H { x, y } => Self { vertical: false, x, y, align, size, fresh_pattern: true },
         }
     }
 

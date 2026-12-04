@@ -100,8 +100,6 @@ struct Block {
     /// outline with positions in that picture as texture coordinates.
     wall_shade: Option<(ColorImage, Mesh)>,
     wall_shade_tex: Option<TextureHandle>,
-    /// Windows cut into walls (drawn over the walls and their shading).
-    windows: Mesh,
 }
 
 #[derive(Default)]
@@ -236,9 +234,6 @@ impl MapRenderer {
                     m.texture_id = tex.id();
                     emit(painter, &m, f);
                 }
-                if !b.windows.is_empty() {
-                    emit(painter, &b.windows, f);
-                }
             }
         }
     }
@@ -305,7 +300,7 @@ fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
                 row.push(plane.wall_height(e) as u8);
                 row.push(plane.slope(e) as u8);
                 if let Some(w) = plane.window(e) {
-                    row.push(w.align as u8 + 1);
+                    row.push(w.align as u8 + 1 + 8 * w.fresh_pattern as u8);
                     row.extend_from_slice(&w.size.to_bits().to_le_bytes());
                 }
             }
@@ -964,7 +959,6 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     };
     let mut shade_mesh = Mesh::default();
     let mut wall_lift = Layers::default();
-    let mut windows = Mesh::default();
     for &(vertical, t, r) in &pieces {
         mark(&mut used, t);
         let look = looks.get(t as usize).copied().flatten();
@@ -985,6 +979,26 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             Some(l @ Look { tex: Some(tex), .. }) => {
                 let l = if vertical && l.turn_on_vertical_walls { Look { turn: l.turn.turned(), ..l } } else { l };
                 shape.fill(walls.mesh((t, t), tex), &|p| world_uv(&l, p), tint);
+                if let Some(w) = plane.window(edge) {
+                    // The window's part of the wall, lowered: drawn again darker, and with the
+                    // picture laid anew if asked (so bricks do not run on into the sill).
+                    let start = match edge {
+                        Edge::V { y, .. } => y as f32,
+                        Edge::H { x, .. } => x as f32,
+                    };
+                    let (s0, s1) = w.span();
+                    let gap = |at_corner: bool| if at_corner { 0.09 } else { 0.0 };
+                    let (a0, a1) = (start + s0 + gap(s0 <= 0.0), start + s1 - gap(s1 >= 1.0));
+                    if a1 - a0 > 0.02 {
+                        let shift = if w.fresh_pattern {
+                            let h = hash32(start.to_bits() ^ (vertical as u32) << 31 ^ c.x.to_bits().rotate_left(7) ^ c.y.to_bits());
+                            vec2(0.31 + (h & 0xff) as f32 / 255.0 * l.repeat.0, 0.57 + (h >> 8 & 0xff) as f32 / 255.0 * l.repeat.1)
+                        } else {
+                            Vec2::ZERO
+                        };
+                        shape.sill(walls.mesh((t, t), tex), &|p| world_uv(&l, p + shift), (a0, a1), tint);
+                    }
+                }
                 if e > 0 {
                     let k = lift_of(e)[0].round().min(255.0) as u8;
                     shape.fill(wall_lift.mesh((t, t), tex), &|p| world_uv(&l, p), Color32::from_rgba_premultiplied(k, k, k, 0));
@@ -992,9 +1006,6 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             }
             Some(l) => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), l.placeholder),
             None => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), Color32::from_rgb(110, 40, 60)),
-        }
-        if let Some(w) = plane.window(edge) {
-            window_mesh(&mut windows, vertical, r, edge, w.span());
         }
         if shade_img.is_some() {
             let to_uv = |p: Pos2| pos2((p.x - shade_area.min.x) / shade_area.width(), (p.y - shade_area.min.y) / shade_area.height());
@@ -1017,48 +1028,10 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         wall_shadow,
         walls: walls_v,
         wall_shade,
-        windows,
         ..Default::default()
     }
 }
 
-/// A window in a wall piece: the top of the wall looks cut down over part of its length, like a
-/// sill: darker, with a soft shadow from its upper / left rim (light comes from the top left,
-/// as for all shadows).
-fn window_mesh(m: &mut Mesh, vertical: bool, r: Rect, edge: Edge, (s0, s1): (f32, f32)) {
-    // Along the wall (a) and across it (b), in world squares.
-    let start = match edge {
-        Edge::V { y, .. } => y as f32,
-        Edge::H { x, .. } => x as f32,
-    };
-    // A little wall is left at the ends of the section (more at its corners).
-    let gap = |at_corner: bool| if at_corner { 0.09 } else { 0.02 };
-    let (a0, a1) = (start + s0 + gap(s0 <= 0.0), start + s1 - gap(s1 >= 1.0));
-    let (b0, b1) = if vertical { (r.min.x, r.max.x) } else { (r.min.y, r.max.y) };
-    let inset = (b1 - b0) * 0.11;
-    let (b0, b1) = (b0 + inset, b1 - inset);
-    if a1 - a0 < 0.02 {
-        return;
-    }
-    let at = |a: f32, b: f32| if vertical { pos2(b, a) } else { pos2(a, b) };
-    let mut quad = |pts: [(f32, f32); 4], cols: [Color32; 4]| {
-        let s = m.vertices.len() as u32;
-        for ((a, b), c) in pts.into_iter().zip(cols) {
-            m.vertices.push(Vertex { pos: at(a, b), uv: WHITE_UV, color: c });
-        }
-        m.indices.extend_from_slice(&[s, s + 1, s + 2, s, s + 2, s + 3]);
-    };
-    let black = Color32::from_black_alpha;
-    let clear = Color32::TRANSPARENT;
-    let wb = b1 - b0;
-    // The lowered part of the wall: darker.
-    quad([(a0, b0), (a1, b0), (a1, b1), (a0, b1)], [black(95); 4]);
-    // Shadow cast onto it by the upper / left rim, and by the wall at its first end.
-    let sb = wb * 0.55;
-    quad([(a0, b0), (a1, b0), (a1, b0 + sb), (a0, b0 + sb)], [black(125), black(125), clear, clear]);
-    let sa = (wb * 0.6).min((a1 - a0) / 2.0);
-    quad([(a0, b0), (a0 + sa, b0), (a0 + sa, b1), (a0, b1)], [black(110), clear, clear, black(110)]);
-}
 
 /// The rectangles of the edge walls on the grid lines in `xa..xb` x `ya..yb`.
 pub fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, u16, Rect)> {
@@ -1314,6 +1287,54 @@ impl WallShape {
         Self { vertical, t, side0, side1, free0, free1 }
     }
 
+    /// Where the two sides lie at position `a` along the wall.
+    fn sides_at(&self, a: f32) -> (f32, f32) {
+        let k = self.t.partition_point(|&t| t < a).clamp(1, self.t.len() - 1);
+        let (ta, tb) = (self.t[k - 1], self.t[k]);
+        let f = if tb > ta { ((a - ta) / (tb - ta)).clamp(0.0, 1.0) } else { 0.0 };
+        (self.side0[k - 1] + (self.side0[k] - self.side0[k - 1]) * f, self.side1[k - 1] + (self.side1[k] - self.side1[k - 1]) * f)
+    }
+
+    /// A window: the wall between `a0` and `a1` along it, drawn again lower and darker (in its
+    /// own outline, so it never sticks out of the wall), with a soft shadow from the upper /
+    /// left rim and the wall at its first end. `tint` is the wall's colour.
+    fn sill(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, (a0, a1): (f32, f32), tint: Color32) {
+        let mut cols = vec![a0];
+        cols.extend(self.t.iter().copied().filter(|&t| t > a0 + 1e-3 && t < a1 - 1e-3));
+        cols.push(a1);
+        // Finer along the wall near the first end, for its shadow.
+        for k in 1..4 {
+            let v = a0 + 0.04 * k as f32;
+            if v < a1 {
+                cols.push(v);
+            }
+        }
+        cols.sort_by(f32::total_cmp);
+        cols.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        const ROWS: [f32; 6] = [0.0, 0.12, 0.28, 0.5, 0.75, 1.0];
+        let shade = |a: f32, f: f32| -> Color32 {
+            let top = 1.0 - 0.32 * (1.0 - f / 0.55).max(0.0).powi(2);
+            let end = 1.0 - 0.28 * (1.0 - (a - a0) / 0.14).max(0.0).powi(2);
+            let k = 0.68 * top * end;
+            Color32::from_rgb((tint.r() as f32 * k) as u8, (tint.g() as f32 * k) as u8, (tint.b() as f32 * k) as u8)
+        };
+        let start = m.vertices.len() as u32;
+        for &a in &cols {
+            let (s0, s1) = self.sides_at(a);
+            for f in ROWS {
+                let p = self.at(a, s0 + (s1 - s0) * f);
+                m.vertices.push(Vertex { pos: p, uv: uv(p), color: shade(a, f) });
+            }
+        }
+        let n = ROWS.len() as u32;
+        for c in 0..cols.len() as u32 - 1 {
+            for r in 0..n - 1 {
+                let v = start + c * n + r;
+                m.indices.extend_from_slice(&[v, v + 1, v + n + 1, v, v + n + 1, v + n]);
+            }
+        }
+    }
+
     fn at(&self, t: f32, across: f32) -> Pos2 {
         if self.vertical { pos2(across, t) } else { pos2(t, across) }
     }
@@ -1420,13 +1441,16 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
 
 
 
-/// Soft blends: on every square near another terrain, that terrain is laid over it with an
-/// opacity that falls off smoothly with the distance to its patch. Both sides of a border
-/// blend into each other symmetrically, so the middle of the blend sits on the border, and
-/// rough terrains wobble it with 2D noise.
+/// Soft blends: every point near other terrains gets a share of each terrain around it, from how
+/// far inside or outside of that terrain it lies (and some 2D noise, so rough terrains wobble).
+/// The shares only depend on the point, never on the square drawing it, so the blend runs
+/// smoothly across square edges, also where three or more terrains meet. Each square draws the
+/// terrains in one fixed order with see-through amounts that add up to exactly those shares.
 fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail, over: &mut Layers, used: &mut Vec<bool>) {
     let sub = if detail == Detail::High { 8 } else { 3 };
     let r = FIELD_REACH as i32;
+    // Terrains further than this from a point have no share in it.
+    const NEAR: f32 = 2.0;
     let wall_v = |x: u32, y: u32| plane.wall(Edge::V { x, y }) != NONE;
     let wall_h = |x: u32, y: u32| plane.wall(Edge::H { x, y }) != NONE;
     for y in y0..y1 {
@@ -1437,8 +1461,9 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             }
             // Walls on this square's edges keep other terrains on that side out.
             let (wl, wr, wt, wb) = (wall_v(x, y), wall_v(x + 1, y), wall_h(x, y), wall_h(x, y + 1));
-            // Squares of other terrains within reach.
-            let mut near: Vec<(u16, u32, u32)> = Vec::new();
+            // All squares within reach, with their terrain.
+            let mut window: Vec<(u16, u32, u32)> = Vec::new();
+            let mut any_other = false;
             for dy in -r..=r {
                 for dx in -r..=r {
                     let (sx, sy) = (x as i32 + dx, y as i32 + dy);
@@ -1446,73 +1471,123 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                         continue;
                     }
                     let t = plane.floor_at(sx as u32, sy as u32);
-                    let rank = looks.get(t as usize).copied().flatten().map_or(t, |l| l.rank);
-                    if rank != b.rank && t != NONE {
-                        near.push((t, sx as u32, sy as u32));
+                    if t == NONE {
+                        continue;
                     }
+                    any_other |= t != b.t;
+                    window.push((t, sx as u32, sy as u32));
                 }
             }
-            if near.is_empty() {
+            if !any_other {
                 continue;
             }
-            let mut terrains: Vec<u16> = near.iter().map(|n| n.0).collect();
-            terrains.sort_unstable();
-            terrains.dedup();
-            for t in terrains {
-                let other = Side::of(plane, looks, near.iter().find(|n| n.0 == t).map_or(x, |n| n.1), near.iter().find(|n| n.0 == t).map_or(y, |n| n.2));
-                if !field_pair(&b, &other) {
+            // The terrains that blend with this square's (soft borders), in drawing order.
+            let mut kinds: Vec<Side> = vec![b];
+            for &(t, sx, sy) in &window {
+                if kinds.iter().any(|k| k.t == t) {
                     continue;
                 }
-                let Some(l @ Look { tex: Some(tex), .. }) = other.look else { continue };
-                let top = rules_of(&b, &other).look.unwrap_or(l);
-                let w = field_width(top.fuzziness);
-                let amp = amplitude(top.straightness) * 1.4;
-                let squares: Vec<(u32, u32)> = near.iter().filter(|n| n.0 == t).map(|n| (n.1, n.2)).collect();
-                let (lo, hi) = (other.rank.min(b.rank) as u32, other.rank.max(b.rank) as u32);
-                let seed = hash32(lo.wrapping_mul(0x9e37_79b9) ^ hi.wrapping_mul(0x85eb_ca6b) ^ 0x2c1b_3c6d);
-                let t_is_hi = other.key() > b.key();
-                let cov = |p: Pos2| -> f32 {
-                    let mut d2 = f32::MAX;
-                    for &(sx, sy) in &squares {
-                        let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
-                        let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
-                        d2 = d2.min(dx * dx + dy * dy);
-                    }
-                    let s = d2.sqrt();
-                    // The border wanders (rough terrains) and the blend is uneven, like paint.
-                    let n = amp * fbm2(seed, p.x * 1.3, p.y * 1.3) + w * 0.22 * fbm2(seed ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
-                    let v = if t_is_hi { -n - s } else { n - s };
-                    let k = ((v + w / 2.0) / w).clamp(0.0, 1.0);
-                    k * k * (3.0 - 2.0 * k)
-                };
-                let n1 = sub + 1;
-                let mut alpha = vec![0.0f32; (n1 * n1) as usize];
-                let mut any = false;
-                for j in 0..n1 {
-                    for i in 0..n1 {
-                        let p = pos2(x as f32 + i as f32 / sub as f32, y as f32 + j as f32 / sub as f32);
-                        let a = cov(p);
-                        any |= a > 0.004;
-                        alpha[(j * n1 + i) as usize] = a;
+                let side = Side::of(plane, looks, sx, sy);
+                if field_pair(&b, &side) {
+                    kinds.push(side);
+                }
+            }
+            if kinds.len() < 2 {
+                continue;
+            }
+            kinds.sort_by_key(|k| k.key());
+            let n = kinds.len();
+            // Blend width and roughness of each terrain against the others.
+            let mut width = vec![0.0f32; n];
+            let mut rough = vec![0.0f32; n];
+            for i in 0..n {
+                for j in 0..n {
+                    if i != j && field_pair(&kinds[i], &kinds[j]) {
+                        let rules = rules_of(&kinds[i], &kinds[j]).look;
+                        width[i] = width[i].max(field_width(rules.map_or(2, |l| l.fuzziness)));
+                        rough[i] = rough[i].max(amplitude(rules.map_or(4, |l| l.straightness)) * 1.4);
                     }
                 }
-                if !any {
+                if width[i] == 0.0 {
+                    width[i] = 0.1;
+                }
+            }
+            let seeds: Vec<u32> = kinds.iter().map(|k| hash32((k.rank as u32).wrapping_mul(0x9e37_79b9) ^ 0x2c1b_3c6d)).collect();
+            // Share of each terrain at point p (adding up to 1).
+            let shares = |p: Pos2| -> Vec<f32> {
+                let mut inside = vec![f32::MAX; n]; // distance to the terrain's squares
+                let mut outside = vec![f32::MAX; n]; // distance to squares of anything else
+                for &(t, sx, sy) in &window {
+                    let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
+                    let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
+                    let d2 = dx * dx + dy * dy;
+                    for (k, kind) in kinds.iter().enumerate() {
+                        if kind.t == t {
+                            inside[k] = inside[k].min(d2);
+                        } else {
+                            outside[k] = outside[k].min(d2);
+                        }
+                    }
+                }
+                let mut m: Vec<f32> = (0..n)
+                    .map(|k| {
+                        let s_in = inside[k].sqrt();
+                        if s_in > NEAR {
+                            return 0.0;
+                        }
+                        // Signed distance: negative inside the terrain.
+                        let d = if s_in > 0.0 { s_in } else { -outside[k].min(16.0).sqrt() };
+                        let w = width[k];
+                        let noise = rough[k] * fbm2(seeds[k], p.x * 1.3, p.y * 1.3) + w * 0.22 * fbm2(seeds[k] ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
+                        let v = ((-d + noise) / w + 0.5).clamp(0.0, 1.0);
+                        v * v * (3.0 - 2.0 * v)
+                    })
+                    .collect();
+                let total: f32 = m.iter().sum();
+                if total <= 1e-5 {
+                    let own = kinds.iter().position(|k| k.t == b.t).unwrap_or(0);
+                    m.iter_mut().enumerate().for_each(|(k, v)| *v = (k == own) as u8 as f32);
+                } else {
+                    m.iter_mut().for_each(|v| *v /= total);
+                }
+                m
+            };
+            let n1 = sub + 1;
+            let pts: Vec<Pos2> = (0..n1 * n1).map(|k| pos2(x as f32 + (k % n1) as f32 / sub as f32, y as f32 + (k / n1) as f32 / sub as f32)).collect();
+            let all: Vec<Vec<f32>> = pts.iter().map(|&p| shares(p)).collect();
+            // Drawn in order, layer k needs this opacity so that, over the layers before it, each
+            // terrain ends up with its share.
+            let mut below = vec![0.0f32; pts.len()];
+            let own = kinds.iter().position(|k| k.t == b.t).unwrap_or(0);
+            for k in 0..n {
+                let alpha: Vec<f32> = (0..pts.len())
+                    .map(|v| {
+                        let w = all[v][k];
+                        let sum = below[v] + w;
+                        below[v] = sum;
+                        if sum > 1e-5 { w / sum } else { 0.0 }
+                    })
+                    .collect();
+                // The square's own terrain is already there underneath: only needed where
+                // terrains drawn before it cover it.
+                if k == own && (0..pts.len()).all(|v| below[v] - all[v][k] < 0.004) {
                     continue;
                 }
-                mark(used, t);
-                let m = over.mesh(other.key(), tex);
+                if alpha.iter().all(|&a| a < 0.004) {
+                    continue;
+                }
+                let kind = &kinds[k];
+                let Some(l @ Look { tex: Some(tex), .. }) = kind.look else { continue };
+                mark(used, kind.t);
+                let m = over.mesh(kind.key(), tex);
                 let start = m.vertices.len() as u32;
-                for j in 0..n1 {
-                    for i in 0..n1 {
-                        let p = pos2(x as f32 + i as f32 / sub as f32, y as f32 + j as f32 / sub as f32);
-                        let a = alpha[(j * n1 + i) as usize];
-                        m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::from_white_alpha((a * 255.0).round() as u8) });
-                    }
+                for (v, &p) in pts.iter().enumerate() {
+                    m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::from_white_alpha((alpha[v] * 255.0).round() as u8) });
                 }
                 for j in 0..sub {
                     for i in 0..sub {
-                        let k = |i: u32, j: u32| (j * n1 + i) as usize;
-                        if alpha[k(i, j)] + alpha[k(i + 1, j)] + alpha[k(i, j + 1)] + alpha[k(i + 1, j + 1)] < 0.004 {
+                        let q = |i: u32, j: u32| (j * n1 + i) as usize;
+                        if alpha[q(i, j)] + alpha[q(i + 1, j)] + alpha[q(i, j + 1)] + alpha[q(i + 1, j + 1)] < 0.004 {
                             continue;
                         }
                         let a = start + j * n1 + i;

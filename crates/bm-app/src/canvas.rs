@@ -182,6 +182,8 @@ pub struct Canvas {
     pub window_align: WindowAlign,
     /// Share of the wall section a new window takes.
     pub window_size: f32,
+    /// New windows start the wall's picture anew.
+    pub window_fresh: bool,
     /// Height of new walls; None = as high as the higher floor beside them.
     pub wall_level: Option<i8>,
     /// The terrain patch picked with P: level and one of its squares.
@@ -263,6 +265,7 @@ impl Default for Canvas {
             wall_mode: WallMode::Build,
             window_align: WindowAlign::Middle,
             window_size: 0.5,
+            window_fresh: true,
             wall_level: None,
             selected_patch: None,
             slope_drag: None,
@@ -455,6 +458,8 @@ impl Canvas {
                     ui.add(egui::Slider::new(&mut self.window_size, 0.25..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
                         .on_hover_text("Share of the wall section the window takes");
                 });
+                ui.checkbox(&mut self.window_fresh, "Own pattern in the window")
+                    .on_hover_text("The wall's picture starts anew in the window, so bricks and seams do not run on into the sill. Click a window again to change it.");
             }
         }
         if matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect) {
@@ -1662,7 +1667,7 @@ impl Canvas {
             if plane.wall(e) == NONE {
                 return false;
             }
-            return plane.set_window(e, Some(WallWindow::on(e, self.window_align, self.window_size)));
+            return plane.set_window(e, Some(WallWindow { fresh_pattern: self.window_fresh, ..WallWindow::on(e, self.window_align, self.window_size) }));
         }
         let mut changed = plane.set_wall(e, paint);
         let level = self.wall_level.unwrap_or_else(|| {
@@ -1876,7 +1881,7 @@ fn patch_key(map: &Map, pi: usize) -> u64 {
     (pi, map.terrain_palette.len(), p.width, p.height).hash(&mut h);
     (&p.floor, &p.elevation, &p.walls_v, &p.walls_h, &p.wall_heights_v, &p.wall_heights_h).hash(&mut h);
     for w in &p.windows {
-        (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits()).hash(&mut h);
+        (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits(), w.fresh_pattern).hash(&mut h);
     }
     for pt in &p.patches {
         (pt.x, pt.y, pt.t, pt.own, pt.straightness, pt.fuzziness, pt.black_border, pt.casts_no_shadow).hash(&mut h);

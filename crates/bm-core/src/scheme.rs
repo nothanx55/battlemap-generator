@@ -353,7 +353,7 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
                 (WindowAlign::End, true) => WindowAlign::Start,
                 (a, _) => a,
             };
-            np.set_window(ne, Some(WallWindow::on(ne, align, w.size)));
+            np.set_window(ne, Some(WallWindow { fresh_pattern: w.fresh_pattern, ..WallWindow::on(ne, align, w.size) }));
         }
     };
     for y in 0..h {
@@ -426,7 +426,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
-                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow::on(to, w.align, w.size)));
+                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, ..WallWindow::on(to, w.align, w.size) }));
             }
         }
     }
@@ -446,7 +446,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
-                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow::on(to, w.align, w.size)));
+                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, ..WallWindow::on(to, w.align, w.size) }));
             }
         }
     }
