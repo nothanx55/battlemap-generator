@@ -294,77 +294,59 @@ impl Rng {
     }
 }
 
-/// A room turned by `quarter` x 90 degrees clockwise.
-struct Turned {
-    w: u32,
-    h: u32,
-    /// Squares that belong to the room: (x, y, floor terrain, elevation).
-    squares: Vec<(u32, u32, u16, i8)>,
-    walls: Vec<(Edge, u16)>,
-    icons: Vec<IconInstance>,
-    keys: Vec<(u32, u32, u32)>,
-    blocked: Vec<(u32, u32)>,
+/// Where a point (in squares) of a `w` x `h` room ends up when the room is mirrored
+/// left-right (if `mirror`, first) and then turned `quarter` x 90 degrees clockwise.
+pub fn place_point(w: f32, h: f32, quarter: u32, mirror: bool, x: f32, y: f32) -> (f32, f32) {
+    let x = if mirror { w - x } else { x };
+    match quarter % 4 {
+        0 => (x, y),
+        1 => (h - y, x),
+        2 => (w - x, h - y),
+        _ => (y, w - x),
+    }
 }
 
-fn turn(room: &Room, quarter: u32) -> Turned {
-    let p = &room.map.planes[0];
+fn place_square(w: u32, h: u32, quarter: u32, mirror: bool, x: u32, y: u32) -> (u32, u32) {
+    let (a, b) = place_point(w as f32, h as f32, quarter, mirror, x as f32 + 0.5, y as f32 + 0.5);
+    (a.floor() as u32, b.floor() as u32)
+}
+
+/// The first level of a map, mirrored left-right (if `mirror`) and then turned `quarter`
+/// x 90 degrees clockwise. Icons keep their chances and links.
+pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
+    let p = &src.planes[0];
     let (w, h) = (p.width, p.height);
     let q = quarter % 4;
-    // Square (x, y) -> turned square.
-    let sq = |x: u32, y: u32| -> (u32, u32) {
-        match q {
-            0 => (x, y),
-            1 => (h - 1 - y, x),
-            2 => (w - 1 - x, h - 1 - y),
-            _ => (y, w - 1 - x),
+    let (nw, nh) = if q % 2 == 1 { (h, w) } else { (w, h) };
+    let mut out = Map { version: src.version, terrain_palette: src.terrain_palette.clone(), icon_palette: src.icon_palette.clone(), planes: Vec::new(), references: Vec::new() };
+    let mut np = crate::map::Plane::new(&p.name, nw, nh, NONE);
+    let pt = |x: f32, y: f32| place_point(w as f32, h as f32, q, mirror, x, y);
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = place_square(w, h, q, mirror, x, y);
+            np.set_floor(nx as i32, ny as i32, p.floor_at(x, y));
+            np.set_elevation(nx as i32, ny as i32, p.elevation_at(x, y));
         }
-    };
-    // Point (x, y) in squares -> turned point.
-    let pt = |x: f32, y: f32| -> (f32, f32) {
-        let (w, h) = (w as f32, h as f32);
-        match q {
-            0 => (x, y),
-            1 => (h - y, x),
-            2 => (w - x, h - y),
-            _ => (y, w - x),
-        }
-    };
-    let edge = |e: Edge| -> Edge {
-        // Turn both end points and rebuild the edge from them.
+    }
+    // Walls: move both ends of each edge and rebuild the edge from them.
+    let mut put = |e: Edge, v: u16| {
         let ((ax, ay), (bx, by)) = match e {
             Edge::V { x, y } => ((x as f32, y as f32), (x as f32, y as f32 + 1.0)),
             Edge::H { x, y } => ((x as f32, y as f32), (x as f32 + 1.0, y as f32)),
         };
         let (a, b) = (pt(ax, ay), pt(bx, by));
-        if (a.0 - b.0).abs() < 0.01 {
+        let e = if (a.0 - b.0).abs() < 0.01 {
             Edge::V { x: a.0.round() as u32, y: a.1.min(b.1).round() as u32 }
         } else {
             Edge::H { x: a.0.min(b.0).round() as u32, y: a.1.round() as u32 }
-        }
+        };
+        np.set_wall(e, v);
     };
-    let mut t = Turned {
-        w: if q % 2 == 1 { h } else { w },
-        h: if q % 2 == 1 { w } else { h },
-        squares: Vec::new(),
-        walls: Vec::new(),
-        icons: Vec::new(),
-        keys: Vec::new(),
-        blocked: Vec::new(),
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let f = p.floor_at(x, y);
-            if f != NONE {
-                let (nx, ny) = sq(x, y);
-                t.squares.push((nx, ny, f, p.elevation_at(x, y)));
-            }
-        }
-    }
     for y in 0..h {
         for x in 0..=w {
             let v = p.wall(Edge::V { x, y });
             if v != NONE {
-                t.walls.push((edge(Edge::V { x, y }), v));
+                put(Edge::V { x, y }, v);
             }
         }
     }
@@ -372,21 +354,99 @@ fn turn(room: &Room, quarter: u32) -> Turned {
         for x in 0..w {
             let v = p.wall(Edge::H { x, y });
             if v != NONE {
-                t.walls.push((edge(Edge::H { x, y }), v));
+                put(Edge::H { x, y }, v);
             }
         }
     }
     for ic in &p.icons {
         let mut ic = ic.clone();
         (ic.x, ic.y) = pt(ic.x, ic.y);
+        if mirror {
+            // Mirroring the picture of a turned icon = the opposite turn, mirrored.
+            ic.angle = -ic.angle;
+            ic.mirror_x = !ic.mirror_x;
+        }
         ic.angle = (ic.angle + 90.0 * q as f32).rem_euclid(360.0);
-        t.icons.push(ic);
+        np.icons.push(ic);
     }
+    out.planes.push(np);
+    out
+}
+
+/// Copies a room (the first level of `room`) onto level `pi` of `map` with its top-left square
+/// at (`ox`, `oy`): its floors (where it has any), walls and icons. Each icon appears by its
+/// chance and links, as when generating. Parts outside the map are left out.
+pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut Rng) {
+    let rp = &room.planes[0];
+    let mut terrain = std::collections::HashMap::new();
+    let mut tindex = |map: &mut Map, v: u16| *terrain.entry(v).or_insert_with(|| map.terrain_index(room.terrain_palette[v as usize].clone()));
+    for y in 0..rp.height {
+        for x in 0..rp.width {
+            let f = rp.floor_at(x, y);
+            let (tx, ty) = (x as i32 + ox, y as i32 + oy);
+            if f != NONE && map.planes[pi].contains(tx, ty) {
+                let i = tindex(map, f);
+                let p = &mut map.planes[pi];
+                p.set_floor(tx, ty, i);
+                p.set_elevation(tx, ty, rp.elevation_at(x, y));
+            }
+        }
+    }
+    let shift = |x: u32, y: u32| -> Option<(u32, u32)> {
+        let (x, y) = (x as i64 + ox as i64, y as i64 + oy as i64);
+        (x >= 0 && y >= 0).then_some((x as u32, y as u32))
+    };
+    for y in 0..rp.height {
+        for x in 0..=rp.width {
+            let v = rp.wall(Edge::V { x, y });
+            if let (true, Some((x, y))) = (v != NONE, shift(x, y)) {
+                let i = tindex(map, v);
+                map.planes[pi].set_wall(Edge::V { x, y }, i);
+            }
+        }
+    }
+    for y in 0..=rp.height {
+        for x in 0..rp.width {
+            let v = rp.wall(Edge::H { x, y });
+            if let (true, Some((x, y))) = (v != NONE, shift(x, y)) {
+                let i = tindex(map, v);
+                map.planes[pi].set_wall(Edge::H { x, y }, i);
+            }
+        }
+    }
+    let shown = decide_icons(&rp.icons, rng);
+    let (mw, mh) = (map.planes[pi].width as f32, map.planes[pi].height as f32);
+    for (ic, _) in rp.icons.iter().zip(shown).filter(|(_, on)| *on) {
+        let mut ic = ic.clone();
+        ic.chance = 100;
+        ic.id = 0;
+        ic.link = None;
+        ic.x += ox as f32;
+        ic.y += oy as f32;
+        if ic.x < 0.0 || ic.y < 0.0 || ic.x > mw || ic.y > mh {
+            continue;
+        }
+        ic.icon = map.icon_index(room.icon_palette[ic.icon as usize].clone());
+        map.planes[pi].icons.push(ic);
+    }
+}
+
+/// A room turned for the generator, with its keys and blocked squares turned along.
+struct Turned {
+    map: Map,
+    keys: Vec<(u32, u32, u32)>,
+    blocked: Vec<(u32, u32)>,
+}
+
+fn turn(room: &Room, quarter: u32) -> Turned {
+    let p = &room.map.planes[0];
+    let (w, h) = (p.width, p.height);
+    let mut t = Turned { map: transform_map(&room.map, quarter, false), keys: Vec::new(), blocked: Vec::new() };
     for m in &room.markers {
         if m.x >= w || m.y >= h {
             continue;
         }
-        let (x, y) = sq(m.x, m.y);
+        let (x, y) = place_square(w, h, quarter, false, m.x, m.y);
         match m.kind {
             MarkerKind::Key | MarkerKind::PriorityKey => t.keys.push((x, y, m.number)),
             MarkerKind::Blocked => t.blocked.push((x, y)),
@@ -496,15 +556,16 @@ pub fn generate(scheme: &Scheme, seed: u64) -> Result<(Map, GenerateReport), Str
             let room = rooms[ri];
             let quarter = if room.rotate { rng.below(4) as u32 } else { 0 };
             let t = turn(room, quarter);
+            let tp = &t.map.planes[0];
             let keys: Vec<&(u32, u32, u32)> = t.keys.iter().filter(|k| k.2 == number).collect();
             let &&(kx, ky, _) = &keys[rng.below(keys.len())];
             let (ox, oy) = (sx as i64 - kx as i64, sy as i64 - ky as i64);
-            if ox < 0 || oy < 0 || ox + t.w as i64 > w as i64 || oy + t.h as i64 > h as i64 {
+            if ox < 0 || oy < 0 || ox + tp.width as i64 > w as i64 || oy + tp.height as i64 > h as i64 {
                 continue;
             }
             let (ox, oy) = (ox as u32, oy as u32);
-            let footprint: Vec<(u32, u32)> =
-                t.squares.iter().map(|s| (s.0, s.1)).chain(t.blocked.iter().copied()).map(|(x, y)| (x + ox, y + oy)).collect();
+            let squares = (0..tp.height).flat_map(|y| (0..tp.width).map(move |x| (x, y))).filter(|&(x, y)| tp.floor_at(x, y) != NONE);
+            let footprint: Vec<(u32, u32)> = squares.chain(t.blocked.iter().copied()).map(|(x, y)| (x + ox, y + oy)).collect();
             if footprint.iter().any(|&(x, y)| (x, y) != (sx, sy) && occupied[(y * w + x) as usize]) {
                 continue;
             }
@@ -513,34 +574,7 @@ pub fn generate(scheme: &Scheme, seed: u64) -> Result<(Map, GenerateReport), Str
                 occupied[(y * w + x) as usize] = true;
             }
             occupied[(sy * w + sx) as usize] = true;
-            for &(x, y, f, e) in &t.squares {
-                let r = room.map.terrain_palette[f as usize].clone();
-                let i = map.terrain_index(r);
-                let p = &mut map.planes[0];
-                p.set_floor((x + ox) as i32, (y + oy) as i32, i);
-                p.set_elevation((x + ox) as i32, (y + oy) as i32, e);
-            }
-            for &(e, v) in &t.walls {
-                let r = room.map.terrain_palette[v as usize].clone();
-                let i = map.terrain_index(r);
-                let e = match e {
-                    Edge::V { x, y } => Edge::V { x: x + ox, y: y + oy },
-                    Edge::H { x, y } => Edge::H { x: x + ox, y: y + oy },
-                };
-                map.planes[0].set_wall(e, i);
-            }
-            let shown = decide_icons(&t.icons, &mut rng);
-            for (ic, _) in t.icons.iter().zip(shown).filter(|(_, on)| *on) {
-                let mut ic = ic.clone();
-                ic.chance = 100;
-                ic.id = 0;
-                ic.link = None;
-                let r = room.map.icon_palette[ic.icon as usize].clone();
-                ic.icon = map.icon_index(r);
-                ic.x += ox as f32;
-                ic.y += oy as f32;
-                map.planes[0].icons.push(ic);
-            }
+            stamp(&mut map, 0, &t.map, ox as i32, oy as i32, &mut rng);
             if room.unique {
                 used_unique[ri] = true;
             }
@@ -619,12 +653,16 @@ mod tests {
         let s = r.map.terrain_index(AssetRef { path: "s.png".into(), content: None, turn: Default::default() });
         r.map.planes[0].set_wall(Edge::V { x: 0, y: 0 }, s);
         r.map.planes[0].set_wall(Edge::H { x: 3, y: 2 }, s);
-        let t = turn(&r, 1);
-        assert_eq!((t.w, t.h), (2, 4));
+        let t = turn(&r, 1).map;
+        let p = &t.planes[0];
+        assert_eq!((p.width, p.height), (2, 4));
         // West edge of square (0, 0) becomes the north edge of square (1, 0).
-        assert!(t.walls.iter().any(|(e, _)| *e == Edge::H { x: 1, y: 0 }));
+        assert_ne!(p.wall(Edge::H { x: 1, y: 0 }), NONE);
         // South edge of square (3, 1) becomes the west edge of square (0, 3).
-        assert!(t.walls.iter().any(|(e, _)| *e == Edge::V { x: 0, y: 3 }));
+        assert_ne!(p.wall(Edge::V { x: 0, y: 3 }), NONE);
+        // Mirrored: the west edge of square (0, 0) becomes the east edge of square (3, 0).
+        let m = transform_map(&r.map, 0, true);
+        assert_ne!(m.planes[0].wall(Edge::V { x: 4, y: 0 }), NONE);
     }
 
     #[test]

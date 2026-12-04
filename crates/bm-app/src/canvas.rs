@@ -178,6 +178,8 @@ pub struct Canvas {
     pub marker_number: u32,
     /// Colours, finding, selecting and moving keys of the scheme room.
     pub keys: crate::keys::KeyTools,
+    /// A scheme room following the mouse, to be put down with a click.
+    pub placing: Option<crate::place::Placing>,
     /// Waiting for a click on the icon that the icon with this index should depend on.
     pub linking: Option<(usize, bool)>,
     ctrl_held: bool,
@@ -238,6 +240,7 @@ impl Default for Canvas {
             marker_kind: MarkerKind::Key,
             marker_number: 1,
             keys: Default::default(),
+            placing: None,
             linking: None,
             ctrl_held: false,
             shift_held: false,
@@ -355,6 +358,12 @@ impl Canvas {
 
     /// Options for the current tool, shown in the corner panel.
     pub fn tool_options(&mut self, ui: &mut egui::Ui) {
+        if let Some(pl) = &mut self.placing {
+            if !pl.options(ui) {
+                self.placing = None;
+            }
+            return;
+        }
         if matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Wall) {
             ui.horizontal(|ui| {
                 ui.label(format!("Terrain: {}", self.terrain_turn.describe()));
@@ -622,7 +631,9 @@ impl Canvas {
         self.sync_references(ui.ctx(), map, &mut out);
         if !self.exporting {
             self.handle_view_input(ui, &resp, rect, env);
-            if !self.move_reference(ui, &resp, map, &mut out) {
+            if self.placing.is_some() {
+                self.handle_placing(ui, &resp, map, history, rect.min + self.pan, &mut out);
+            } else if !self.move_reference(ui, &resp, map, &mut out) {
                 self.handle_edit_input(ui, &resp, map, history, env, rect.min + self.pan, &mut out);
             }
         }
@@ -632,6 +643,9 @@ impl Canvas {
         let to_screen = move |x: f32, y: f32| origin + vec2(x, y) * zoom;
 
         self.draw(&painter, rect, map, env, origin);
+        if let Some(pl) = self.placing.as_mut().filter(|_| !self.exporting) {
+            pl.draw(&painter, rect, env, origin, zoom);
+        }
 
         // Hover info and tool preview.
         if let Some(h) = resp.hover_pos().filter(|_| !self.exporting).map(|p| (p - origin) / zoom) {
@@ -639,6 +653,9 @@ impl Canvas {
             let plane = &map.planes[self.plane];
             if plane.contains(cx, cy) {
                 out.hover = Some((cx, cy, plane.elevation_at(cx as u32, cy as u32)));
+            }
+            if self.placing.is_some() {
+                return out;
             }
             let col = Color32::from_rgba_unmultiplied(255, 220, 120, 220);
             let outline = Stroke::new(1.5, col);
@@ -694,6 +711,52 @@ impl Canvas {
             }
         }
         out
+    }
+
+    /// While a room follows the mouse: X / Shift+X turn it, M / Shift+M mirror or flip it, a
+    /// click puts it down, right click stops.
+    fn handle_placing(&mut self, ui: &egui::Ui, resp: &egui::Response, map: &mut Map, history: &mut History, origin: Pos2, out: &mut Output) {
+        let Some(pl) = &mut self.placing else { return };
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        let (turn, back, mirror, flip, put, stop, space) = ui.input(|i| {
+            let m = i.modifiers;
+            let plain = !m.ctrl && !m.command && !m.alt && !m.shift;
+            let shift = m.shift && !m.ctrl && !m.command && !m.alt;
+            (
+                plain && i.key_pressed(Key::X),
+                shift && i.key_pressed(Key::X),
+                plain && i.key_pressed(Key::M),
+                shift && i.key_pressed(Key::M),
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.pointer.button_pressed(PointerButton::Secondary),
+                i.key_down(Key::Space),
+            )
+        });
+        if !typing {
+            if turn || back {
+                pl.turn(back);
+            }
+            if mirror {
+                pl.mirror();
+            }
+            if flip {
+                pl.flip();
+            }
+        }
+        pl.at = resp.hover_pos().map(|p| pl.corner_for(((p - origin) / self.zoom).to_pos2()));
+        if !resp.hovered() || self.locked || (space && !typing) {
+            return;
+        }
+        if stop {
+            self.placing = None;
+            return;
+        }
+        if let (true, Some(at)) = (put, pl.at) {
+            let pi = self.plane;
+            history.record(pi, &map.planes[pi]);
+            pl.put(map, pi, at);
+            out.changed = true;
+        }
     }
 
     /// Loads references the map lists, forgets the others, and picks up finished loads.

@@ -16,6 +16,7 @@ mod render;
 mod rooms;
 mod textures;
 mod picker;
+mod place;
 mod reference;
 mod thumbs;
 

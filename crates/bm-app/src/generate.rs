@@ -27,6 +27,8 @@ pub enum SchemeAction {
     Save { save_as: bool },
     Close,
     CopyToLibrary(usize),
+    /// Put this room straight onto the open map.
+    Place(usize),
     OpenLibrary,
 }
 
@@ -208,6 +210,13 @@ impl GenerateDialog {
                 self.swap(sel, sel + 1);
             }
         });
+        if ui
+            .add_enabled(n > 0 && self.editing != Some(sel), egui::Button::new("Put on the map…"))
+            .on_hover_text("The room follows the mouse; X turns it, M mirrors it, a click puts it down (icons by their chances)")
+            .clicked()
+        {
+            *action = Some(SchemeAction::Place(sel));
+        }
         ui.horizontal(|ui| {
             if ui.add_enabled(n > 0, egui::Button::new("Copy to room library")).on_hover_text("Keep a copy outside this scheme, to add to other schemes").clicked() {
                 *action = Some(SchemeAction::CopyToLibrary(sel));

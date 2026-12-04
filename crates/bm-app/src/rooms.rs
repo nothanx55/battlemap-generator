@@ -37,6 +37,8 @@ pub enum RoomAction {
     New,
     /// Save the room being edited and close it.
     Done,
+    /// Put a copy of this room straight onto the open map.
+    Place(Room),
 }
 
 impl RoomLibrary {
@@ -179,6 +181,9 @@ impl RoomLibrary {
                     }
                     if ui.add_enabled(sel.is_some(), egui::Button::new("Edit on the map")).clicked() {
                         action = sel.map(|i| RoomAction::Edit(self.entries[i].path.clone()));
+                    }
+                    if ui.add_enabled(sel.is_some(), egui::Button::new("Put on the map…")).on_hover_text("The room follows the mouse; X turns it, M mirrors it, a click puts it down").clicked() {
+                        action = sel.map(|i| RoomAction::Place(self.entries[i].room.clone()));
                     }
                     let can_delete = sel.is_some_and(|i| editing != Some(self.entries[i].path.as_path()));
                     if ui.add_enabled(can_delete, egui::Button::new("Delete")).clicked() {

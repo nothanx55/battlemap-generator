@@ -1001,6 +1001,10 @@ impl BattlemapApp {
         egui::Area::new(Id::unique("info_panel")).order(Order::Middle).fixed_pos(egui::pos2(8.0, 8.0)).show(ctx, |ui| {
             glass().show(ui, |ui| {
                 ui.set_width(270.0);
+                if self.canvas.placing.is_some() {
+                    self.canvas.tool_options(ui);
+                    return;
+                }
                 let tool = self.canvas.tool;
                 ui.label(egui::RichText::new(tool.name()).strong().color(BAR_TEXT));
                 let (kind, id) = if matches!(tool, Tool::Icon) { (bm_core::assets::AssetKind::Icon, self.active_icon) } else { (bm_core::assets::AssetKind::Terrain, self.active_terrain) };
@@ -1259,6 +1263,18 @@ impl BattlemapApp {
         }
     }
 
+    /// Makes a room follow the mouse, to be put down on the open map.
+    fn start_placing(&mut self, r: bm_core::scheme::Room) {
+        if self.doc.is_none() {
+            self.message = Some("Open or make a map first, then put the room on it.".into());
+            return;
+        }
+        if r.map.planes.is_empty() {
+            return;
+        }
+        self.canvas.placing = Some(crate::place::Placing::new(r.name, r.map));
+    }
+
     /// Esc, T, I, F1, F11. Esc closes the topmost thing that is open, or opens the menu.
     fn global_keys(&mut self, ctx: &egui::Context) {
         let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
@@ -1274,7 +1290,9 @@ impl BattlemapApp {
             )
         });
         if esc {
-            if self.picker.editing.is_some() {
+            if self.canvas.placing.is_some() {
+                self.canvas.placing = None;
+            } else if self.picker.editing.is_some() {
                 self.picker.editing = None;
             } else if self.picker.open.is_some() {
                 self.picker.close();
@@ -1643,6 +1661,12 @@ impl eframe::App for BattlemapApp {
                 }
             }
             Some(SchemeAction::OpenLibrary) => self.room_lib.open = true,
+            Some(SchemeAction::Place(i)) => {
+                self.store_room();
+                if let Some(r) = self.generator.as_ref().and_then(|g| g.scheme.rooms.get(i)).cloned() {
+                    self.start_placing(r);
+                }
+            }
             Some(SchemeAction::DoneEditing) => self.leave_room(),
             Some(SchemeAction::Save { save_as }) => {
                 self.save_scheme(save_as);
@@ -1690,6 +1714,7 @@ impl eframe::App for BattlemapApp {
                 }
             }
             Some(crate::rooms::RoomAction::Done) => self.leave_room(),
+            Some(crate::rooms::RoomAction::Place(r)) => self.start_placing(r),
             None => {}
         }
         self.menu_window(&ctx);
