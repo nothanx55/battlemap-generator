@@ -44,8 +44,10 @@ pub struct Look {
 }
 
 impl Look {
+    /// Everything that shapes a block. Which copy of the texture is shown (sharper or smaller,
+    /// chosen by zoom) is left out: it is swapped in when drawing, so zooming does not rebuild.
     fn sig(&self, h: &mut impl Hasher) {
-        self.tex.hash(h);
+        self.tex.is_some().hash(h);
         self.repeat.0.to_bits().hash(h);
         self.repeat.1.to_bits().hash(h);
         self.placeholder.hash(h);
@@ -53,6 +55,9 @@ impl Look {
         (self.turn, self.turn_on_vertical_walls, self.rank, self.custom).hash(h);
     }
 }
+
+/// Seconds per frame spent rebuilding blocks that are already showing (older versions of them).
+const REBUILD_BUDGET: f32 = 0.008;
 
 /// Detail level, chosen from the zoom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,6 +93,10 @@ struct Block {
     key: u64,
     used: Vec<u16>,
     looks_sig: u64,
+    /// Texture of each used terrain when the block was built.
+    built_tex: Vec<Option<TextureId>>,
+    /// Textures to draw instead of those the block was built with (zoom picked other copies).
+    swap: Vec<(TextureId, TextureId)>,
     last_frame: u64,
     base: Vec<Mesh>,
     over: Vec<Mesh>,
@@ -169,17 +178,33 @@ impl MapRenderer {
         }
         let mut keys = Vec::new();
         let (bx0, bx1, by0, by1) = range;
+        // Rebuilding many blocks at once (a zoom past a detail step, a big edit) is spread over
+        // frames: blocks already built keep showing until their turn comes.
+        let start = std::time::Instant::now();
+        let mut postponed = false;
         for by in by0..by1 {
             for bx in bx0..bx1 {
                 let id = (plane_index, bx, by);
                 let key = content_key(plane, bx, by, detail);
                 let block = self.blocks.entry(id).or_default();
                 let fresh = block.key == key && block.looks_sig == looks_sig(&block.used, looks) && block.built;
-                if !fresh {
+                if !fresh && block.built && start.elapsed().as_secs_f32() > REBUILD_BUDGET {
+                    postponed = true;
+                } else if !fresh {
                     *block = build_block(plane, looks, bx, by, detail);
                     block.key = key;
                     block.built = true;
                     block.looks_sig = looks_sig(&block.used, looks);
+                    block.built_tex = block.used.iter().map(|&t| looks.get(t as usize).copied().flatten().and_then(|l| l.tex)).collect();
+                }
+                block.swap.clear();
+                for (&t, &old) in block.used.iter().zip(&block.built_tex) {
+                    let now = looks.get(t as usize).copied().flatten().and_then(|l| l.tex);
+                    if let (Some(old), Some(now)) = (old, now) {
+                        if old != now && !block.swap.iter().any(|s| s.0 == old) {
+                            block.swap.push((old, now));
+                        }
+                    }
                 }
                 if block.wall_shade_tex.is_none() {
                     if let Some((img, _)) = &block.wall_shade {
@@ -195,6 +220,9 @@ impl MapRenderer {
                 keys.push(id);
             }
         }
+        if postponed {
+            ctx.request_repaint();
+        }
         // Forget blocks that have not been seen for a while.
         let now = self.frame;
         if self.blocks.len() > keys.len() + 64 {
@@ -209,9 +237,9 @@ impl MapRenderer {
             for k in &f.keys {
                 let Some(b) = self.blocks.get(k) else { continue };
                 match layer {
-                    0 => b.base.iter().for_each(|m| emit(painter, m, f)),
-                    1 => b.over.iter().for_each(|m| emit(painter, m, f)),
-                    _ => emit(painter, &b.shade, f),
+                    0 => b.base.iter().for_each(|m| emit(painter, m, f, &b.swap)),
+                    1 => b.over.iter().for_each(|m| emit(painter, m, f, &b.swap)),
+                    _ => emit(painter, &b.shade, f, &b.swap),
                 }
             }
         }
@@ -224,17 +252,17 @@ impl MapRenderer {
                 if let (Some((area, _)), Some(tex)) = (&b.wall_shadow, &b.wall_shadow_tex) {
                     let mut m = Mesh::with_texture(tex.id());
                     m.add_rect_with_uv(*area, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    emit(painter, &m, f);
+                    emit(painter, &m, f, &[]);
                 }
             }
         }
         for k in &f.keys {
             if let Some(b) = self.blocks.get(k) {
-                b.walls.iter().for_each(|m| emit(painter, m, f));
+                b.walls.iter().for_each(|m| emit(painter, m, f, &b.swap));
                 if let (Some((_, m)), Some(tex)) = (&b.wall_shade, &b.wall_shade_tex) {
                     let mut m = m.clone();
                     m.texture_id = tex.id();
-                    emit(painter, &m, f);
+                    emit(painter, &m, f, &[]);
                 }
             }
         }
@@ -252,11 +280,12 @@ fn mark(seen: &mut Vec<bool>, t: u16) {
 }
 
 /// Copies a block mesh onto the screen.
-fn emit(painter: &Painter, m: &Mesh, f: &Frame) {
+fn emit(painter: &Painter, m: &Mesh, f: &Frame, swap: &[(TextureId, TextureId)]) {
     if m.indices.is_empty() {
         return;
     }
-    let mut out = Mesh::with_texture(m.texture_id);
+    let tex = swap.iter().find(|s| s.0 == m.texture_id).map_or(m.texture_id, |s| s.1);
+    let mut out = Mesh::with_texture(tex);
     out.indices = m.indices.clone();
     out.vertices = m
         .vertices
