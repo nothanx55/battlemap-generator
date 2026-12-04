@@ -2171,8 +2171,9 @@ fn draw_icon_in(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: 
     let uvs = [pos2(u0, v0), pos2(u1, v0), pos2(u1, v1), pos2(u0, v1)];
     let alpha = alpha * ic.opacity.clamp(0.0, 1.0);
     // One copy of the picture (or its shadow), moved by `off`, clipped to the walls if asked.
+    let corners = icon_corners(ic, w, h, origin, zoom, 1.0);
     let mesh_for = |color: Color32, off: Vec2, m: &mut Mesh| {
-        let poly: Vec<(Pos2, Pos2)> = icon_corners(ic, w, h, origin, zoom, 1.0).into_iter().map(|p| p + off).zip(uvs).collect();
+        let poly: [(Pos2, Pos2); 4] = [0, 1, 2, 3].map(|k| (corners[k] + off, uvs[k]));
         let mut add = |pts: &[(Pos2, Pos2)]| {
             if pts.len() < 3 {
                 return;
