@@ -36,6 +36,11 @@ pub struct Look {
     /// Walls only: vertical walls show the picture turned a quarter, so its grain runs along
     /// the wall.
     pub turn_on_vertical_walls: bool,
+    /// The terrain (index in the map's list) whose place in the drawing order this look takes:
+    /// its own index, or for a patch with its own settings, its terrain's.
+    pub rank: u16,
+    /// A patch with its own settings: its settings decide its borders.
+    pub custom: bool,
 }
 
 impl Look {
@@ -45,7 +50,7 @@ impl Look {
         self.repeat.1.to_bits().hash(h);
         self.placeholder.hash(h);
         (self.straightness, self.fuzziness, self.wall, self.casts_no_shadow, self.black_border).hash(h);
-        (self.turn, self.turn_on_vertical_walls).hash(h);
+        (self.turn, self.turn_on_vertical_walls, self.rank, self.custom).hash(h);
     }
 }
 
@@ -95,6 +100,8 @@ struct Block {
     /// outline with positions in that picture as texture coordinates.
     wall_shade: Option<(ColorImage, Mesh)>,
     wall_shade_tex: Option<TextureHandle>,
+    /// Windows cut into walls (drawn over the walls and their shading).
+    windows: Mesh,
 }
 
 #[derive(Default)]
@@ -229,6 +236,9 @@ impl MapRenderer {
                     m.texture_id = tex.id();
                     emit(painter, &m, f);
                 }
+                if !b.windows.is_empty() {
+                    emit(painter, &b.windows, f);
+                }
             }
         }
     }
@@ -274,8 +284,9 @@ fn looks_sig(used: &[u16], looks: &[Option<Look>]) -> u64 {
 fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (plane.width, plane.height, detail).hash(&mut h);
-    let (x0, y0) = ((bx * CHUNK).saturating_sub(2), (by * CHUNK).saturating_sub(2));
-    let (x1, y1) = (((bx + 1) * CHUNK + 2).min(plane.width), ((by + 1) * CHUNK + 2).min(plane.height));
+    let m = FIELD_REACH + 1;
+    let (x0, y0) = ((bx * CHUNK).saturating_sub(m), (by * CHUNK).saturating_sub(m));
+    let (x1, y1) = (((bx + 1) * CHUNK + m).min(plane.width), ((by + 1) * CHUNK + m).min(plane.height));
     let mut row: Vec<u8> = Vec::with_capacity(((x1 - x0) * 3) as usize);
     for y in y0..y1 {
         row.clear();
@@ -290,6 +301,13 @@ fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
         for x in x0..(x1 + 1).min(plane.width + 1) {
             row.extend_from_slice(&plane.wall(Edge::V { x, y }).to_le_bytes());
             row.extend_from_slice(&plane.wall(Edge::H { x, y }).to_le_bytes());
+            for e in [Edge::V { x, y }, Edge::H { x, y }] {
+                row.push(plane.wall_height(e) as u8);
+                if let Some(w) = plane.window(e) {
+                    row.push(w.align as u8 + 1);
+                    row.extend_from_slice(&w.size.to_bits().to_le_bytes());
+                }
+            }
         }
         row.hash(&mut h);
     }
@@ -349,6 +367,32 @@ fn feather(fuzziness: u8) -> f32 {
         3 => 0.6,
         _ => 0.95,
     }
+}
+
+/// Width (in squares) of a soft blend drawn as a smooth field: each terrain fades into its
+/// neighbours by its distance to them, so the blend follows the real shape of the patches
+/// (round around corners, no steps). Crisp (1) keeps the drawn edges instead.
+fn field_width(fuzziness: u8) -> f32 {
+    match fuzziness {
+        0 | 1 => 0.0,
+        2 => 0.7,
+        3 => 1.5,
+        _ => 2.6,
+    }
+}
+
+/// How far (in squares) a soft blend may reach from its patch.
+const FIELD_REACH: u32 = 3;
+
+/// Smooth 2D noise in about -1..1 with finer detail (for ragged soft edges).
+fn fbm2(seed: u32, x: f32, y: f32) -> f32 {
+    (0.6 * noise2(seed, x, y) + 0.3 * noise2(seed ^ 0x68e3_1da4, x * 2.7 + 13.1, y * 2.7 - 7.3) + 0.15 * noise2(seed ^ 0x1b56_c4e9, x * 6.1, y * 6.1)) * 1.25
+}
+
+/// Does the border between these two floors blend as a field (see `field_width`)?
+fn field_pair(a: &Side, b: &Side) -> bool {
+    let ok = |s: &Side| s.look.is_some_and(|l| l.tex.is_some() && !l.wall);
+    a.rank != b.rank && ok(a) && ok(b) && field_width(rules_of(a, b).look.map_or(1, |l| l.fuzziness)) > 0.0
 }
 
 /// Brightness change per level of height (lower ground darker, higher ground brighter).
@@ -441,6 +485,8 @@ fn smooth(x: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct Side {
     t: u16,
+    /// Terrain as far as borders go: a patch with its own settings counts as its terrain.
+    rank: u16,
     height: i32,
     look: Option<Look>,
 }
@@ -450,7 +496,13 @@ impl Side {
         let t = plane.floor_at(x, y);
         let look = if t == NONE { None } else { looks.get(t as usize).copied().flatten() };
         let wall = look.is_some_and(|l| l.wall);
-        Side { t, height: plane.elevation_at(x, y) as i32 + if wall { 6 } else { 0 }, look }
+        let rank = look.map_or(t, |l| l.rank);
+        Side { t, rank, height: plane.elevation_at(x, y) as i32 + if wall { 6 } else { 0 }, look }
+    }
+
+    /// Place in the drawing order.
+    fn key(&self) -> (u16, u16) {
+        (self.rank, self.t)
     }
 }
 
@@ -460,34 +512,45 @@ fn top_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
     match (a.look.is_some(), b.look.is_some()) {
         (true, false) => a,
         (false, true) => b,
-        _ if b.t > a.t && b.t != NONE => b,
+        _ if b.key() > a.key() && b.t != NONE => b,
         _ => a,
+    }
+}
+
+/// Whose settings decide the border between two floors: a patch with its own settings, else
+/// the floor on top.
+fn rules_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
+    match (a.look.is_some_and(|l| l.custom), b.look.is_some_and(|l| l.custom)) {
+        (true, false) => a,
+        (false, true) => b,
+        _ => top_of(a, b),
     }
 }
 
 /// Roughness of a border between two floors: the floor on top decides.
 fn border_amp(a: &Side, b: &Side) -> f32 {
-    amplitude(top_of(a, b).look.map_or(4, |l| l.straightness))
+    amplitude(rules_of(a, b).look.map_or(4, |l| l.straightness))
 }
 
 /// Width of the soft blend across a border: the floor on top decides.
 fn border_feather(a: &Side, b: &Side) -> f32 {
-    feather(top_of(a, b).look.map_or(1, |l| l.fuzziness))
+    feather(rules_of(a, b).look.map_or(1, |l| l.fuzziness))
 }
 
 fn differs(a: &Side, b: &Side) -> bool {
-    a.t != b.t || a.height != b.height
+    a.rank != b.rank || a.height != b.height
 }
 
 /// Mesh builder that groups textured geometry by terrain, in a fixed order.
 #[derive(Default)]
 struct Layers {
-    by_terrain: BTreeMap<u16, Mesh>,
+    by_terrain: BTreeMap<(u16, u16), Mesh>,
 }
 
 impl Layers {
-    fn mesh(&mut self, t: u16, tex: TextureId) -> &mut Mesh {
-        self.by_terrain.entry(t).or_insert_with(|| Mesh::with_texture(tex))
+    /// The mesh for a terrain, by its place in the drawing order (see `Side::key`).
+    fn mesh(&mut self, key: (u16, u16), tex: TextureId) -> &mut Mesh {
+        self.by_terrain.entry(key).or_insert_with(|| Mesh::with_texture(tex))
     }
     fn into_vec(self) -> Vec<Mesh> {
         self.by_terrain.into_values().filter(|m| !m.indices.is_empty()).collect()
@@ -596,7 +659,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             match s.look {
                 Some(l @ Look { tex: Some(tex), .. }) => {
                     // Each corner gets its own picture position, so turned pictures work too.
-                    let m = base.mesh(s.t, tex);
+                    let m = base.mesh(s.key(), tex);
                     let i = m.vertices.len() as u32;
                     for p in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
                         m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::WHITE });
@@ -609,7 +672,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             height_tint(plane, x, y, &mut shade, tint_of, &|_| WHITE_UV);
             if let Some(l @ Look { tex: Some(tex), .. }) = s.look {
                 if plane.elevation_at(x, y) > 0 || detail != Detail::Low {
-                    height_tint(plane, x, y, lift.mesh(s.t, tex), lift_of, &|p| world_uv(&l, p));
+                    height_tint(plane, x, y, lift.mesh(s.key(), tex), lift_of, &|p| world_uv(&l, p));
                 }
             }
         }
@@ -685,7 +748,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 // The floor on top owns the edge: the floor below reaches across the line only
                 // where the top's rough edge lies on the top's side, then the top floor is drawn
                 // up to its edge and fades out softly across it.
-                if a.t != b.t && detail != Detail::Low {
+                if a.rank != b.rank && detail != Detail::Low && !(field_pair(&a, &b) && !walled(x, y)) {
                     let top = top_of(&a, &b);
                     let (low, st) = if std::ptr::eq(top, &a) { (&b, 1.0f32) } else { (&a, -1.0f32) };
                     // Walls separate floors: no blending underneath (or through) them.
@@ -703,11 +766,11 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     let solid = vec![Color32::WHITE; o.len()];
                     if let Some(l @ Look { tex: Some(tex), .. }) = low.look {
                         let reach: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).min(0.0) * st).collect();
-                        band(over.mesh(low.t, tex), &pts, n, &zero, &reach, &solid, &solid, &|p| world_uv(&l, p));
+                        band(over.mesh(low.key(), tex), &pts, n, &zero, &reach, &solid, &solid, &|p| world_uv(&l, p));
                     }
                     if let Some(l @ Look { tex: Some(tex), .. }) = top.look {
                         let uv = |p: Pos2| world_uv(&l, p);
-                        let m = over.mesh(top.t, tex);
+                        let m = over.mesh(top.key(), tex);
                         let inner: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).max(0.0) * st).collect();
                         band(m, &pts, n, &zero, &inner, &solid, &solid, &uv);
                         if fw > 0.0 {
@@ -746,7 +809,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 }
 
                 // Optional dark outline (terrain setting "black border").
-                if a.t != b.t && (a.look.is_some_and(|l| l.black_border) || b.look.is_some_and(|l| l.black_border)) {
+                if a.rank != b.rank && (a.look.is_some_and(|l| l.black_border) || b.look.is_some_and(|l| l.black_border)) {
                     let w0: Vec<f32> = o.iter().map(|v| v - 0.025).collect();
                     let w1: Vec<f32> = o.iter().map(|v| v + 0.025).collect();
                     let c = vec![Color32::from_black_alpha(200); o.len()];
@@ -783,10 +846,10 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             mark(&mut used, c.cut.t);
             mark(&mut used, c.rest.t);
             // The rest's terrain fills the cut-off corner, fading softly into the cut square.
-            if c.cut.t != c.rest.t {
+            if c.cut.rank != c.rest.rank && !field_pair(&c.cut, &c.rest) {
                 if let Some(l @ Look { tex: Some(tex), .. }) = c.rest.look {
                     let fw = border_feather(&c.cut, &c.rest);
-                    let m = over.mesh(c.rest.t, tex);
+                    let m = over.mesh(c.rest.key(), tex);
                     let start = m.vertices.len() as u32;
                     m.vertices.push(Vertex { pos: c.p, uv: world_uv(&l, c.p), color: Color32::WHITE });
                     for p in &arc {
@@ -833,6 +896,11 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         }
     }
 
+    // Soft blends as smooth fields.
+    if detail != Detail::Low {
+        blend_fields(plane, looks, (x0, x1, y0, y1), detail, &mut over, &mut used);
+    }
+
     // Edge walls.
     let mut walls = Layers::default();
     let mut wall_flat = Mesh::default();
@@ -865,19 +933,38 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         None
     };
     let mut shade_mesh = Mesh::default();
+    let mut wall_lift = Layers::default();
+    let mut windows = Mesh::default();
     for &(vertical, t, r) in &pieces {
         mark(&mut used, t);
         let look = looks.get(t as usize).copied().flatten();
         let shape = shape_of(vertical, t, r);
+        let c = r.center();
+        let edge = if vertical { Edge::V { x: c.x.round() as u32, y: c.y.floor() as u32 } } else { Edge::H { x: c.x.floor() as u32, y: c.y.round() as u32 } };
+        // Height: lower walls darker, higher ones brighter, exactly like floors.
+        let e = plane.wall_height(edge) as i32;
+        let dark = 1.0 - tint_of(e)[3] / 255.0;
+        let tint = Color32::from_rgb(
+            (WALL_TINT.r() as f32 * dark) as u8,
+            (WALL_TINT.g() as f32 * dark) as u8,
+            (WALL_TINT.b() as f32 * dark) as u8,
+        );
         match look {
             // The picture lies the same way on all walls, so joints always match up (unless the
             // terrain asks for it to be turned on vertical walls, e.g. for planks).
             Some(l @ Look { tex: Some(tex), .. }) => {
                 let l = if vertical && l.turn_on_vertical_walls { Look { turn: l.turn.turned(), ..l } } else { l };
-                shape.fill(walls.mesh(t, tex), &|p| world_uv(&l, p), WALL_TINT)
+                shape.fill(walls.mesh((t, t), tex), &|p| world_uv(&l, p), tint);
+                if e > 0 {
+                    let k = lift_of(e)[0].round().min(255.0) as u8;
+                    shape.fill(wall_lift.mesh((t, t), tex), &|p| world_uv(&l, p), Color32::from_rgba_premultiplied(k, k, k, 0));
+                }
             }
             Some(l) => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), l.placeholder),
             None => shape.fill(&mut wall_flat, &|_| pos2(0.0, 0.0), Color32::from_rgb(110, 40, 60)),
+        }
+        if let Some(w) = plane.window(edge) {
+            window_mesh(&mut windows, vertical, r, edge, w.span());
         }
         if shade_img.is_some() {
             let to_uv = |p: Pos2| pos2((p.x - shade_area.min.x) / shade_area.width(), (p.y - shade_area.min.y) / shade_area.height());
@@ -890,6 +977,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     base_v.push(flat);
     let mut walls_v = walls.into_vec();
     walls_v.push(wall_flat);
+    walls_v.extend(wall_lift.into_vec());
     let wall_shade = shade_img.map(|img| (img, shade_mesh));
     Block {
         used: used.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i as u16).collect(),
@@ -899,12 +987,63 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         wall_shadow,
         walls: walls_v,
         wall_shade,
+        windows,
         ..Default::default()
     }
 }
 
+/// A window in a wall piece: the top of the wall looks cut down over part of its length, like a
+/// sill. A darker, sunken strip with a shadowed upper / left rim and a lit lower / right rim
+/// (light comes from the top left, as for all shadows).
+fn window_mesh(m: &mut Mesh, vertical: bool, r: Rect, edge: Edge, (s0, s1): (f32, f32)) {
+    // Along the wall (a) and across it (b), in world squares.
+    let start = match edge {
+        Edge::V { y, .. } => y as f32,
+        Edge::H { x, .. } => x as f32,
+    };
+    // A little wall is left at the ends of the section (more at its corners).
+    let gap = |at_corner: bool| if at_corner { 0.09 } else { 0.02 };
+    let (a0, a1) = (start + s0 + gap(s0 <= 0.0), start + s1 - gap(s1 >= 1.0));
+    let (b0, b1) = if vertical { (r.min.x, r.max.x) } else { (r.min.y, r.max.y) };
+    let inset = (b1 - b0) * 0.11;
+    let (b0, b1) = (b0 + inset, b1 - inset);
+    if a1 - a0 < 0.02 {
+        return;
+    }
+    let at = |a: f32, b: f32| if vertical { pos2(b, a) } else { pos2(a, b) };
+    let mut quad = |pts: [(f32, f32); 4], cols: [Color32; 4]| {
+        let s = m.vertices.len() as u32;
+        for ((a, b), c) in pts.into_iter().zip(cols) {
+            m.vertices.push(Vertex { pos: at(a, b), uv: WHITE_UV, color: c });
+        }
+        m.indices.extend_from_slice(&[s, s + 1, s + 2, s, s + 2, s + 3]);
+    };
+    let black = Color32::from_black_alpha;
+    let light = |a: u8| Color32::from_rgba_premultiplied(a, a, a, a);
+    let clear = Color32::TRANSPARENT;
+    let wb = b1 - b0;
+    // The lowered part of the wall: darker.
+    quad([(a0, b0), (a1, b0), (a1, b1), (a0, b1)], [black(80); 4]);
+    // Shadow cast onto it by the upper / left rim, and by the wall at its first end.
+    let sb = wb * 0.55;
+    quad([(a0, b0), (a1, b0), (a1, b0 + sb), (a0, b0 + sb)], [black(150), black(150), clear, clear]);
+    let sa = (wb * 0.6).min((a1 - a0) / 2.0);
+    quad([(a0, b0), (a0 + sa, b0), (a0 + sa, b1), (a0, b1)], [black(130), clear, clear, black(130)]);
+    // The lit faces: lower / right rim and the far end.
+    let lb = wb * 0.2;
+    quad([(a0, b1 - lb), (a1, b1 - lb), (a1, b1), (a0, b1)], [clear, clear, light(120), light(120)]);
+    let la = (wb * 0.2).min((a1 - a0) / 4.0);
+    quad([(a1 - la, b0), (a1, b0), (a1, b1), (a1 - la, b1)], [clear, light(100), light(100), clear]);
+    // Crisp lines where the wall steps down (dark on the shaded sides, light on the lit ones).
+    let line = wb * 0.06;
+    quad([(a0, b0), (a1, b0), (a1, b0 + line), (a0, b0 + line)], [black(185); 4]);
+    quad([(a0, b0), (a0 + line, b0), (a0 + line, b1), (a0, b1)], [black(170); 4]);
+    quad([(a0, b1 - line), (a1, b1 - line), (a1, b1), (a0, b1)], [light(90); 4]);
+    quad([(a1 - line, b0), (a1, b0), (a1, b1), (a1 - line, b1)], [light(70); 4]);
+}
+
 /// The rectangles of the edge walls on the grid lines in `xa..xb` x `ya..yb`.
-fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, u16, Rect)> {
+pub fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, u16, Rect)> {
     let h = WALL_HALF;
     let wall = |e: Edge| -> bool { plane.wall(e) != NONE };
     let mut pieces: Vec<(bool, u16, Rect)> = Vec::new();
@@ -1261,3 +1400,108 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
 }
 
 
+
+
+/// Soft blends: on every square near another terrain, that terrain is laid over it with an
+/// opacity that falls off smoothly with the distance to its patch. Both sides of a border
+/// blend into each other symmetrically, so the middle of the blend sits on the border, and
+/// rough terrains wobble it with 2D noise.
+fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail, over: &mut Layers, used: &mut Vec<bool>) {
+    let sub = if detail == Detail::High { 8 } else { 3 };
+    let r = FIELD_REACH as i32;
+    let wall_v = |x: u32, y: u32| plane.wall(Edge::V { x, y }) != NONE;
+    let wall_h = |x: u32, y: u32| plane.wall(Edge::H { x, y }) != NONE;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let b = Side::of(plane, looks, x, y);
+            if !b.look.is_some_and(|l| l.tex.is_some() && !l.wall) {
+                continue;
+            }
+            // Walls on this square's edges keep other terrains on that side out.
+            let (wl, wr, wt, wb) = (wall_v(x, y), wall_v(x + 1, y), wall_h(x, y), wall_h(x, y + 1));
+            // Squares of other terrains within reach.
+            let mut near: Vec<(u16, u32, u32)> = Vec::new();
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (sx, sy) = (x as i32 + dx, y as i32 + dy);
+                    if !plane.contains(sx, sy) || (dx < 0 && wl) || (dx > 0 && wr) || (dy < 0 && wt) || (dy > 0 && wb) {
+                        continue;
+                    }
+                    let t = plane.floor_at(sx as u32, sy as u32);
+                    let rank = looks.get(t as usize).copied().flatten().map_or(t, |l| l.rank);
+                    if rank != b.rank && t != NONE {
+                        near.push((t, sx as u32, sy as u32));
+                    }
+                }
+            }
+            if near.is_empty() {
+                continue;
+            }
+            let mut terrains: Vec<u16> = near.iter().map(|n| n.0).collect();
+            terrains.sort_unstable();
+            terrains.dedup();
+            for t in terrains {
+                let other = Side::of(plane, looks, near.iter().find(|n| n.0 == t).map_or(x, |n| n.1), near.iter().find(|n| n.0 == t).map_or(y, |n| n.2));
+                if !field_pair(&b, &other) {
+                    continue;
+                }
+                let Some(l @ Look { tex: Some(tex), .. }) = other.look else { continue };
+                let top = rules_of(&b, &other).look.unwrap_or(l);
+                let w = field_width(top.fuzziness);
+                let amp = amplitude(top.straightness) * 1.4;
+                let squares: Vec<(u32, u32)> = near.iter().filter(|n| n.0 == t).map(|n| (n.1, n.2)).collect();
+                let (lo, hi) = (other.rank.min(b.rank) as u32, other.rank.max(b.rank) as u32);
+                let seed = hash32(lo.wrapping_mul(0x9e37_79b9) ^ hi.wrapping_mul(0x85eb_ca6b) ^ 0x2c1b_3c6d);
+                let t_is_hi = other.key() > b.key();
+                let cov = |p: Pos2| -> f32 {
+                    let mut d2 = f32::MAX;
+                    for &(sx, sy) in &squares {
+                        let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
+                        let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
+                        d2 = d2.min(dx * dx + dy * dy);
+                    }
+                    let s = d2.sqrt();
+                    // The border wanders (rough terrains) and the blend is uneven, like paint.
+                    let n = amp * fbm2(seed, p.x * 1.3, p.y * 1.3) + w * 0.22 * fbm2(seed ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
+                    let v = if t_is_hi { -n - s } else { n - s };
+                    let k = ((v + w / 2.0) / w).clamp(0.0, 1.0);
+                    k * k * (3.0 - 2.0 * k)
+                };
+                let n1 = sub + 1;
+                let mut alpha = vec![0.0f32; (n1 * n1) as usize];
+                let mut any = false;
+                for j in 0..n1 {
+                    for i in 0..n1 {
+                        let p = pos2(x as f32 + i as f32 / sub as f32, y as f32 + j as f32 / sub as f32);
+                        let a = cov(p);
+                        any |= a > 0.004;
+                        alpha[(j * n1 + i) as usize] = a;
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                mark(used, t);
+                let m = over.mesh(other.key(), tex);
+                let start = m.vertices.len() as u32;
+                for j in 0..n1 {
+                    for i in 0..n1 {
+                        let p = pos2(x as f32 + i as f32 / sub as f32, y as f32 + j as f32 / sub as f32);
+                        let a = alpha[(j * n1 + i) as usize];
+                        m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::from_white_alpha((a * 255.0).round() as u8) });
+                    }
+                }
+                for j in 0..sub {
+                    for i in 0..sub {
+                        let k = |i: u32, j: u32| (j * n1 + i) as usize;
+                        if alpha[k(i, j)] + alpha[k(i + 1, j)] + alpha[k(i, j + 1)] + alpha[k(i + 1, j + 1)] < 0.004 {
+                            continue;
+                        }
+                        let a = start + j * n1 + i;
+                        m.indices.extend_from_slice(&[a, a + 1, a + n1 + 1, a, a + n1 + 1, a + n1]);
+                    }
+                }
+            }
+        }
+    }
+}

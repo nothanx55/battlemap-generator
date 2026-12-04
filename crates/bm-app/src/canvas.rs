@@ -4,13 +4,19 @@ use crate::render::{Detail, Frame, Look, MapRenderer};
 use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
-use bm_core::map::{AssetRef, Edge, History, IconInstance, IconLink, Map, Plane, Turn, MAX_ELEVATION, MIN_ELEVATION, NONE};
+use bm_core::map::{AssetRef, Edge, History, IconInstance, IconLink, Map, PatchLook, Plane, Turn, WallWindow, WindowAlign, MAX_ELEVATION, MIN_ELEVATION, NONE};
 use bm_core::scheme::{Marker, MarkerKind};
 use eframe::egui::{
     self, epaint::Vertex, pos2, vec2, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureId,
     Vec2,
 };
 use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallMode {
+    Build,
+    Window,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -59,7 +65,8 @@ impl Tool {
                 "X: turn terrain · M / Shift+M: mirror / flip it",
             ],
             Tool::Wall => &[
-                "Drag along square edges to build walls",
+                "Drag along square edges to build walls (Window mode: click walls to put windows in)",
+                "Window mode: right click removes a window",
                 "Right click: pick the wall under the cursor",
                 "D: delete the wall under the cursor",
                 "T: choose wall terrain",
@@ -131,11 +138,14 @@ pub struct GridStyle {
     /// Colour and width (in screen pixels) of the simple style.
     pub color: [u8; 4],
     pub width: f32,
+    /// Thickness of the beveled lines (1 = one picture pixel at 64 pixels per square, as in
+    /// Floorplan Generator).
+    pub bevel: f32,
 }
 
 impl Default for GridStyle {
     fn default() -> Self {
-        Self { beveled: true, color: [0, 0, 0, 90], width: 1.0 }
+        Self { beveled: true, color: [0, 0, 0, 90], width: 1.0, bevel: 1.0 }
     }
 }
 
@@ -160,6 +170,19 @@ pub struct Canvas {
     pub terrain_turn: Turn,
     pub ghost_above_walls: bool,
     pub ghost_glow: bool,
+    /// Opacity of icons put down (1 = as the picture is).
+    pub ghost_opacity: f32,
+    /// Icons put down show only on walls.
+    pub ghost_on_walls: bool,
+    /// Walls tool: build walls or put windows in them.
+    pub wall_mode: WallMode,
+    pub window_align: WindowAlign,
+    /// Share of the wall section a new window takes.
+    pub window_size: f32,
+    /// Height of new walls; None = as high as the higher floor beside them.
+    pub wall_level: Option<i8>,
+    /// The terrain patch picked with P: level and one of its squares.
+    pub selected_patch: Option<(usize, u32, u32)>,
     pub ghost_layer: i8,
     /// Height that painted floors get (picked up with the right mouse button); None keeps heights.
     pub paint_level: Option<i8>,
@@ -230,6 +253,13 @@ impl Default for Canvas {
             terrain_turn: Turn::default(),
             ghost_above_walls: false,
             ghost_glow: true,
+            ghost_opacity: 1.0,
+            ghost_on_walls: false,
+            wall_mode: WallMode::Build,
+            window_align: WindowAlign::Middle,
+            window_size: 0.5,
+            wall_level: None,
+            selected_patch: None,
             ghost_layer: 0,
             paint_level: None,
             rotate_step: 15.0,
@@ -381,6 +411,46 @@ impl Canvas {
                 }
             });
         }
+        if self.tool == Tool::Wall {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.wall_mode, WallMode::Build, "Build walls");
+                ui.selectable_value(&mut self.wall_mode, WallMode::Window, "Windows")
+                    .on_hover_text("Click or drag over walls to put windows in them; right click removes one");
+            });
+            if self.wall_mode == WallMode::Build {
+                ui.horizontal(|ui| {
+                    let mut on = self.wall_level.is_some();
+                    if ui
+                        .checkbox(&mut on, "Wall height")
+                        .on_hover_text("Off: new walls are as high as the higher floor beside them. On: they get this height (like floors; higher is brighter).")
+                        .changed()
+                    {
+                        self.wall_level = on.then_some(0);
+                    }
+                    match &mut self.wall_level {
+                        Some(l) => {
+                            let plus = if *l > 0 { "+" } else { "" };
+                            ui.add(egui::DragValue::new(l).range(MIN_ELEVATION..=MAX_ELEVATION).prefix(plus));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("as the floor").weak());
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Window at");
+                    ui.selectable_value(&mut self.window_align, WindowAlign::Start, "Left/top");
+                    ui.selectable_value(&mut self.window_align, WindowAlign::Middle, "Middle");
+                    ui.selectable_value(&mut self.window_align, WindowAlign::End, "Right/bottom");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    ui.add(egui::Slider::new(&mut self.window_size, 0.25..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
+                        .on_hover_text("Share of the wall section the window takes");
+                });
+            }
+        }
         if matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect) {
             ui.horizontal(|ui| {
                 let mut on = self.paint_level.is_some();
@@ -429,6 +499,16 @@ impl Canvas {
             }
             if !self.ghost_glow { flags.push("no shadow"); }
             ui.label(egui::RichText::new(format!("angle {:.0}° · size {size} · {}", self.ghost_angle, flags.join(" · "))).small());
+            if self.tool == Tool::Icon {
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    ui.add(egui::Slider::new(&mut self.ghost_opacity, 0.05..=1.0).fixed_decimals(2));
+                })
+                .response
+                .on_hover_text("Icons put down are this see-through (smoke, stains, light pools)");
+                ui.checkbox(&mut self.ghost_on_walls, "Only on walls")
+                    .on_hover_text("Icons put down show only where they cover a wall (cracks, damage, stains)");
+            }
         }
         if matches!(self.tool, Tool::Icon | Tool::Select) {
             ui.checkbox(&mut self.snap, "Snap to half squares (G)");
@@ -458,6 +538,128 @@ impl Canvas {
     }
 
     /// Settings of the selected icon on the map. Returns true if something changed.
+    /// The library picture used for terrain `t` of the current map, if found.
+    pub fn terrain_asset(&self, t: u16) -> Option<u32> {
+        self.layer.resolved_terrain.get(t as usize).copied().flatten()
+    }
+
+    /// Settings of the picked terrain patch (P). Returns whether the map changed.
+    /// `terrain` gives a terrain's name and whole-map look (edges, blend, black border, no shadow).
+    #[allow(clippy::type_complexity)]
+    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (u8, u8, bool, bool))) -> bool {
+        let Some((pi, x, y)) = self.selected_patch else { return false };
+        let Some(plane) = map.planes.get(pi).filter(|p| x < p.width && y < p.height) else {
+            self.selected_patch = None;
+            return false;
+        };
+        let t = plane.floor_at(x, y);
+        if t == NONE {
+            self.selected_patch = None;
+            return false;
+        }
+        let size = plane.patch_squares(x, y).len();
+        let before = plane.clone();
+        let existing = plane.patch_at(x, y);
+        // Start from the patch's record, or from the terrain's whole-map look.
+        let (tname, whole) = terrain(t);
+        let mut rec = existing.map(|k| plane.patches[k].clone()).unwrap_or(PatchLook {
+            x,
+            y,
+            t,
+            name: String::new(),
+            own: false,
+            straightness: whole.0,
+            fuzziness: whole.1,
+            black_border: whole.2,
+            casts_no_shadow: whole.3,
+        });
+        let mut changed = false;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.heading("Terrain patch");
+            if ui.small_button("Let go").on_hover_text("P over it again does the same").clicked() {
+                close = true;
+            }
+        });
+        ui.label(egui::RichText::new(format!("{tname} · {size} squares{}", if pi != self.plane { " (other level)" } else { "" })).small());
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            changed |= ui.add(egui::TextEdit::singleline(&mut rec.name).desired_width(140.0).hint_text("e.g. Courtyard lawn")).changed();
+        });
+        changed |= ui
+            .checkbox(&mut rec.own, "Own look for this patch")
+            .on_hover_text("Off: the patch looks like the rest of its terrain (the whole-map look). On: the settings below apply to this patch only.")
+            .changed();
+        if rec.own {
+            let row = |ui: &mut egui::Ui, label: &str, v: &mut u8, names: [&str; 4]| -> bool {
+                let mut c = false;
+                ui.horizontal(|ui| {
+                    ui.add_sized(vec2(52.0, 18.0), egui::Label::new(label));
+                    for (k, n) in (1..=4u8).zip(names) {
+                        c |= ui.selectable_value(v, k, n).changed();
+                    }
+                });
+                c
+            };
+            changed |= row(ui, "Edges", &mut rec.straightness, ["Ragged", "Rough", "Slight", "Straight"]);
+            changed |= row(ui, "Blend", &mut rec.fuzziness, ["Crisp", "Soft", "Softer", "Softest"]);
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut rec.black_border, "Black border").changed();
+                changed |= ui.checkbox(&mut rec.casts_no_shadow, "No shadow").changed();
+            });
+            if ui.small_button("Back to the whole-map look").clicked() {
+                rec.own = false;
+                (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) = whole;
+                changed = true;
+            }
+        }
+        // Other named patches of this level, to find them again.
+        let named: Vec<(usize, String, u32, u32)> = map.planes[pi]
+            .patches
+            .iter()
+            .enumerate()
+            .filter(|(k, p)| Some(*k) != existing && !p.name.is_empty() && p.x < map.planes[pi].width && p.y < map.planes[pi].height && map.planes[pi].floor_at(p.x, p.y) == p.t)
+            .map(|(k, p)| (k, p.name.clone(), p.x, p.y))
+            .collect();
+        if !named.is_empty() {
+            ui.label(egui::RichText::new("Other named patches:").small().weak());
+            ui.horizontal_wrapped(|ui| {
+                for (_, name, px, py) in named {
+                    if ui.small_button(name).on_hover_text("Pick it and go there").clicked() {
+                        self.selected_patch = Some((pi, px, py));
+                        self.keys.fly_to = Some((px as f32 + 0.5, py as f32 + 0.5));
+                    }
+                }
+            });
+        }
+        if close {
+            self.selected_patch = None;
+        }
+        if !changed {
+            return false;
+        }
+        let plane = &mut map.planes[pi];
+        // Keep one record per patch: a record whose square was painted over (or that is now
+        // plain again) is dropped.
+        let keep = rec.own || !rec.name.is_empty();
+        match existing {
+            Some(k) if keep => plane.patches[k] = rec,
+            Some(k) => {
+                plane.patches.remove(k);
+            }
+            None if keep => plane.patches.push(rec),
+            None => {}
+        }
+        let labels_ok: Vec<bool> = plane.patches.iter().map(|p| p.x < plane.width && p.y < plane.height && plane.floor_at(p.x, p.y) == p.t).collect();
+        let mut i = 0;
+        plane.patches.retain(|_| {
+            i += 1;
+            labels_ok[i - 1]
+        });
+        history.record(pi, &before);
+        true
+    }
+
     pub fn selection_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History) -> bool {
         let Some(i) = self.selected_icon else {
             self.linking = None;
@@ -495,6 +697,16 @@ impl Canvas {
             changed |= ui.selectable_value(&mut ic.layer, 1, "Over all icons").changed();
         });
         changed |= ui.checkbox(&mut ic.glow, "Dark glow around it").changed();
+        ui.horizontal(|ui| {
+            ui.label("Opacity");
+            changed |= ui.add(egui::Slider::new(&mut ic.opacity, 0.05..=1.0).fixed_decimals(2)).changed();
+        })
+        .response
+        .on_hover_text("Lower it to make the icon fainter (smoke, stains, light pools); its shadow fades with it");
+        changed |= ui
+            .checkbox(&mut ic.on_walls, "Only on walls")
+            .on_hover_text("Shown only where it covers a wall, so cracks and stains never spill onto the floor")
+            .changed();
         let mut link_action = None;
         if self.markers.is_some() {
             ui.horizontal(|ui| {
@@ -647,6 +859,40 @@ impl Canvas {
             pl.draw(&painter, rect, env, origin, zoom);
         }
 
+        // Outline of the picked terrain patch.
+        if let Some((sp, sx, sy)) = self.selected_patch.filter(|&(sp, ..)| sp == self.plane && !self.exporting) {
+            let plane = &map.planes[sp];
+            let squares: HashSet<(u32, u32)> = plane.patch_squares(sx, sy).into_iter().collect();
+            let mut lines: Vec<[Pos2; 2]> = Vec::new();
+            for &(x, y) in &squares {
+                let (xf, yf) = (x as f32, y as f32);
+                let inside = |dx: i32, dy: i32| {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    nx >= 0 && ny >= 0 && squares.contains(&(nx as u32, ny as u32))
+                };
+                if !inside(-1, 0) { lines.push([to_screen(xf, yf), to_screen(xf, yf + 1.0)]); }
+                if !inside(1, 0) { lines.push([to_screen(xf + 1.0, yf), to_screen(xf + 1.0, yf + 1.0)]); }
+                if !inside(0, -1) { lines.push([to_screen(xf, yf), to_screen(xf + 1.0, yf)]); }
+                if !inside(0, 1) { lines.push([to_screen(xf, yf + 1.0), to_screen(xf + 1.0, yf + 1.0)]); }
+            }
+            for l in &lines {
+                painter.line_segment(*l, Stroke::new(3.5, Color32::from_black_alpha(140)));
+            }
+            for l in &lines {
+                painter.line_segment(*l, Stroke::new(1.5, Color32::from_rgb(110, 230, 255)));
+            }
+            if let Some(name) = plane.patch_at(sx, sy).map(|k| plane.patches[k].name.clone()).filter(|n| !n.is_empty()) {
+                let top = squares.iter().min_by_key(|&&(x, y)| (y, x)).copied().unwrap_or((sx, sy));
+                painter.text(
+                    to_screen(top.0 as f32, top.1 as f32) + vec2(2.0, -3.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    name,
+                    egui::FontId::proportional(13.0),
+                    Color32::from_rgb(150, 235, 255),
+                );
+            }
+        }
+
         // Hover info and tool preview.
         if let Some(h) = resp.hover_pos().filter(|_| !self.exporting).map(|p| (p - origin) / zoom) {
             let (cx, cy) = (h.x.floor() as i32, h.y.floor() as i32);
@@ -699,7 +945,7 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls,
                         };
                         draw_icon(&painter, env, Some(id), &ghost, origin, self.zoom, 0.6);
                     }
@@ -916,6 +1162,7 @@ impl Canvas {
                 bigger: bool,
                 up: bool,
                 down: bool,
+                patch: bool,
             }
             let k = ui.input(|i| {
                 let m = i.modifiers;
@@ -963,8 +1210,18 @@ impl Canvas {
                     bigger: i.key_pressed(Key::CloseBracket),
                     up: (ctrl || plain) && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                     down: (ctrl || plain) && i.key_pressed(Key::Minus),
+                    patch: plain && i.key_pressed(Key::P),
                 }
             });
+            if k.patch {
+                // Pick the patch under the cursor (or let go of it).
+                let at = hover.filter(|h| map.planes[pi].contains(h.x.floor() as i32, h.y.floor() as i32)).map(|h| (h.x as u32, h.y as u32));
+                let same = match (at, self.selected_patch) {
+                    (Some((x, y)), Some((sp, sx, sy))) if sp == pi => map.planes[pi].patch_squares(sx, sy).contains(&(x, y)),
+                    _ => false,
+                };
+                self.selected_patch = if same { None } else { at.map(|(x, y)| (pi, x, y)) };
+            }
             if let Some(t) = k.tool.filter(|&t| t != Tool::Markers || self.markers.is_some()) {
                 self.tool = t;
             }
@@ -1217,6 +1474,8 @@ impl Canvas {
                 self.ghost_mirror_y = ic.mirror_y;
                 self.ghost_above_walls = ic.above_walls;
                 self.ghost_glow = ic.glow;
+                self.ghost_opacity = ic.opacity;
+                self.ghost_on_walls = ic.on_walls;
                 self.ghost_layer = ic.layer;
                 if ctrl {
                     // Cut: take it off the map, ready to be placed somewhere else.
@@ -1234,11 +1493,22 @@ impl Canvas {
                 return;
             }
             let find = |map: &Map, t: u16| map.terrain_palette.get(t as usize).and_then(|r| env.index.find(AssetKind::Terrain, r));
+            if self.tool == Tool::Wall && self.wall_mode == WallMode::Window {
+                if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5) {
+                    history.record(pi, &map.planes[pi]);
+                    out.changed |= map.planes[pi].set_window(e, None);
+                    history.discard_if_unchanged(map);
+                }
+                return;
+            }
             if self.tool == Tool::Wall {
                 // The edge wall nearest the cursor, or else the floor (e.g. a wall terrain square).
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.3) {
                     let t = map.planes[pi].wall(e);
                     if t != NONE {
+                        if self.wall_level.is_some() {
+                            self.wall_level = Some(map.planes[pi].wall_height(e));
+                        }
                         out.picked_terrain = find(map, t);
                         self.terrain_turn = map.terrain_palette.get(t as usize).map_or_else(Turn::default, |r| r.turn);
                         return;
@@ -1272,11 +1542,13 @@ impl Canvas {
                 history.discard_if_unchanged(map);
             }
             Tool::Wall => {
-                let Some(t) = terrain_paint(map) else { return };
-                s.paint = t;
+                if self.wall_mode == WallMode::Build {
+                    let Some(t) = terrain_paint(map) else { return };
+                    s.paint = t;
+                }
                 history.record(pi, &map.planes[pi]);
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5) {
-                    s.changed |= map.planes[pi].set_wall(e, s.paint);
+                    s.changed |= self.put_wall(&mut map.planes[pi], e, s.paint);
                 }
                 self.stroke = Some(s);
             }
@@ -1294,7 +1566,7 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls,
                 });
                 out.placed = Some((id, scale));
                 out.changed = true;
@@ -1331,6 +1603,28 @@ impl Canvas {
     }
 
     /// Applies the current stroke at point `p` (in squares).
+    /// Walls tool on edge `e`: builds a wall of terrain `paint` (at the chosen height, or as
+    /// high as the floor beside it), or in Window mode puts a window in the wall there.
+    fn put_wall(&self, plane: &mut Plane, e: Edge, paint: u16) -> bool {
+        if self.wall_mode == WallMode::Window {
+            if plane.wall(e) == NONE {
+                return false;
+            }
+            return plane.set_window(e, Some(WallWindow::on(e, self.window_align, self.window_size)));
+        }
+        let mut changed = plane.set_wall(e, paint);
+        let level = self.wall_level.unwrap_or_else(|| {
+            let (a, b) = match e {
+                Edge::V { x, y } => ((x as i32 - 1, y as i32), (x as i32, y as i32)),
+                Edge::H { x, y } => ((x as i32, y as i32 - 1), (x as i32, y as i32)),
+            };
+            let h = |(x, y): (i32, i32)| plane.contains(x, y).then(|| plane.elevation_at(x as u32, y as u32));
+            h(a).into_iter().chain(h(b)).max().unwrap_or(0)
+        });
+        changed |= plane.set_wall_height(e, level);
+        changed
+    }
+
     fn apply(&self, s: &mut StrokeState, p: Pos2, map: &mut Map) {
         let plane = &mut map.planes[self.plane];
         let primary = s.button == PointerButton::Primary;
@@ -1374,7 +1668,7 @@ impl Canvas {
                     None => plane.nearest_edge(p.x, p.y, 0.5),
                 };
                 if let Some(e) = e {
-                    s.changed |= plane.set_wall(e, s.paint);
+                    s.changed |= self.put_wall(plane, e, s.paint);
                 }
             }
             Tool::Select => {
@@ -1467,7 +1761,8 @@ impl Canvas {
             // Floorplan Generator's look: a dark line, and a light line just below / right of it,
             // each one image pixel wide at 64 pixels per square (never thinner than a screen pixel).
             let px = self.line_scale / painter.ctx().pixels_per_point();
-            let w = (z / 64.0).clamp(px, (1.5 * self.line_scale).max(px));
+            let k = self.grid_style.bevel.clamp(0.25, 6.0);
+            let w = (z / 64.0 * k).clamp(px, (4.0 * k * self.line_scale).max(px));
             let dark = Color32::from_rgba_unmultiplied(82, 82, 82, (125.0 * fade) as u8);
             let light = Color32::from_rgba_unmultiplied(185, 185, 185, (88.0 * fade) as u8);
             for x in x0..=x1 {
@@ -1503,6 +1798,32 @@ pub struct MapLayer {
     pub resolved_icons: Vec<Option<u32>>,
     resolved_key: (usize, usize, usize),
     renderer: MapRenderer,
+    /// The level as drawn when patches have their own look (see `patched`).
+    patch_cache: Option<PatchCache>,
+}
+
+/// A copy of a level in which each patch with its own look has its own terrain number (after
+/// the map's terrains), so the renderer draws it with that look.
+struct PatchCache {
+    key: u64,
+    plane: Plane,
+    /// For each extra terrain number: (the patch's terrain, index of its record).
+    extra: Vec<(u16, usize)>,
+}
+
+fn patch_key(map: &Map, pi: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let p = &map.planes[pi];
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (pi, map.terrain_palette.len(), p.width, p.height).hash(&mut h);
+    (&p.floor, &p.elevation, &p.walls_v, &p.walls_h, &p.wall_heights_v, &p.wall_heights_h).hash(&mut h);
+    for w in &p.windows {
+        (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits()).hash(&mut h);
+    }
+    for pt in &p.patches {
+        (pt.x, pt.y, pt.t, pt.own, pt.straightness, pt.fuzziness, pt.black_border, pt.casts_no_shadow).hash(&mut h);
+    }
+    h.finish()
 }
 
 impl Default for MapLayer {
@@ -1513,6 +1834,7 @@ impl Default for MapLayer {
             resolved_icons: Vec::new(),
             resolved_key: (usize::MAX, 0, 0),
             renderer: MapRenderer::default(),
+            patch_cache: None,
         }
     }
 }
@@ -1564,6 +1886,8 @@ impl MapLayer {
             black_border: attrs.black_border,
             turn: self.terrain_turns.get(t as usize).copied().unwrap_or_default(),
             turn_on_vertical_walls: attrs.turn_on_vertical_walls,
+            rank: t,
+            custom: false,
         }
     }
 
@@ -1580,16 +1904,59 @@ impl MapLayer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_floors(&mut self, painter: &egui::Painter, clip: Rect, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32) -> (Frame, (u32, u32, u32, u32)) {
         self.resolve(map, env);
-        let plane = &map.planes[pi];
+        // Patches with their own look: draw a copy of the level in which they have their own
+        // terrain numbers.
+        if map.planes[pi].patches.iter().any(|p| p.own) {
+            let key = patch_key(map, pi);
+            if self.patch_cache.as_ref().is_none_or(|c| c.key != key) {
+                let src = &map.planes[pi];
+                let labels = src.patch_labels();
+                let mut plane = Plane { icons: Vec::new(), ..src.clone() };
+                let mut extra: Vec<(u16, usize)> = Vec::new();
+                let mut number: Vec<Option<u16>> = vec![None; src.patches.len()];
+                for (i, l) in labels.iter().enumerate() {
+                    let Some(k) = l.map(|k| k as usize) else { continue };
+                    if !src.patches[k].own {
+                        continue;
+                    }
+                    let n = *number[k].get_or_insert_with(|| {
+                        extra.push((src.patches[k].t, k));
+                        (map.terrain_palette.len() + extra.len() - 1) as u16
+                    });
+                    plane.floor[i] = n;
+                }
+                self.patch_cache = Some(PatchCache { key, plane, extra });
+            }
+        } else {
+            self.patch_cache = None;
+        }
+        let plane = self.patch_cache.as_ref().map_or(&map.planes[pi], |c| &c.plane);
         let (x0, x1, y0, y1) = Self::visible_squares(plane, clip, origin, z);
         let world_clip = Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32));
         let range = MapRenderer::block_range(plane, world_clip);
-        let mut looks: Vec<Option<Look>> = vec![None; map.terrain_palette.len()];
+        let n_extra = self.patch_cache.as_ref().map_or(0, |c| c.extra.len());
+        let mut looks: Vec<Option<Look>> = vec![None; map.terrain_palette.len() + n_extra];
+        let px = z * painter.ctx().pixels_per_point();
         for t in MapRenderer::visible_terrains(plane, range) {
+            let look = match t as usize {
+                i if i < map.terrain_palette.len() => Some(self.look(t, env, px)),
+                i => self.patch_cache.as_ref().and_then(|c| c.extra.get(i - map.terrain_palette.len())).map(|&(base, k)| {
+                    let p = &map.planes[pi].patches[k];
+                    Look {
+                        straightness: p.straightness.clamp(1, 4),
+                        fuzziness: p.fuzziness.clamp(1, 4),
+                        black_border: p.black_border,
+                        casts_no_shadow: p.casts_no_shadow,
+                        custom: true,
+                        ..self.look(base, env, px)
+                    }
+                }),
+            };
             if let Some(slot) = looks.get_mut(t as usize) {
-                *slot = Some(self.look(t, env, z * painter.ctx().pixels_per_point()));
+                *slot = look;
             }
         }
+        let plane = self.patch_cache.as_ref().map_or(&map.planes[pi], |c| &c.plane);
         let frame = self.renderer.prepare(painter.ctx(), pi, plane, &looks, range, Detail::for_zoom(z), origin, z);
         self.renderer.draw_floors(painter, &frame);
         (frame, (x0, x1, y0, y1))
@@ -1604,14 +1971,40 @@ impl MapLayer {
             ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32
         };
         let order = plane.draw_order();
+        // Icons kept to the walls: the walls' rectangles on screen (edge walls and squares
+        // painted with a wall terrain).
+        let walls: Option<Vec<Rect>> = plane.icons.iter().any(|ic| ic.on_walls && visible(ic)).then(|| {
+            let mut rects: Vec<Rect> = crate::render::wall_pieces(plane, x0, (x1 + 1).min(plane.width + 1), y0, (y1 + 1).min(plane.height + 1))
+                .into_iter()
+                .map(|(_, _, r)| r)
+                .collect();
+            let is_wall = |t: u16| {
+                self.resolved_terrain
+                    .get(t as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|id| matches!(&env.assets[id as usize].attrs, Attrs::Terrain(a) if a.wall))
+            };
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let t = plane.floor_at(x, y);
+                    if t != NONE && is_wall(t) {
+                        rects.push(Rect::from_min_size(pos2(x as f32, y as f32), vec2(1.0, 1.0)));
+                    }
+                }
+            }
+            rects.into_iter().map(|r| Rect::from_min_max(origin + r.min.to_vec2() * z, origin + r.max.to_vec2() * z)).collect()
+        });
+        let mut draw = |ic: &IconInstance| {
+            let w = if ic.on_walls { Some(walls.as_deref().unwrap_or(&[])) } else { None };
+            draw_icon_in(painter, env, self.icon_asset(ic.icon), ic, origin, z, 1.0, w);
+        };
         for &i in order.iter().filter(|&&i| !plane.icons[i].above_walls && visible(&plane.icons[i])) {
-            let ic = &plane.icons[i];
-            draw_icon(painter, env, self.icon_asset(ic.icon), ic, origin, z, 1.0);
+            draw(&plane.icons[i]);
         }
         self.renderer.draw_walls(painter, frame);
         for &i in order.iter().filter(|&&i| plane.icons[i].above_walls && visible(&plane.icons[i])) {
-            let ic = &plane.icons[i];
-            draw_icon(painter, env, self.icon_asset(ic.icon), ic, origin, z, 1.0);
+            draw(&plane.icons[i]);
         }
     }
 
@@ -1673,10 +2066,37 @@ fn icon_corners(ic: &IconInstance, w: f32, h: f32, origin: Pos2, zoom: f32, grow
     [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(lx, ly)| centre + vec2(lx * c - ly * s, lx * s + ly * c) * zoom)
 }
 
-fn draw_icon(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &IconInstance, origin: Pos2, zoom: f32, alpha: f32) {
-    let info = asset.and_then(|id| tex_info(env.icon_tex, env.assets, env.roots, id));
+/// Clips the polygon (points with their texture coordinates) to `r` (Sutherland–Hodgman).
+fn clip_poly(poly: &[(Pos2, Pos2)], r: Rect) -> Vec<(Pos2, Pos2)> {
+    let mut out: Vec<(Pos2, Pos2)> = poly.to_vec();
+    // Each side of the rectangle: (inside test value of a point; positive = inside).
+    let sides: [&dyn Fn(Pos2) -> f32; 4] = [&|p| p.x - r.min.x, &|p| r.max.x - p.x, &|p| p.y - r.min.y, &|p| r.max.y - p.y];
+    for side in sides {
+        if out.is_empty() {
+            break;
+        }
+        let input = std::mem::take(&mut out);
+        for k in 0..input.len() {
+            let (a, b) = (input[k], input[(k + 1) % input.len()]);
+            let (da, db) = (side(a.0), side(b.0));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+    }
+    out
+}
+
+/// Draws an icon. `walls` (screen rectangles) limits it to the walls (see `IconInstance::on_walls`).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_in(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &IconInstance, origin: Pos2, zoom: f32, alpha: f32, walls: Option<&[Rect]>) {
     let (w, h) = icon_size(env.icon_tex, env.assets, asset);
-    let Some((tex, _)) = info else {
+    let loaded = asset.and_then(|id| env.icon_tex.get(id, || asset_path(env.roots, &env.assets[id as usize])).map(|t| (t.tex.id(), t.shadow.as_ref().map(|s| s.id()))));
+    let Some((tex, shadow_tex)) = loaded else {
         // Not loaded yet (or missing): an outline as placeholder.
         let col = if asset.is_none_or(|id| env.icon_tex.failed(id)) { MISSING } else { Color32::from_gray(120) };
         let pts = icon_corners(ic, w, h, origin, zoom, 1.0).to_vec();
@@ -1686,33 +2106,56 @@ fn draw_icon(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &Ic
     let (u0, u1) = if ic.mirror_x { (1.0, 0.0) } else { (0.0, 1.0) };
     let (v0, v1) = if ic.mirror_y { (1.0, 0.0) } else { (0.0, 1.0) };
     let uvs = [pos2(u0, v0), pos2(u1, v0), pos2(u1, v1), pos2(u0, v1)];
-    let quad = |grow: f32, color: Color32| {
-        let mut m = Mesh::with_texture(tex);
-        for (p, uv) in icon_corners(ic, w, h, origin, zoom, grow).into_iter().zip(uvs) {
-            m.vertices.push(Vertex { pos: p, uv, color });
-        }
-        m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-        Shape::mesh(m)
-    };
-    if ic.glow && alpha >= 1.0 {
-        // Shadow in two parts, each built from copies of the icon in black: a tight, dark
-        // contact shadow that hugs its outline (so it sits on the ground instead of floating
-        // over it), and a wider, soft shadow falling down and to the right.
-        let z = zoom;
-        let ring = |count: usize, centre: Vec2, radius: f32, a: u8| {
-            for k in 0..count {
-                let ang = k as f32 * std::f32::consts::TAU / count as f32 + 0.3;
-                let off = (centre + vec2(ang.cos(), ang.sin()) * radius) * z;
-                if let Shape::Mesh(mut m) = quad(1.0, Color32::from_black_alpha(a)) {
-                    let m = std::sync::Arc::make_mut(&mut m);
-                    m.translate(off);
-                    painter.add(Shape::mesh(m.clone()));
-                }
+    let alpha = alpha * ic.opacity.clamp(0.0, 1.0);
+    // One copy of the picture (or its shadow), moved by `off`, clipped to the walls if asked.
+    let mesh_for = |color: Color32, off: Vec2, m: &mut Mesh| {
+        let poly: Vec<(Pos2, Pos2)> = icon_corners(ic, w, h, origin, zoom, 1.0).into_iter().map(|p| p + off).zip(uvs).collect();
+        let mut add = |pts: &[(Pos2, Pos2)]| {
+            if pts.len() < 3 {
+                return;
+            }
+            let start = m.vertices.len() as u32;
+            for &(p, uv) in pts {
+                m.vertices.push(Vertex { pos: p, uv, color });
+            }
+            for k in 1..pts.len() as u32 - 1 {
+                m.indices.extend_from_slice(&[start, start + k, start + k + 1]);
             }
         };
-        ring(8, vec2(0.03, 0.055), 0.07, 9);
-        ring(8, vec2(0.02, 0.035), 0.04, 13);
-        ring(6, vec2(0.006, 0.012), 0.014, 24);
+        match walls {
+            None => add(&poly),
+            Some(rects) => {
+                let bb = Rect::from_points(&poly.iter().map(|p| p.0).collect::<Vec<_>>());
+                for r in rects.iter().filter(|r| r.intersects(bb)) {
+                    add(&clip_poly(&poly, *r));
+                }
+            }
+        }
+    };
+    if ic.glow && alpha > 0.02 {
+        // Shadow in two parts, each built from copies of the icon's solid silhouette: a tight,
+        // dark contact shadow that hugs its outline (so it sits on the ground instead of
+        // floating over it), and a wider, soft shadow falling down and to the right.
+        let st = shadow_tex.unwrap_or(tex);
+        let mut m = Mesh::with_texture(st);
+        let fade = if alpha < 1.0 { alpha * alpha } else { 1.0 };
+        let mut ring = |count: usize, centre: Vec2, radius: f32, a: f32| {
+            for k in 0..count {
+                let ang = k as f32 * std::f32::consts::TAU / count as f32 + 0.3;
+                let off = (centre + vec2(ang.cos(), ang.sin()) * radius) * zoom;
+                mesh_for(Color32::from_black_alpha((a * fade).round() as u8), off, &mut m);
+            }
+        };
+        ring(8, vec2(0.03, 0.055), 0.07, 9.0);
+        ring(8, vec2(0.02, 0.035), 0.04, 13.0);
+        ring(6, vec2(0.006, 0.012), 0.014, 24.0);
+        painter.add(Shape::mesh(m));
     }
-    painter.add(quad(1.0, Color32::from_white_alpha((alpha * 255.0) as u8)));
+    let mut m = Mesh::with_texture(tex);
+    mesh_for(Color32::from_white_alpha((alpha * 255.0).round() as u8), Vec2::ZERO, &mut m);
+    painter.add(Shape::mesh(m));
+}
+
+fn draw_icon(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &IconInstance, origin: Pos2, zoom: f32, alpha: f32) {
+    draw_icon_in(painter, env, asset, ic, origin, zoom, alpha, None);
 }

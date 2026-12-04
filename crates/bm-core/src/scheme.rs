@@ -9,7 +9,7 @@
 //! `research/doer.py`).
 
 use crate::illf::{self, Reader};
-use crate::map::{AssetRef, Edge, IconInstance, Map, NONE};
+use crate::map::{AssetRef, Edge, IconInstance, Map, WallWindow, WindowAlign, NONE};
 #[cfg(test)]
 use crate::map::IconLink;
 use serde::{Deserialize, Serialize};
@@ -262,7 +262,7 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
                 above_walls: flags & illf::FLAG_OVER_WALLS != 0,
                 glow: flags & illf::FLAG_NO_SHADOW == 0,
                 layer: 0,
-                chance: chance.min(100) as u8, id: 0, link: None,
+                chance: chance.min(100) as u8, id: 0, link: None, opacity: 1.0, on_walls: false,
             });
         }
         if r.u16()? != 0xFFB3 {
@@ -335,12 +335,22 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
             Edge::H { x, y } => ((x as f32, y as f32), (x as f32 + 1.0, y as f32)),
         };
         let (a, b) = (pt(ax, ay), pt(bx, by));
-        let e = if (a.0 - b.0).abs() < 0.01 {
-            Edge::V { x: a.0.round() as u32, y: a.1.min(b.1).round() as u32 }
+        let (ne, reversed) = if (a.0 - b.0).abs() < 0.01 {
+            (Edge::V { x: a.0.round() as u32, y: a.1.min(b.1).round() as u32 }, a.1 > b.1)
         } else {
-            Edge::H { x: a.0.min(b.0).round() as u32, y: a.1.round() as u32 }
+            (Edge::H { x: a.0.min(b.0).round() as u32, y: a.1.round() as u32 }, a.0 > b.0)
         };
-        np.set_wall(e, v);
+        np.set_wall(ne, v);
+        np.set_wall_height(ne, p.wall_height(e));
+        if let Some(w) = p.window(e) {
+            // The window's end of the wall may now be the other end.
+            let align = match (w.align, reversed) {
+                (WindowAlign::Start, true) => WindowAlign::End,
+                (WindowAlign::End, true) => WindowAlign::Start,
+                (a, _) => a,
+            };
+            np.set_window(ne, Some(WallWindow::on(ne, align, w.size)));
+        }
     };
     for y in 0..h {
         for x in 0..=w {
@@ -398,19 +408,27 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
     };
     for y in 0..rp.height {
         for x in 0..=rp.width {
+            let (ex, ey) = (x, y);
             let v = rp.wall(Edge::V { x, y });
             if let (true, Some((x, y))) = (v != NONE, shift(x, y)) {
                 let i = tindex(map, v);
-                map.planes[pi].set_wall(Edge::V { x, y }, i);
+                let (from, to) = (Edge::V { x: ex, y: ey }, Edge::V { x, y });
+                map.planes[pi].set_wall(to, i);
+                map.planes[pi].set_wall_height(to, rp.wall_height(from));
+                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow::on(to, w.align, w.size)));
             }
         }
     }
     for y in 0..=rp.height {
         for x in 0..rp.width {
+            let (ex, ey) = (x, y);
             let v = rp.wall(Edge::H { x, y });
             if let (true, Some((x, y))) = (v != NONE, shift(x, y)) {
                 let i = tindex(map, v);
-                map.planes[pi].set_wall(Edge::H { x, y }, i);
+                let (from, to) = (Edge::H { x: ex, y: ey }, Edge::H { x, y });
+                map.planes[pi].set_wall(to, i);
+                map.planes[pi].set_wall_height(to, rp.wall_height(from));
+                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow::on(to, w.align, w.size)));
             }
         }
     }
@@ -619,7 +637,7 @@ mod tests {
     fn linked_icons_follow_their_condition() {
         let ic = |id: u32, chance: u8, link: Option<IconLink>| IconInstance {
             icon: 0, x: 0.0, y: 0.0, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false,
-            above_walls: false, glow: true, layer: 0, chance, id, link,
+            above_walls: false, glow: true, layer: 0, chance, id, link, opacity: 1.0, on_walls: false,
         };
         let icons = vec![
             ic(1, 50, None),

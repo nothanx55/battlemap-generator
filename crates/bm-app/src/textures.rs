@@ -14,6 +14,9 @@ pub struct LoadedTexture {
     /// Extra copies for terrains (see `TextureCache::levels`): (pixels of this copy per pixel of
     /// the original, texture), sharpest first.
     levels: Vec<(f32, TextureHandle)>,
+    /// Icons: a small black silhouette for the shadow, made only from the solid parts of the
+    /// picture, so see-through parts (smoke, soft decal edges, light pools) cast no dark halo.
+    pub shadow: Option<TextureHandle>,
     /// Size of the original file in pixels (before any scaling for the screen).
     pub original: [u32; 2],
     bytes: usize,
@@ -31,12 +34,32 @@ struct Job {
     path: PathBuf,
     max_side: u32,
     levels: bool,
+    shadow: bool,
 }
+
+/// The image as shown normally, extra copies (ratio to the original, image), original size,
+/// shadow silhouette.
+type Loaded = (image::RgbaImage, Vec<(f32, image::RgbaImage)>, [u32; 2], Option<image::RgbaImage>);
 
 struct Done {
     id: u32,
-    /// The image as shown normally, extra copies (ratio to the original, image), original size.
-    result: Option<(image::RgbaImage, Vec<(f32, image::RgbaImage)>, [u32; 2])>,
+    result: Option<Loaded>,
+}
+
+/// A small black silhouette of the solid parts of `img`, softened: faint pixels count for
+/// nothing and only nearly opaque ones cast a full shadow.
+fn shadow_mask(img: &image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let k = (w.max(h) as f32 / 128.0).max(1.0);
+    let (sw, sh) = (((w as f32 / k).round() as u32).max(1), ((h as f32 / k).round() as u32).max(1));
+    let small = image::imageops::resize(img, sw, sh, image::imageops::FilterType::Triangle);
+    let mut m = image::RgbaImage::new(sw, sh);
+    for (x, y, p) in small.enumerate_pixels() {
+        let a = p[3] as f32 / 255.0;
+        let t = ((a - 0.55) / 0.4).clamp(0.0, 1.0);
+        m.put_pixel(x, y, image::Rgba([0, 0, 0, (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8]));
+    }
+    image::imageops::blur(&m, 1.0)
 }
 
 impl LoadedTexture {
@@ -68,6 +91,8 @@ pub struct TextureCache {
     /// Also make a sharper, carefully enlarged copy for close zoom and smaller copies for far zoom
     /// (terrains), so floors look crisp close up and calm (not grainy) from afar.
     pub levels: bool,
+    /// Also make a shadow silhouette (icons).
+    pub shadow: bool,
     name: &'static str,
 }
 
@@ -110,7 +135,8 @@ impl TextureCache {
                                 k *= 2;
                             }
                         }
-                        (img, extra, original)
+                        let shadow = job.shadow.then(|| shadow_mask(&img));
+                        (img, extra, original, shadow)
                     });
                     if dtx.send(Done { id: job.id, result }).is_err() {
                         return;
@@ -118,7 +144,7 @@ impl TextureCache {
                 }
             });
         }
-        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, levels: false, name }
+        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, levels: false, shadow: false, name }
     }
 
     pub fn clear(&mut self) {
@@ -141,7 +167,7 @@ impl TextureCache {
         while uploaded < 64 * 1024 * 1024 {
             let Ok(d) = self.done.try_recv() else { break };
             let slot = match d.result {
-                Some((img, extra, original)) => {
+                Some((img, extra, original, shadow)) => {
                     let options = TextureOptions {
                         wrap_mode: if self.repeat { TextureWrapMode::Repeat } else { TextureWrapMode::ClampToEdge },
                         ..OPTIONS
@@ -158,9 +184,10 @@ impl TextureCache {
                         extra.iter().enumerate().map(|(k, (r, im))| (*r, upload(im, format!("{}{}-{k}", self.name, d.id)))).collect();
                     levels.push((ratio, tex.clone()));
                     levels.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let shadow = shadow.map(|m| upload(&m, format!("{}{}-shadow", self.name, d.id)));
                     uploaded += bytes;
                     self.used_bytes += bytes;
-                    Slot::Ready(LoadedTexture { tex, levels, original, bytes, last_used: self.frame })
+                    Slot::Ready(LoadedTexture { tex, levels, shadow, original, bytes, last_used: self.frame })
                 }
                 None => Slot::Failed,
             };
@@ -194,7 +221,7 @@ impl TextureCache {
     pub fn get(&mut self, id: u32, path: impl FnOnce() -> PathBuf) -> Option<&LoadedTexture> {
         let frame = self.frame;
         if !self.slots.contains_key(&id) {
-            let job = Job { id, path: path(), max_side: self.max_side, levels: self.levels };
+            let job = Job { id, path: path(), max_side: self.max_side, levels: self.levels, shadow: self.shadow };
             if self.jobs.send(job).is_ok() {
                 self.slots.insert(id, Slot::Loading);
             }

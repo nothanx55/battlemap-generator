@@ -247,7 +247,8 @@ impl BattlemapApp {
         let mut terrain_tex = TextureCache::new("terrain", 2, budget / 2, side);
         terrain_tex.repeat = true;
         terrain_tex.levels = true;
-        let icon_tex = TextureCache::new("icon", workers.min(3), budget / 2, side);
+        let mut icon_tex = TextureCache::new("icon", workers.min(3), budget / 2, side);
+        icon_tex.shadow = true;
         settings.save();
         let mut app = Self {
             settings,
@@ -836,6 +837,7 @@ impl BattlemapApp {
                         ("E", "walls"),
                         ("D", "delete the wall under the cursor"),
                         ("H", "elevation brush"),
+                        ("P", "pick the terrain patch under the cursor (own name and look)"),
                         ("V", "select and move icons"),
                         ("1-5,  [ ]", "brush size"),
                         ("+ / -", "raise / lower the ground under the cursor"),
@@ -937,7 +939,13 @@ impl BattlemapApp {
             ui.radio_value(&mut g.beveled, true, "Beveled (Floorplan Generator style)");
             ui.radio_value(&mut g.beveled, false, "Simple line");
         });
-        if !g.beveled {
+        if g.beveled {
+            ui.horizontal(|ui| {
+                ui.label("Thickness");
+                ui.add(egui::Slider::new(&mut g.bevel, 0.5..=4.0).step_by(0.25).custom_formatter(|v, _| format!("{v:.2}×")))
+                    .on_hover_text("1×: as thick as in Floorplan Generator (the lines grow as you zoom in)");
+            });
+        } else {
             ui.horizontal(|ui| {
                 ui.label("Colour");
                 let mut c = Color32::from_rgba_unmultiplied(g.color[0], g.color[1], g.color[2], g.color[3]);
@@ -1063,6 +1071,23 @@ impl BattlemapApp {
                 if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_icon.is_some()) {
                     ui.separator();
                     if self.canvas.selection_ui(ui, &mut doc.map, &mut doc.history) {
+                        doc.dirty = true;
+                    }
+                }
+                if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_patch.is_some()) {
+                    ui.separator();
+                    let assets = &self.assets;
+                    let ids: Vec<Option<u32>> = (0..doc.map.terrain_palette.len() as u16).map(|t| self.canvas.terrain_asset(t)).collect();
+                    let info = |t: u16| {
+                        let a = ids.get(t as usize).copied().flatten().and_then(|id| assets.get(id as usize));
+                        let name = a.map_or_else(|| "terrain".to_string(), |a| a.name.clone());
+                        let look = match a.map(|a| &a.attrs) {
+                            Some(Attrs::Terrain(l)) => (l.straightness, l.fuzziness, l.black_border, l.casts_no_shadow),
+                            _ => (1, 2, false, false),
+                        };
+                        (name, look)
+                    };
+                    if self.canvas.patch_ui(ui, &mut doc.map, &mut doc.history, &info) {
                         doc.dirty = true;
                     }
                 }

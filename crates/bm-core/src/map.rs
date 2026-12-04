@@ -120,6 +120,25 @@ pub struct IconInstance {
     /// Scheme rooms: the icon may only appear if another icon appears (or does not).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<IconLink>,
+    /// How see-through the icon is drawn: 1 = as the picture is, 0.2 = faint (its shadow fades too).
+    #[serde(default = "full", skip_serializing_if = "is_one")]
+    pub opacity: f32,
+    /// Shown only where it overlaps walls (cracks, stains, damage on a wall), never on the
+    /// floor around them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_walls: bool,
+}
+
+fn full() -> f32 {
+    1.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// A condition on another icon of the same room (see `IconInstance::link`).
@@ -162,6 +181,85 @@ pub struct Plane {
     /// Wall on the north edge of each square; `width * (height + 1)` entries.
     pub walls_h: Vec<u16>,
     pub icons: Vec<IconInstance>,
+    /// Height of each wall, like `elevation` for floors, laid out as `walls_v` / `walls_h`.
+    /// Empty = all walls at height 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wall_heights_v: Vec<i8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wall_heights_h: Vec<i8>,
+    /// Wall sections that hold a window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WallWindow>,
+    /// Patches of terrain with a name and / or their own look (see `PatchLook`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<PatchLook>,
+}
+
+/// One patch of terrain (all squares of the same terrain joined to square x, y) with a name
+/// and, if `own` is set, its own edge and blend settings instead of the whole map's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PatchLook {
+    pub x: u32,
+    pub y: u32,
+    /// The terrain the patch is made of; the patch is gone once square x, y is painted over.
+    pub t: u16,
+    #[serde(default)]
+    pub name: String,
+    /// Use the settings below (otherwise the terrain's whole-map look).
+    #[serde(default)]
+    pub own: bool,
+    pub straightness: u8,
+    pub fuzziness: u8,
+    #[serde(default)]
+    pub black_border: bool,
+    #[serde(default)]
+    pub casts_no_shadow: bool,
+}
+
+/// Where along its wall section a window sits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowAlign {
+    /// Left end (top end on vertical walls).
+    Start,
+    #[default]
+    Middle,
+    /// Right end (bottom end on vertical walls).
+    End,
+}
+
+/// A window in the wall on one edge: the wall looks cut down there, like a sill.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WallWindow {
+    /// The edge (see `Edge`): vertical or horizontal, at x, y.
+    pub vertical: bool,
+    pub x: u32,
+    pub y: u32,
+    pub align: WindowAlign,
+    /// Share of the wall section the window takes, 0.2..=1.
+    pub size: f32,
+}
+
+impl WallWindow {
+    pub fn edge(&self) -> Edge {
+        if self.vertical { Edge::V { x: self.x, y: self.y } } else { Edge::H { x: self.x, y: self.y } }
+    }
+
+    pub fn on(e: Edge, align: WindowAlign, size: f32) -> Self {
+        match e {
+            Edge::V { x, y } => Self { vertical: true, x, y, align, size },
+            Edge::H { x, y } => Self { vertical: false, x, y, align, size },
+        }
+    }
+
+    /// The part of the section (0..1 along it, from its left / top end) the window takes.
+    pub fn span(&self) -> (f32, f32) {
+        let s = self.size.clamp(0.2, 1.0);
+        match self.align {
+            WindowAlign::Start => (0.0, s),
+            WindowAlign::Middle => (0.5 - s / 2.0, 0.5 + s / 2.0),
+            WindowAlign::End => (1.0 - s, 1.0),
+        }
+    }
 }
 
 /// Which edge of a square.
@@ -193,6 +291,10 @@ impl Plane {
             walls_v: vec![NONE; ((width + 1) * height) as usize],
             walls_h: vec![NONE; (width * (height + 1)) as usize],
             icons: Vec::new(),
+            wall_heights_v: Vec::new(),
+            wall_heights_h: Vec::new(),
+            windows: Vec::new(),
+            patches: Vec::new(),
         }
     }
 
@@ -253,7 +355,126 @@ impl Plane {
         }
     }
 
+    fn wall_slot(&self, e: Edge) -> Option<(bool, usize)> {
+        match e {
+            Edge::V { x, y } if x <= self.width && y < self.height => Some((true, (y * (self.width + 1) + x) as usize)),
+            Edge::H { x, y } if x < self.width && y <= self.height => Some((false, (y * self.width + x) as usize)),
+            _ => None,
+        }
+    }
+
+    /// The squares of the patch at x, y: all squares of the same terrain joined to it (side by side).
+    pub fn patch_squares(&self, x: u32, y: u32) -> Vec<(u32, u32)> {
+        if x >= self.width || y >= self.height {
+            return Vec::new();
+        }
+        let t = self.floor_at(x, y);
+        let mut seen = vec![false; self.floor.len()];
+        let mut stack = vec![(x, y)];
+        let mut out = Vec::new();
+        while let Some((cx, cy)) = stack.pop() {
+            let i = self.idx(cx, cy);
+            if seen[i] || self.floor[i] != t {
+                continue;
+            }
+            seen[i] = true;
+            out.push((cx, cy));
+            if cx > 0 {
+                stack.push((cx - 1, cy));
+            }
+            if cx + 1 < self.width {
+                stack.push((cx + 1, cy));
+            }
+            if cy > 0 {
+                stack.push((cx, cy - 1));
+            }
+            if cy + 1 < self.height {
+                stack.push((cx, cy + 1));
+            }
+        }
+        out
+    }
+
+    /// Which patch record (index in `patches`) each square belongs to, if any. A record whose
+    /// square has been painted over with another terrain counts for nothing.
+    pub fn patch_labels(&self) -> Vec<Option<u16>> {
+        let mut labels = vec![None; self.floor.len()];
+        for (k, p) in self.patches.iter().enumerate() {
+            if p.x >= self.width || p.y >= self.height || self.floor_at(p.x, p.y) != p.t || labels[self.idx(p.x, p.y)].is_some() {
+                continue;
+            }
+            for (x, y) in self.patch_squares(p.x, p.y) {
+                let i = self.idx(x, y);
+                labels[i] = Some(k as u16);
+            }
+        }
+        labels
+    }
+
+    /// The patch record covering square x, y, if any.
+    pub fn patch_at(&self, x: u32, y: u32) -> Option<usize> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        self.patch_labels()[self.idx(x, y)].map(|k| k as usize)
+    }
+
+    /// Height of the wall on edge `e` (0 when there is none).
+    pub fn wall_height(&self, e: Edge) -> i8 {
+        match self.wall_slot(e) {
+            Some((true, i)) => self.wall_heights_v.get(i).copied().unwrap_or(0),
+            Some((false, i)) => self.wall_heights_h.get(i).copied().unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// Sets the height of the wall on edge `e`. Returns whether anything changed.
+    pub fn set_wall_height(&mut self, e: Edge, h: i8) -> bool {
+        let h = h.clamp(MIN_ELEVATION, MAX_ELEVATION);
+        let Some((v, i)) = self.wall_slot(e) else { return false };
+        let (list, n) = if v { (&mut self.wall_heights_v, self.walls_v.len()) } else { (&mut self.wall_heights_h, self.walls_h.len()) };
+        if list.get(i).copied().unwrap_or(0) == h {
+            return false;
+        }
+        if list.len() != n {
+            list.resize(n, 0);
+        }
+        list[i] = h;
+        true
+    }
+
+    /// The window in the wall on edge `e`, if any.
+    pub fn window(&self, e: Edge) -> Option<&WallWindow> {
+        self.windows.iter().find(|w| w.edge() == e)
+    }
+
+    /// Puts (or replaces, or with None removes) the window on edge `e`. Returns whether anything changed.
+    pub fn set_window(&mut self, e: Edge, w: Option<WallWindow>) -> bool {
+        let old = self.windows.iter().position(|o| o.edge() == e);
+        match (old, w) {
+            (Some(i), Some(w)) if self.windows[i] == w => false,
+            (Some(i), Some(w)) => {
+                self.windows[i] = w;
+                true
+            }
+            (None, Some(w)) => {
+                self.windows.push(w);
+                true
+            }
+            (Some(i), None) => {
+                self.windows.remove(i);
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
     pub fn set_wall(&mut self, e: Edge, t: u16) -> bool {
+        if t == NONE {
+            // The wall's height and window go with it.
+            self.set_wall_height(e, 0);
+            self.set_window(e, None);
+        }
         let slot = match e {
             Edge::V { x, y } if x <= self.width && y < self.height => &mut self.walls_v[(y * (self.width + 1) + x) as usize],
             Edge::H { x, y } if x < self.width && y <= self.height => &mut self.walls_h[(y * self.width + x) as usize],
@@ -449,6 +670,8 @@ impl Map {
                 || p.elevation.len() != n
                 || p.walls_v.len() != ((p.width + 1) * p.height) as usize
                 || p.walls_h.len() != (p.width * (p.height + 1)) as usize
+                || !(p.wall_heights_v.is_empty() || p.wall_heights_v.len() == p.walls_v.len())
+                || !(p.wall_heights_h.is_empty() || p.wall_heights_h.len() == p.walls_h.len())
             {
                 return Err(format!("Plane '{}' is damaged (wrong size).", p.name));
             }
@@ -603,11 +826,40 @@ mod tests {
         let mut p = Plane::new("p", 10, 10, NONE);
         p.icons.push(IconInstance {
             icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
-            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false,
         });
         // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
         let size = |_| (4.0, 1.0);
         assert_eq!(p.icon_at(5.0, 6.5, size), Some(0));
         assert_eq!(p.icon_at(6.5, 5.0, size), None);
+    }
+
+    #[test]
+    fn wall_heights_windows_and_patches() {
+        use super::*;
+        let mut p = Plane::new("t", 6, 4, 0);
+        let e = Edge::H { x: 2, y: 1 };
+        p.set_wall(e, 0);
+        assert!(p.set_wall_height(e, 2));
+        assert!(p.set_window(e, Some(WallWindow::on(e, WindowAlign::Start, 0.5))));
+        assert_eq!(p.wall_height(e), 2);
+        assert_eq!(p.window(e).map(|w| w.span()), Some((0.0, 0.5)));
+        // Saved and loaded unchanged; plain maps stay without the new lists.
+        let back: Plane = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert!(!serde_json::to_string(&Plane::new("t", 2, 2, 0)).unwrap().contains("windows"));
+        // Removing the wall removes its height and window.
+        p.set_wall(e, NONE);
+        assert_eq!(p.wall_height(e), 0);
+        assert!(p.window(e).is_none());
+        // Two patches of terrain 1; the record covers only its own.
+        for x in [0, 1, 4] {
+            p.set_floor(x, 0, 1);
+        }
+        p.patches.push(PatchLook { x: 1, y: 0, t: 1, name: "a".into(), own: true, straightness: 1, fuzziness: 4, black_border: false, casts_no_shadow: false });
+        assert_eq!(p.patch_at(0, 0), Some(0));
+        assert_eq!(p.patch_at(4, 0), None);
+        p.set_floor(1, 0, 0);
+        assert_eq!(p.patch_at(0, 0), None);
     }
 }
