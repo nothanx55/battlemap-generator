@@ -420,7 +420,7 @@ fn fbm2(seed: u32, x: f32, y: f32) -> f32 {
 /// Does the border between these two floors blend as a field (see `field_width`)?
 fn field_pair(a: &Side, b: &Side) -> bool {
     let ok = |s: &Side| s.look.is_some_and(|l| l.tex.is_some() && !l.wall);
-    a.rank != b.rank && ok(a) && ok(b) && field_width(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness)) > 0.0
+    a.rank != b.rank && ok(a) && ok(b) && !crisp(a) && !crisp(b) && field_width(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness)) > 0.0
 }
 
 /// Which of two floors fades out over the other: a patch with its own look, or else the softer
@@ -612,7 +612,15 @@ fn border_spacing(a: &Side, b: &Side) -> f32 {
 
 /// Width of the soft blend across a border: the floor on top decides.
 fn border_feather(a: &Side, b: &Side) -> f32 {
+    if crisp(a) || crisp(b) {
+        return 0.0;
+    }
     feather(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness))
+}
+
+/// A floor set to Crisp keeps a sharp edge against every neighbour, however soft that one is.
+fn crisp(s: &Side) -> bool {
+    s.look.is_some_and(|l| !l.wall && feather(l.fuzziness) < 0.01)
 }
 
 fn differs(a: &Side, b: &Side) -> bool {
