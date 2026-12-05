@@ -19,6 +19,9 @@ pub enum WallMode {
     /// Whole squares as solid walls.
     Solid,
     Window,
+    /// Click a wall (or solid block): it and every wall of the same look joined to it get the
+    /// chosen terrain.
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +74,7 @@ impl Tool {
             Tool::Wall => &[
                 "Line walls: drag along square edges · Solid walls: paint whole squares",
                 "Windows: click walls to put windows in; right click removes one",
+                "Replace: click a wall to give it and its joined walls the chosen terrain",
                 "D: delete the wall (Solid: the solid square) under the cursor",
                 "Right click: pick the wall under the cursor",
                 "T: choose wall terrain",
@@ -443,8 +447,15 @@ impl Canvas {
                     .on_hover_text("Paint whole squares as solid walls of the chosen terrain (any terrain); D turns the square under the cursor back into floor");
                 ui.selectable_value(&mut self.wall_mode, WallMode::Window, "Windows")
                     .on_hover_text("Click or drag over walls to put windows in them; right click removes one");
+                ui.selectable_value(&mut self.wall_mode, WallMode::Replace, "Replace")
+                    .on_hover_text("Click a wall: it and all walls of the same look joined to it get the chosen terrain (Shift+click: every one on this level). Works on solid wall blocks too.");
             });
-            if self.wall_mode != WallMode::Window {
+            if self.wall_mode == WallMode::Replace {
+                ui.label(
+                    egui::RichText::new("Click a wall or solid block: everything joined to it with the same look turns into the chosen terrain. Shift+click: all of them on this level.")
+                        .small(),
+                );
+            } else if self.wall_mode != WallMode::Window {
                 ui.horizontal(|ui| {
                     let mut on = self.wall_level.is_some();
                     if ui
@@ -583,7 +594,7 @@ impl Canvas {
     /// `terrain` gives a terrain's name and whole-map look (edges, blend, black border, no shadow).
     /// Returns whether the map changed, and a new whole-map look for a terrain, if one was set.
     #[allow(clippy::type_complexity)]
-    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (f32, f32, f32, bool, bool))) -> (bool, Option<(u16, (f32, f32, f32, bool, bool))>) {
+    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (f32, f32, f32, bool, bool)), replace_with: Option<(AssetRef, String)>) -> (bool, Option<(u16, (f32, f32, f32, bool, bool))>) {
         let Some((pi, x, y)) = self.selected_patch else { return (false, None) };
         let Some(plane) = map.planes.get(pi).filter(|p| x < p.width && y < p.height) else {
             self.selected_patch = None;
@@ -624,6 +635,25 @@ impl Canvas {
             ui.label("Name");
             changed |= ui.add(egui::TextEdit::singleline(&mut rec.name).desired_width(140.0).hint_text("e.g. Courtyard lawn")).changed();
         });
+        // Swap the patch's terrain for the chosen one (T), keeping its shape, heights and look.
+        let mut replace = None;
+        match &replace_with {
+            Some((r, name)) if map.terrain_palette.get(t as usize) != Some(r) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Replace with");
+                    ui.label(egui::RichText::new(name).strong());
+                    if ui.small_button("this patch").on_hover_text("Every square of this patch gets the chosen terrain").clicked() {
+                        replace = Some(false);
+                    }
+                    if ui.small_button(format!("all {tname}")).on_hover_text("Every square of this terrain on this level gets the chosen terrain").clicked() {
+                        replace = Some(true);
+                    }
+                });
+            }
+            _ => {
+                ui.label(egui::RichText::new("To replace this patch: choose another terrain (T)").small().weak());
+            }
+        }
         // Each patch has its own look; or every patch of this terrain shares the whole-map look.
         let mut same = !rec.own;
         let mut global = None;
@@ -681,6 +711,15 @@ impl Canvas {
         }
         if close {
             self.selected_patch = None;
+        }
+        if let (Some(all), Some((r, _))) = (replace, replace_with) {
+            let nt = map.terrain_index(r);
+            let plane = &mut map.planes[pi];
+            let squares = if all { plane.squares_of(t, None) } else { plane.patch_squares(x, y) };
+            if plane.replace_floor(&squares, nt) > 0 {
+                history.record(pi, &before);
+                return (true, global);
+            }
         }
         if !changed {
             return (false, global);
@@ -984,6 +1023,16 @@ impl Canvas {
                 }
                 Tool::Floor | Tool::Elevation => brush_box(),
                 Tool::Wall if self.wall_mode == WallMode::Solid => brush_box(),
+                Tool::Wall if self.wall_mode == WallMode::Replace => {
+                    let (walls, squares) = Self::replace_target(plane, h.to_pos2(), self.shift_held);
+                    for e in walls {
+                        let (a, b) = edge_points(e);
+                        painter.line_segment([to_screen(a.0, a.1), to_screen(b.0, b.1)], Stroke::new(4.0, col));
+                    }
+                    for (x, y) in squares {
+                        painter.rect_stroke(cell(x as i32, y as i32), 0.0, Stroke::new(2.0, col), egui::StrokeKind::Inside);
+                    }
+                }
                 Tool::Fill => {
                     painter.rect_stroke(cell(cx, cy), 0.0, outline, egui::StrokeKind::Inside);
                 }
@@ -1658,6 +1707,17 @@ impl Canvas {
                 self.apply(&mut s, p, map);
                 self.stroke = Some(s);
             }
+            Tool::Wall if self.wall_mode == WallMode::Replace => {
+                let Some(t) = terrain_paint(map) else { return };
+                history.record(pi, &map.planes[pi]);
+                let (walls, squares) = Self::replace_target(&map.planes[pi], p, self.shift_held);
+                let plane = &mut map.planes[pi];
+                for e in walls {
+                    out.changed |= plane.set_wall(e, t);
+                }
+                out.changed |= plane.replace_floor(&squares, t) > 0;
+                history.discard_if_unchanged(map);
+            }
             Tool::Wall => {
                 if self.wall_mode == WallMode::Build {
                     let Some(t) = terrain_paint(map) else { return };
@@ -1725,6 +1785,21 @@ impl Canvas {
     }
 
     /// Applies the current stroke at point `p` (in squares).
+    /// What a Replace click at `p` changes: the wall nearest the cursor and those of the same
+    /// look joined to it, or else the solid block under it; with `all`, every one of that look.
+    fn replace_target(plane: &Plane, p: Pos2, all: bool) -> (Vec<Edge>, Vec<(u32, u32)>) {
+        if let Some(e) = plane.nearest_edge(p.x, p.y, 0.3).filter(|&e| plane.wall(e) != NONE) {
+            return (if all { plane.walls_of(plane.wall(e)) } else { plane.wall_group(e) }, Vec::new());
+        }
+        let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+        if !plane.contains(x, y) || !plane.solid_at(x as u32, y as u32) {
+            return (Vec::new(), Vec::new());
+        }
+        let (x, y) = (x as u32, y as u32);
+        let squares = if all { plane.squares_of(plane.floor_at(x, y), Some(true)) } else { plane.solid_group(x, y) };
+        (Vec::new(), squares)
+    }
+
     /// Walls tool on edge `e`: builds a wall of terrain `paint` (at the chosen height, or as
     /// high as the floor beside it), or in Window mode puts a window in the wall there.
     fn put_wall(&self, plane: &mut Plane, e: Edge, paint: u16) -> bool {

@@ -441,6 +441,120 @@ impl Plane {
         out
     }
 
+    /// The solid wall squares joined (side by side) to square x, y with the same terrain.
+    pub fn solid_group(&self, x: u32, y: u32) -> Vec<(u32, u32)> {
+        if x >= self.width || y >= self.height || !self.solid_at(x, y) {
+            return Vec::new();
+        }
+        let t = self.floor_at(x, y);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![(x, y)];
+        while let Some((cx, cy)) = stack.pop() {
+            if cx >= self.width || cy >= self.height || !self.solid_at(cx, cy) || self.floor_at(cx, cy) != t || !seen.insert((cx, cy)) {
+                continue;
+            }
+            out.push((cx, cy));
+            stack.extend([(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)]);
+        }
+        out
+    }
+
+    /// Every square of terrain `t` on this level: solid ones, floor ones, or both (`None`).
+    pub fn squares_of(&self, t: u16, solid: Option<bool>) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if self.floor_at(x, y) == t && solid.is_none_or(|s| self.solid_at(x, y) == s) {
+                    out.push((x, y));
+                }
+            }
+        }
+        out
+    }
+
+    /// Gives `squares` terrain `t`, keeping their heights and whether they are solid; named
+    /// patches among them keep their name and look. Returns how many changed.
+    pub fn replace_floor(&mut self, squares: &[(u32, u32)], t: u16) -> usize {
+        let mut n = 0;
+        for &(x, y) in squares {
+            if x >= self.width || y >= self.height {
+                continue;
+            }
+            let i = self.idx(x, y);
+            if self.floor[i] != t {
+                if let Some(p) = self.patches.iter_mut().find(|p| p.x == x && p.y == y && p.t == self.floor[i]) {
+                    p.t = t;
+                }
+                self.floor[i] = t;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The two corner points of edge `e`.
+    fn edge_ends(e: Edge) -> [(u32, u32); 2] {
+        match e {
+            Edge::V { x, y } => [(x, y), (x, y + 1)],
+            Edge::H { x, y } => [(x, y), (x + 1, y)],
+        }
+    }
+
+    /// The walls of the same terrain joined to the wall on edge `e` (end to end, round corners
+    /// and at crossings).
+    pub fn wall_group(&self, e: Edge) -> Vec<Edge> {
+        let t = self.wall(e);
+        if t == NONE {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![e];
+        let key = |e: Edge| match e {
+            Edge::V { x, y } => (true, x, y),
+            Edge::H { x, y } => (false, x, y),
+        };
+        while let Some(e) = stack.pop() {
+            if self.wall(e) != t || !seen.insert(key(e)) {
+                continue;
+            }
+            out.push(e);
+            for (px, py) in Self::edge_ends(e) {
+                // The four edges meeting at this corner.
+                stack.push(Edge::H { x: px, y: py });
+                if px > 0 {
+                    stack.push(Edge::H { x: px - 1, y: py });
+                }
+                stack.push(Edge::V { x: px, y: py });
+                if py > 0 {
+                    stack.push(Edge::V { x: px, y: py - 1 });
+                }
+            }
+        }
+        out
+    }
+
+    /// Every wall of terrain `t` on this level.
+    pub fn walls_of(&self, t: u16) -> Vec<Edge> {
+        let mut out = Vec::new();
+        for y in 0..self.height {
+            for x in 0..=self.width {
+                if self.wall(Edge::V { x, y }) == t {
+                    out.push(Edge::V { x, y });
+                }
+            }
+        }
+        for y in 0..=self.height {
+            for x in 0..self.width {
+                if self.wall(Edge::H { x, y }) == t {
+                    out.push(Edge::H { x, y });
+                }
+            }
+        }
+        out
+    }
+
     /// Which patch record (index in `patches`) each square belongs to, if any. A record whose
     /// square has been painted over with another terrain counts for nothing.
     pub fn patch_labels(&self) -> Vec<Option<u16>> {
@@ -915,6 +1029,29 @@ fn swap(from: &mut Vec<(usize, Plane)>, to: &mut Vec<(usize, Plane)>, map: &mut 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wall_groups_follow_corners() {
+        let mut p = Plane::new("G", 5, 5, 0);
+        for e in [Edge::H { x: 1, y: 1 }, Edge::H { x: 2, y: 1 }, Edge::V { x: 3, y: 1 }, Edge::V { x: 3, y: 2 }] {
+            p.set_wall(e, 2);
+        }
+        p.set_wall(Edge::V { x: 3, y: 3 }, 4); // other terrain, stops the run
+        p.set_wall(Edge::V { x: 3, y: 4 }, 2); // same terrain, not joined
+        assert_eq!(p.wall_group(Edge::H { x: 1, y: 1 }).len(), 4);
+        assert_eq!(p.walls_of(2).len(), 5);
+        p.set_floor(0, 0, 3);
+        p.set_solid(0, 0, true);
+        p.set_floor(1, 0, 3);
+        p.set_solid(1, 0, true);
+        p.set_floor(0, 1, 3);
+        p.set_floor(4, 4, 3);
+        p.set_solid(4, 4, true);
+        assert_eq!(p.solid_group(0, 0).len(), 2);
+        let g = p.solid_group(0, 0);
+        assert_eq!(p.replace_floor(&g, 1), 2);
+        assert!(p.solid_at(0, 0) && p.floor_at(1, 0) == 1 && p.floor_at(0, 1) == 3);
+    }
+
     #[test]
     fn crop_keeps_what_is_inside() {
         let mut p = Plane::new("G", 6, 5, 0);

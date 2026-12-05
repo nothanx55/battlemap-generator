@@ -1131,7 +1131,12 @@ impl BattlemapApp {
                         };
                         (name, look)
                     };
-                    let (changed, global) = self.canvas.patch_ui(ui, &mut doc.map, &mut doc.history, &info);
+                    let turn = self.canvas.terrain_turn;
+                    let replace_with = self
+                        .active_terrain
+                        .and_then(|id| assets.get(id as usize))
+                        .map(|a| (bm_core::map::AssetRef { turn, ..bm_core::library::asset_ref(a) }, a.name.clone()));
+                    let (changed, global) = self.canvas.patch_ui(ui, &mut doc.map, &mut doc.history, &info, replace_with);
                     if changed {
                         doc.dirty = true;
                     }
