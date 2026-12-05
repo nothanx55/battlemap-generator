@@ -224,6 +224,8 @@ pub struct Canvas {
     pub keys: crate::keys::KeyTools,
     /// A scheme room following the mouse, to be put down with a click.
     pub placing: Option<crate::place::Placing>,
+    /// The last "Clear icons" choice for putting rooms down, kept for the next room.
+    pub place_clear: crate::place::ClearIcons,
     /// Waiting for a click on the icon that the icon with this index should depend on.
     pub linking: Option<(usize, bool)>,
     ctrl_held: bool,
@@ -299,6 +301,7 @@ impl Default for Canvas {
             marker_number: 1,
             keys: Default::default(),
             placing: None,
+            place_clear: Default::default(),
             linking: None,
             ctrl_held: false,
             shift_held: false,
@@ -417,7 +420,9 @@ impl Canvas {
     /// Options for the current tool, shown in the corner panel.
     pub fn tool_options(&mut self, ui: &mut egui::Ui) {
         if let Some(pl) = &mut self.placing {
-            if !pl.options(ui) {
+            let keep = pl.options(ui);
+            self.place_clear = pl.clear;
+            if !keep {
                 self.placing = None;
             }
             return;

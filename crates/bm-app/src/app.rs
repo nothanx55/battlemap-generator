@@ -1411,7 +1411,9 @@ impl BattlemapApp {
         }
         let mut r = r;
         self.upgrade_solid(&mut r.map);
-        self.canvas.placing = Some(crate::place::Placing::new(r.name, r.map));
+        let mut pl = crate::place::Placing::new(r.name, r.map);
+        pl.clear = self.canvas.place_clear;
+        self.canvas.placing = Some(pl);
     }
 
     /// Esc, T, I, F1, F11. Esc closes the topmost thing that is open, or opens the menu.

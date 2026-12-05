@@ -7,6 +7,18 @@ use bm_core::map::{Map, NONE};
 use bm_core::scheme::{stamp, transform_map, Rng};
 use eframe::egui::{self, vec2, Color32, Pos2, Rect, Stroke};
 
+/// Which icons already on the map are removed where a room is put down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClearIcons {
+    /// None: the room's things are added to what is there.
+    Keep,
+    /// Those standing on the room's floor squares.
+    #[default]
+    Floor,
+    /// Every one inside the room's whole rectangle (its outline), floor or not.
+    Area,
+}
+
 pub struct Placing {
     pub name: String,
     /// The room as it is in the scheme (first level only).
@@ -21,8 +33,8 @@ pub struct Placing {
     pub at: Option<(i32, i32)>,
     pub placed: usize,
     rolls: u64,
-    /// Remove icons that stand where the room's floor goes (trees, rocks...).
-    pub clear_under: bool,
+    /// Icons on the map removed where the room goes (trees, rocks...).
+    pub clear: ClearIcons,
 }
 
 impl Placing {
@@ -30,7 +42,7 @@ impl Placing {
         room.planes.truncate(1);
         room.references.clear();
         let shown = transform_map(&room, 0, false);
-        Self { name, room, quarter: 0, mirror: false, shown, layer: MapLayer::default(), at: None, placed: 0, rolls: 0, clear_under: true }
+        Self { name, room, quarter: 0, mirror: false, shown, layer: MapLayer::default(), at: None, placed: 0, rolls: 0, clear: ClearIcons::default() }
     }
 
     fn update(&mut self) {
@@ -87,14 +99,19 @@ impl Placing {
         self.rolls += 1;
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         let mut rng = Rng::new(t ^ self.rolls.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        if self.clear_under {
-            let p = &self.shown.planes[0];
-            let covered = |x: f32, y: f32| {
+        let p = &self.shown.planes[0];
+        let (x0, y0) = (at.0 as f32, at.1 as f32);
+        let (x1, y1) = (x0 + p.width as f32, y0 + p.height as f32);
+        let covered = |x: f32, y: f32| match self.clear {
+            ClearIcons::Keep => false,
+            // The rectangle including its outline, so icons sitting on its border go too.
+            ClearIcons::Area => x >= x0 && y >= y0 && x <= x1 && y <= y1,
+            ClearIcons::Floor => {
                 let (rx, ry) = ((x.floor() as i64) - at.0 as i64, (y.floor() as i64) - at.1 as i64);
                 rx >= 0 && ry >= 0 && rx < p.width as i64 && ry < p.height as i64 && p.floor_at(rx as u32, ry as u32) != NONE
-            };
-            map.planes[pi].icons.retain(|ic| !covered(ic.x, ic.y));
-        }
+            }
+        };
+        map.planes[pi].icons.retain(|ic| !covered(ic.x, ic.y));
         stamp(map, pi, &self.shown, at.0, at.1, &mut rng);
         self.placed += 1;
     }
@@ -138,8 +155,15 @@ impl Placing {
             }
         });
         ui.label(egui::RichText::new(self.describe()).weak());
-        ui.checkbox(&mut self.clear_under, "Clear icons under its floor")
-            .on_hover_text("Trees, rocks and other icons standing where the room's floor goes are removed first");
+        ui.label("Clear icons already on the map:");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.clear, ClearIcons::Keep, "None")
+                .on_hover_text("Icons already on the map stay; the room's own are added");
+            ui.selectable_value(&mut self.clear, ClearIcons::Floor, "Under its floor")
+                .on_hover_text("Trees, rocks and other icons standing on the room's floor squares are removed first");
+            ui.selectable_value(&mut self.clear, ClearIcons::Area, "Whole room area")
+                .on_hover_text("Every icon inside the room's green outline (or on it) is removed first, floor or not");
+        });
         ui.label(
             egui::RichText::new(
                 "Click to put the room down; each icon appears by its chance, so every copy can come out \
@@ -152,5 +176,41 @@ impl Placing {
             ui.label(egui::RichText::new(format!("Put down {} so far (Ctrl+Z undoes one).", self.placed)).small());
         }
         keep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bm_core::map::{AssetRef, IconInstance};
+
+    fn icon(x: f32, y: f32) -> IconInstance {
+        IconInstance {
+            icon: 0, x, y, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false, above_walls: true, glow: false,
+            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false,
+        }
+    }
+
+    #[test]
+    fn clearing_icons_under_a_room() {
+        let floor = AssetRef { path: "a.png".into(), content: None, turn: Default::default() };
+        // A 3 x 3 room with floor only in its middle square.
+        let mut room = Map::new(3, 3, None);
+        let t = room.terrain_index(floor.clone());
+        room.planes[0].set_floor(1, 1, t);
+        let mut base = Map::new(10, 10, Some(floor));
+        base.icon_index(AssetRef { path: "tree.png".into(), content: None, turn: Default::default() });
+        // Room goes at (2, 2): on its floor, inside its outline, on its border, outside.
+        base.planes[0].icons = vec![icon(3.5, 3.5), icon(2.5, 2.5), icon(5.0, 3.0), icon(7.5, 7.5)];
+        let left = |clear| {
+            let mut m = base.clone();
+            let mut pl = Placing::new("r".into(), room.clone());
+            pl.clear = clear;
+            pl.put(&mut m, 0, (2, 2));
+            m.planes[0].icons.len()
+        };
+        assert_eq!(left(ClearIcons::Keep), 4);
+        assert_eq!(left(ClearIcons::Floor), 3);
+        assert_eq!(left(ClearIcons::Area), 1);
     }
 }
