@@ -2033,6 +2033,7 @@ fn patch_key(map: &Map, pi: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (pi, map.terrain_palette.len(), p.width, p.height).hash(&mut h);
     (&p.floor, &p.elevation, &p.walls_v, &p.walls_h, &p.wall_heights_v, &p.wall_heights_h, &p.solid, map.version).hash(&mut h);
+    (&p.slopes_v, &p.slopes_h).hash(&mut h);
     for w in &p.windows {
         (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits(), w.width.to_bits(), w.fresh_pattern).hash(&mut h);
     }
