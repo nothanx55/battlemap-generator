@@ -1684,7 +1684,7 @@ impl eframe::App for BattlemapApp {
         if !self.hide_ui {
             self.status_line(&ctx);
         }
-        match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex) {
+        match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex, &mut self.terrain_tex) {
             Some(PickerEvent::Picked(id)) => {
                 if let Some((kind, slot)) = self.missing.replacing.take() {
                     if let (Some(doc), Some(asset)) = (&mut self.doc, self.assets.get(id as usize)) {

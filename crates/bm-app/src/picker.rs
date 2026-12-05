@@ -306,6 +306,7 @@ impl Picker {
         roots: &[LibraryRoot],
         thumbs: &mut Thumbs,
         icon_tex: &mut TextureCache,
+        terrain_tex: &mut TextureCache,
     ) -> Option<PickerEvent> {
         let mut event = self.settings_window(ctx, assets, roots);
         let kind = self.open?;
@@ -647,7 +648,7 @@ impl Picker {
                 window_rect = resp.response.rect;
             });
 
-        // Full name of the hovered asset, and a large preview for icons.
+        // Full name of the hovered asset, and a large preview on the left.
         if let Some(id) = hovered {
             let a = &assets[id as usize];
             egui::Area::new(Id::unique("picker_name"))
@@ -688,6 +689,41 @@ impl Picker {
                         if let Some((w, h)) = squares {
                             ui.label(format!("size: {} × {} squares", fmt_sq(w), fmt_sq(h)));
                         }
+                    });
+            }
+            if kind == AssetKind::Terrain && window_rect.left() > 200.0 {
+                let side = (window_rect.left() - 50.0).min(260.0);
+                egui::Area::new(Id::unique("picker_preview"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos2(window_rect.left() - side - 32.0, screen.center().y.max(330.0 + side / 2.0 + 30.0)))
+                    .pivot(Align2::LEFT_CENTER)
+                    .show(ctx, |ui| {
+                        let backing = egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 14, 16, 230)).stroke(Stroke::new(1.5, EDGE)).corner_radius(5).inner_margin(8);
+                        backing.show(ui, |ui| {
+                            ui.set_width(side);
+                            let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                            // The picture repeated 2 × 2, as it tiles on the map.
+                            let full = terrain_tex.get(id, || asset_path(roots, a)).map(|t| (t.tex.id(), t.original));
+                            match full {
+                                Some((tex, _)) => {
+                                    let mut mesh = egui::Mesh::with_texture(tex);
+                                    mesh.add_rect_with_uv(rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(2.0, 2.0)), Color32::WHITE);
+                                    ui.painter().add(mesh);
+                                }
+                                None => {
+                                    if let Some(Some(tex)) = thumbs.get(id, a, roots) {
+                                        ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                    }
+                                    ctx.request_repaint();
+                                }
+                            }
+                            ui.add(egui::Label::new(egui::RichText::new(&a.name).color(BAR_TEXT)).wrap());
+                            ui.label(egui::RichText::new("shown repeated 2 × 2, as it tiles").small().weak());
+                            if let (Some([w, h]), Attrs::Terrain(t)) = (full.map(|f| f.1), &a.attrs) {
+                                let per = t.px_per_square.max(1) as f32;
+                                ui.label(format!("{w} × {h} px · one copy covers {} × {} squares", fmt_sq(w as f32 / per), fmt_sq(h as f32 / per)));
+                            }
+                        });
                     });
             }
         }
