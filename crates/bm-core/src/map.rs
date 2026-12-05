@@ -441,6 +441,25 @@ impl Plane {
         out
     }
 
+    /// The floor squares (not solid) joined side by side to square x, y with the same terrain.
+    pub fn floor_group(&self, x: u32, y: u32) -> Vec<(u32, u32)> {
+        if x >= self.width || y >= self.height || self.solid_at(x, y) || self.floor_at(x, y) == NONE {
+            return Vec::new();
+        }
+        let t = self.floor_at(x, y);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![(x, y)];
+        while let Some((cx, cy)) = stack.pop() {
+            if cx >= self.width || cy >= self.height || self.solid_at(cx, cy) || self.floor_at(cx, cy) != t || !seen.insert((cx, cy)) {
+                continue;
+            }
+            out.push((cx, cy));
+            stack.extend([(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)]);
+        }
+        out
+    }
+
     /// The solid wall squares joined (side by side) to square x, y with the same terrain.
     pub fn solid_group(&self, x: u32, y: u32) -> Vec<(u32, u32)> {
         if x >= self.width || y >= self.height || !self.solid_at(x, y) {
