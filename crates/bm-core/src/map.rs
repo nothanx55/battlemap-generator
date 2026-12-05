@@ -934,27 +934,9 @@ impl Map {
         serde_json::to_string(self).expect("map serialises")
     }
 
+    /// Reads a map, repairing damage (see `Map::load`, which also says what was repaired).
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let m: Map = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        if m.version > FORMAT_VERSION {
-            return Err(format!("This map was made with a newer version (format {}).", m.version));
-        }
-        for p in &m.planes {
-            let n = (p.width * p.height) as usize;
-            if p.floor.len() != n
-                || p.elevation.len() != n
-                || p.walls_v.len() != ((p.width + 1) * p.height) as usize
-                || p.walls_h.len() != (p.width * (p.height + 1)) as usize
-                || !(p.wall_heights_v.is_empty() || p.wall_heights_v.len() == p.walls_v.len())
-                || !(p.wall_heights_h.is_empty() || p.wall_heights_h.len() == p.walls_h.len())
-                || !(p.slopes_v.is_empty() || p.slopes_v.len() == p.walls_v.len())
-                || !(p.slopes_h.is_empty() || p.slopes_h.len() == p.walls_h.len())
-                || !(p.solid.is_empty() || p.solid.len() == n)
-            {
-                return Err(format!("Plane '{}' is damaged (wrong size).", p.name));
-            }
-        }
-        Ok(m)
+        Map::load(text).map(|(m, _)| m)
     }
 }
 

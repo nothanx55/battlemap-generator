@@ -93,8 +93,9 @@ impl Scheme {
         serde_json::to_string(self).expect("scheme serialises")
     }
 
+    /// Reads a scheme, repairing damage (see `Scheme::load`).
     pub fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| e.to_string())
+        Scheme::load(text).map(|(s, _)| s)
     }
 }
 

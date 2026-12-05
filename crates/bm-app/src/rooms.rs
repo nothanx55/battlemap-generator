@@ -62,7 +62,7 @@ impl RoomLibrary {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.extension().is_some_and(|x| x == "bmroom") {
-                    if let Some(room) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Room>(&t).ok()) {
+                    if let Ok(room) = read_room(&p) {
                         self.entries.push(Entry { path: p, room });
                     }
                 }
@@ -293,14 +293,17 @@ pub fn read_scheme(p: &Path) -> Result<Vec<Room>, String> {
 
 pub fn read_room(p: &Path) -> Result<Room, String> {
     let t = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-    serde_json::from_str(&t).map_err(|e| e.to_string())
+    let mut r: Room = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+    let notes = r.map.repair();
+    if !notes.is_empty() {
+        crate::log(&format!("Repaired room {}: {notes:?}", p.display()));
+    }
+    Ok(r)
 }
 
 pub fn write_room(p: &Path, r: &Room) -> Result<(), String> {
     let t = serde_json::to_string(r).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("bmroom.tmp");
-    std::fs::write(&tmp, t).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, p).map_err(|e| e.to_string())
+    bm_core::safety::write_verified(p, t.as_bytes(), |b| serde_json::from_slice::<Room>(b).map(|_| ()).map_err(|e| e.to_string()))
 }
 
 /// Sort key that puts "Room 2" before "Room 10".

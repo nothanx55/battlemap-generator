@@ -14,11 +14,29 @@ mod keys;
 mod missing;
 mod render;
 mod rooms;
+mod safekeeping;
 mod textures;
 mod picker;
 mod place;
 mod reference;
 mod thumbs;
+
+thread_local! {
+    /// Set while the app's frame runs inside its safety net (see `guarded`): a problem there
+    /// is caught, the work is rescued and the app keeps going instead of closing.
+    static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the last caught problem was (for the message shown to the user).
+pub static LAST_PROBLEM: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Runs `f`; if it panics, returns the problem instead of closing the app.
+pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    let outer = GUARDED.with(|g| g.replace(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    GUARDED.with(|g| g.set(outer));
+    r.map_err(|_| LAST_PROBLEM.lock().map(|s| s.clone()).unwrap_or_default())
+}
 
 /// Set once the first frame has been drawn. A crash before that is treated as a graphics
 /// problem and the app restarts itself with the OpenGL renderer.
@@ -224,7 +242,18 @@ fn run_app(opengl: bool) {
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|info| fail(&format!("Crash: {info}"))));
+    std::panic::set_hook(Box::new(|info| {
+        if GUARDED.with(|g| g.get()) {
+            // Caught by `guarded`: note it and let the app rescue the work and carry on.
+            let text = format!("{info}");
+            log(&format!("Caught problem: {text}\n{}", std::backtrace::Backtrace::force_capture()));
+            if let Ok(mut s) = LAST_PROBLEM.lock() {
+                *s = text;
+            }
+            return;
+        }
+        fail(&format!("Crash: {info}"))
+    }));
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == CHILD_FLAG) {
         run_app(args.iter().any(|a| a == OPENGL_FLAG));

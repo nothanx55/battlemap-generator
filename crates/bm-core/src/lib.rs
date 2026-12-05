@@ -8,3 +8,4 @@ pub mod thumbs;
 pub mod fingerprint;
 pub mod foundry;
 pub mod illf;
+pub mod safety;

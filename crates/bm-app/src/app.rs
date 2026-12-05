@@ -55,6 +55,11 @@ pub struct Settings {
     pub folder_order: BTreeMap<String, Vec<String>>,
     pub show_grid: bool,
     pub grid: crate::canvas::GridStyle,
+    /// Copy open work with unsaved changes into the backups folder every few minutes.
+    pub autosave: bool,
+    pub autosave_minutes: u32,
+    /// How many copies of each kind to keep per map or scheme.
+    pub backups_keep: usize,
 }
 
 impl Settings {
@@ -62,11 +67,26 @@ impl Settings {
         directories::ProjectDirs::from("", "", "BattlemapGenerator").map(|d| d.config_dir().join("settings.json"))
     }
 
-    pub fn load() -> Self {
-        Self::file()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// Loads the settings. A damaged settings file is set aside (never overwritten) and the
+    /// defaults are used; the message says where the old file went.
+    pub fn load() -> (Self, Option<String>) {
+        let Some(f) = Self::file() else { return (Self::default(), None) };
+        let Ok(text) = std::fs::read_to_string(&f) else { return (Self::default(), None) };
+        match serde_json::from_str(&text) {
+            Ok(s) => (s, None),
+            Err(e) => {
+                let aside = f.with_file_name(format!("settings (damaged {}).json", bm_core::safety::stamp(std::time::SystemTime::now())));
+                let _ = std::fs::copy(&f, &aside);
+                crate::log(&format!("Settings file unreadable ({e}); kept as {}", aside.display()));
+                (
+                    Self::default(),
+                    Some(format!(
+                        "The settings file could not be read, so the default settings are used.\n\nThe old file was kept as:\n{}",
+                        aside.display()
+                    )),
+                )
+            }
+        }
     }
 
     /// Saves immediately, writing to a temporary file first so a crash never leaves a broken file.
@@ -76,7 +96,9 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = write_safely(&f, text.as_bytes());
+            let _ = bm_core::safety::write_verified(&f, text.as_bytes(), |b| {
+                serde_json::from_slice::<Settings>(b).map(|_| ()).map_err(|e| e.to_string())
+            });
         }
     }
 }
@@ -94,18 +116,13 @@ impl Default for Settings {
             folder_order: BTreeMap::new(),
             show_grid: true,
             grid: Default::default(),
+            autosave: true,
+            autosave_minutes: 3,
+            backups_keep: 10,
         }
     }
 }
 
-/// Writes to a temporary file, then replaces the target, so a crash never leaves half a file.
-fn write_safely(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
-}
 
 /// The open map.
 struct Doc {
@@ -168,6 +185,11 @@ pub struct BattlemapApp {
     export_job: Option<crate::export::ExportJob>,
     generator: Option<crate::generate::GenerateDialog>,
     room_lib: crate::rooms::RoomLibrary,
+    /// Autosave, backups and crash recovery.
+    keep: crate::safekeeping::Safekeeping,
+    backups_open: bool,
+    /// An informational message (not a problem).
+    notice: Option<String>,
 }
 
 /// The see-through panel style used for everything that floats over the map.
@@ -224,7 +246,7 @@ impl BattlemapApp {
         // Ctrl+Plus / Ctrl+Minus change elevation instead of zooming the interface.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         apply_style(&cc.egui_ctx);
-        let mut settings = Settings::load();
+        let (mut settings, settings_problem) = Settings::load();
         let mut open = None;
         // Folders given on the command line are added to the library; a map file is opened.
         for arg in std::env::args_os().skip(1) {
@@ -283,7 +305,17 @@ impl BattlemapApp {
                     .map(|d| d.data_dir().join("rooms"))
                     .unwrap_or_else(|| std::env::temp_dir().join("BattlemapGenerator/rooms")),
             ),
+            keep: crate::safekeeping::Safekeeping::new(
+                &directories::ProjectDirs::from("", "", "BattlemapGenerator")
+                    .map(|d| d.data_dir().to_path_buf())
+                    .unwrap_or_else(|| std::env::temp_dir().join("BattlemapGenerator")),
+                10,
+            ),
+            backups_open: false,
+            notice: None,
         };
+        app.keep.backups.keep = app.settings.backups_keep;
+        app.message = settings_problem;
         app.picker.order = app.settings.folder_order.clone();
         app.canvas.show_grid = app.settings.show_grid;
         app.canvas.grid_style = app.settings.grid;
@@ -465,6 +497,211 @@ impl BattlemapApp {
         }
     }
 
+    /// Name of the open map, for its backups.
+    fn doc_name(&self) -> String {
+        let Some(d) = &self.doc else { return String::new() };
+        if let Some(p) = &d.library_room {
+            return format!("Room {}", p.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()));
+        }
+        d.path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| d.imported_from.clone())
+            .unwrap_or_else(|| "Untitled map".into())
+    }
+
+    /// The open work with unsaved changes, ready to copy into the backups folder.
+    fn unsaved_work(&self) -> Vec<crate::safekeeping::Item> {
+        use crate::safekeeping::Item;
+        let mut out = Vec::new();
+        let doc = self.doc.as_ref().filter(|d| d.dirty);
+        if let Some(d) = doc.filter(|d| d.room.is_none()) {
+            out.push(Item { name: self.doc_name(), ext: "bmap", data: d.map.to_json() });
+        }
+        if let Some(g) = &self.generator {
+            // A scheme room being edited counts as a change to its scheme.
+            let editing = doc.and_then(|d| d.room.map(|i| (i, &d.map)));
+            if g.dirty || editing.is_some() {
+                let mut scheme = g.scheme.clone();
+                if let Some((i, m)) = editing {
+                    if let Some(r) = scheme.rooms.get_mut(i) {
+                        r.map = m.clone();
+                    }
+                }
+                out.push(Item { name: g.name.clone(), ext: "bmscheme", data: scheme.to_json() });
+            }
+        }
+        out
+    }
+
+    /// After a problem: copies all unsaved work into the backups folder right away.
+    fn rescue(&mut self) -> Vec<PathBuf> {
+        let work = crate::guarded(|| self.unsaved_work()).unwrap_or_default();
+        self.keep.store_now(work, bm_core::safety::BackupKind::Rescue)
+    }
+
+    /// Opens a backup as new, unsaved work (saving it asks for a place, never the backups folder).
+    fn open_backup(&mut self, path: PathBuf, name: &str) {
+        if self.dirty() || self.scheme_dirty() {
+            self.message = Some("Save or close the open work first, then open the backup.".into());
+            return;
+        }
+        let is_scheme = path.extension().is_some_and(|e| e == "bmscheme");
+        let recent = self.settings.recent.clone();
+        self.open_map(path);
+        self.settings.recent = recent;
+        self.settings.save();
+        if is_scheme {
+            if let Some(g) = &mut self.generator {
+                g.path = None;
+                g.dirty = true;
+                g.name = name.to_string();
+            }
+        } else if let Some(d) = &mut self.doc {
+            d.path = None;
+            d.dirty = true;
+            d.imported_from = Some(name.to_string());
+        }
+    }
+
+    /// Autosave settings and the list of backups.
+    fn backups_window(&mut self, ctx: &egui::Context) {
+        if !self.backups_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let mut open_backup = None;
+        let mut save_now = false;
+        egui::Window::new("Autosave and backups")
+            .frame(framed())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                let s = &mut self.settings;
+                changed |= ui
+                    .checkbox(&mut s.autosave, "Autosave")
+                    .on_hover_text("Copies open work with unsaved changes into the backups folder. Your own files are only changed when you save.")
+                    .changed();
+                ui.add_enabled_ui(s.autosave, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Every");
+                        changed |= ui.add(egui::Slider::new(&mut s.autosave_minutes, 1..=30).suffix(" min")).changed();
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Keep");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut s.backups_keep, 1..=50))
+                        .on_hover_text("Copies kept per map or scheme, for each kind (autosaves, versions before saving, rescues)")
+                        .changed();
+                    ui.label("copies of each");
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Saving over a file first keeps its previous version here too. If the app ever closes \
+                         unexpectedly, the next start offers the last autosave back.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    save_now = ui.button("Back up now").on_hover_text("Copy the open work into the backups folder").clicked();
+                    if ui.button("Show the backups folder").clicked() {
+                        crate::safekeeping::show_folder(&self.keep.backups.dir);
+                    }
+                });
+                if let Some(t) = &self.keep.status {
+                    ui.colored_label(Color32::from_rgb(240, 140, 120), t);
+                }
+                ui.separator();
+                let list = self.keep.list();
+                if list.is_empty() {
+                    ui.label(egui::RichText::new("No backups yet.").weak());
+                }
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::Grid::new("backups").num_columns(4).striped(true).show(ui, |ui| {
+                        for b in list.iter().take(60) {
+                            ui.label(&b.name);
+                            ui.label(egui::RichText::new(b.kind.describe()).small());
+                            ui.label(egui::RichText::new(crate::safekeeping::ago(b.time)).small().weak());
+                            let openable = b.path.extension().is_some_and(|e| e == "bmap" || e == "bmscheme");
+                            if openable && ui.small_button("Open").on_hover_text("Open it as new, unsaved work").clicked() {
+                                open_backup = Some((b.path.clone(), b.name.clone()));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        if changed {
+            self.keep.backups.keep = self.settings.backups_keep;
+            self.settings.save();
+        }
+        if save_now {
+            let work = self.unsaved_work();
+            let n = work.len();
+            self.keep.store_now(work, bm_core::safety::BackupKind::Autosave);
+            if n == 0 {
+                self.notice = Some("Nothing to back up: there are no unsaved changes.".into());
+            }
+        }
+        if let Some((p, name)) = open_backup {
+            self.backups_open = false;
+            self.open_backup(p, &name);
+        }
+        if !open {
+            self.backups_open = false;
+        }
+    }
+
+    /// After an unexpected close: offers the last autosaves back.
+    fn recovery_window(&mut self, ctx: &egui::Context) {
+        if self.keep.recover.is_empty() {
+            return;
+        }
+        let mut chosen = None;
+        let mut dismiss = false;
+        egui::Window::new("Recover unsaved work")
+            .frame(framed())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label("The app did not close properly last time. These autosaved copies of unsaved work were kept:");
+                ui.add_space(4.0);
+                for (i, r) in self.keep.recover.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").clicked() {
+                            chosen = Some(i);
+                        }
+                        ui.label(egui::RichText::new(&r.name).strong());
+                        ui.label(egui::RichText::new(crate::safekeeping::ago(r.when)).weak());
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("They stay in the backups folder either way (Menu > Autosave and backups).").small().weak());
+                ui.horizontal(|ui| {
+                    if ui.button("Show the backups folder").clicked() {
+                        crate::safekeeping::show_folder(&self.keep.backups.dir);
+                    }
+                    dismiss = ui.button("Not now").clicked();
+                });
+            });
+        if let Some(i) = chosen {
+            let r = self.keep.recover.remove(i);
+            self.open_backup(r.path, &r.name);
+        }
+        if dismiss {
+            self.keep.recover.clear();
+        }
+    }
+
     fn scheme_dirty(&self) -> bool {
         self.generator.as_ref().is_some_and(|g| g.dirty) || self.doc.as_ref().is_some_and(|d| d.room.is_some() && d.dirty)
     }
@@ -490,8 +727,16 @@ impl BattlemapApp {
                 p
             }
         };
-        match write_safely(&path, g.scheme.to_json().as_bytes()) {
+        let old_name = g.name.clone();
+        self.keep.keep_previous(&path.file_stem().map_or_else(|| old_name.clone(), |s| s.to_string_lossy().replace('_', " ")), &path);
+        let notes = g.scheme.repair();
+        if !notes.is_empty() {
+            crate::log(&format!("Repaired scheme before saving: {notes:?}"));
+        }
+        let data = g.scheme.to_json();
+        match bm_core::safety::write_verified(&path, data.as_bytes(), |b| bm_core::safety::check_scheme(b, &g.scheme)) {
             Ok(()) => {
+                self.keep.forget(&old_name);
                 g.path = Some(path.clone());
                 g.dirty = false;
                 if let Some(n) = path.file_stem() {
@@ -539,10 +784,17 @@ impl BattlemapApp {
                 return;
             }
             let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
-                if ext == "doer" { bm_core::scheme::import_doer(&b) } else { bm_core::scheme::Scheme::from_json(&String::from_utf8_lossy(&b)) }
+                if ext == "doer" {
+                    bm_core::scheme::import_doer(&b).map(|s| (s, Vec::new()))
+                } else {
+                    bm_core::scheme::Scheme::load(&String::from_utf8_lossy(&b))
+                }
             });
             match result {
-                Ok(scheme) => {
+                Ok((scheme, notes)) => {
+                    if !notes.is_empty() {
+                        self.notice = Some(repaired_note(&path, &notes));
+                    }
                     self.remember(&path);
                     let name = path.file_stem().map_or("Scheme".into(), |s| s.to_string_lossy().replace('_', " "));
                     let saved_at = (ext == "bmscheme").then(|| path.clone());
@@ -577,11 +829,18 @@ impl BattlemapApp {
             }
             return;
         }
-        let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Map::from_json(&t));
+        let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Map::load(&String::from_utf8_lossy(&b)));
         match result {
-            Ok(map) => {
+            Ok((map, notes)) => {
                 self.remember(&path);
+                let repaired = !notes.is_empty();
+                if repaired {
+                    self.notice = Some(repaired_note(&path, &notes));
+                }
                 self.set_doc(map, Some(path));
+                if let Some(doc) = &mut self.doc {
+                    doc.dirty = repaired;
+                }
                 self.missing.check_after_open();
             }
             Err(e) => self.message = Some(format!("Could not open {}:\n{e}", path.display())),
@@ -622,12 +881,21 @@ impl BattlemapApp {
                 p
             }
         };
-        match write_safely(&path, doc.map.to_json().as_bytes()) {
+        let old_name = self.doc_name();
+        let new_name = path.file_stem().map_or_else(|| old_name.clone(), |s| s.to_string_lossy().into_owned());
+        self.keep.keep_previous(&new_name, &path);
+        let Some(doc) = &mut self.doc else { return false };
+        let notes = doc.map.repair();
+        if !notes.is_empty() {
+            crate::log(&format!("Repaired before saving: {notes:?}"));
+        }
+        let data = doc.map.to_json();
+        match bm_core::safety::write_verified(&path, data.as_bytes(), |b| bm_core::safety::check_map(b, &doc.map)) {
             Ok(()) => {
-                if let Some(doc) = &mut self.doc {
-                    doc.path = Some(path.clone());
-                    doc.dirty = false;
-                }
+                doc.path = Some(path.clone());
+                doc.dirty = false;
+                self.keep.forget(&old_name);
+                self.keep.forget(&new_name);
                 self.remember(&path);
                 true
             }
@@ -721,6 +989,10 @@ impl BattlemapApp {
                 if ui.button("Open or import map…   Ctrl+O").on_hover_text("Battlemap maps (.bmap) and Floorplan Generator maps (.illf)").clicked() {
                     self.menu_open = false;
                     self.request(Pending::Open(None));
+                }
+                if ui.button("Autosave and backups…").on_hover_text("How often work is autosaved, and earlier versions of your maps and schemes").clicked() {
+                    self.menu_open = false;
+                    self.backups_open = true;
                 }
                 if ui.button("Room library…").on_hover_text("Rooms kept outside any scheme: copy them between schemes").clicked() {
                     self.menu_open = false;
@@ -1307,6 +1579,11 @@ impl BattlemapApp {
         if self.scan_rx.is_some() {
             parts.push(("indexing library…".into(), None));
         }
+        if let Some(t) = &self.keep.status {
+            parts.push((t.clone(), Some(Color32::from_rgb(240, 140, 120))));
+        } else if let (Some(t), true) = (self.keep.last_ok, self.settings.autosave) {
+            parts.push((format!("autosaved {}", crate::safekeeping::ago(t)), None));
+        }
         if self.doc.is_some() {
             let mb = (self.terrain_tex.used_bytes() + self.icon_tex.used_bytes()) as f32 / (1024.0 * 1024.0);
             parts.push((format!("textures {mb:.0} / {} MB", self.settings.texture_budget_mb), None));
@@ -1549,6 +1826,15 @@ impl BattlemapApp {
                 });
             });
         }
+        if let Some(m) = self.notice.clone() {
+            egui::Window::new("Note").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(m);
+                if ui.button("OK").clicked() {
+                    self.notice = None;
+                }
+            });
+        }
         if let Some(m) = self.message.clone() {
             egui::Window::new("Problem").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
                 ui.label(m);
@@ -1587,8 +1873,45 @@ fn section(ui: &mut egui::Ui, title: &str) {
 }
 
 impl eframe::App for BattlemapApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // A problem anywhere in the frame is caught: the work is rescued into the backups
+        // folder and the app keeps going (the user is told, and can save).
+        if let Err(problem) = crate::guarded(|| self.frame(ui, frame)) {
+            let saved = self.rescue();
+            let mut text = String::from("Something went wrong inside the app");
+            if !problem.is_empty() {
+                text.push_str(&format!(":\n{problem}"));
+            }
+            if saved.is_empty() {
+                text.push_str("\n\nThere were no unsaved changes to rescue.");
+            } else {
+                text.push_str("\n\nYour unsaved work was copied to the backups folder (Menu > Autosave and backups). It is best to save now (Save as… to a new file to be safe) and restart the app.");
+            }
+            text.push_str(&format!("\n\nDetails are in:\n{}", crate::log_path().display()));
+            self.message = Some(text);
+            // Leave anything half-done behind.
+            self.canvas.placing = None;
+            self.export_job = None;
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl BattlemapApp {
+    fn frame(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let every = self.settings.autosave.then(|| std::time::Duration::from_secs(self.settings.autosave_minutes.max(1) as u64 * 60));
+        // For testing the safety net: with BATTLEMAP_TEST_CRASH set, F12 causes a deliberate problem.
+        if std::env::var_os("BATTLEMAP_TEST_CRASH").is_some() && ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+            panic!("deliberate test problem (F12 with BATTLEMAP_TEST_CRASH set)");
+        }
+        // Wake up now and then even when nothing happens, so autosave and the session note
+        // keep going while the app sits idle.
+        ctx.request_repaint_after(std::time::Duration::from_secs(10));
+        if self.keep.tick(every) {
+            let work = self.unsaved_work();
+            self.keep.autosave_work(work);
+        }
         if !crate::STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             crate::mark_started();
         }
@@ -1870,6 +2193,8 @@ impl eframe::App for BattlemapApp {
             None => {}
         }
         self.menu_window(&ctx);
+        self.backups_window(&ctx);
+        self.recovery_window(&ctx);
         self.help_window(&ctx);
         self.dialogs(&ctx);
         self.update_title(&ctx);
@@ -1980,4 +2305,17 @@ fn keep_unfolded(ctx: &egui::Context, window_id: Id) {
         state.set_open(true);
         state.store(ctx);
     }
+}
+
+/// What a repaired file needs to say to the user.
+fn repaired_note(path: &std::path::Path, notes: &[String]) -> String {
+    let mut list: Vec<String> = notes.iter().take(8).map(|n| format!("• {n}")).collect();
+    if notes.len() > 8 {
+        list.push(format!("• … and {} more", notes.len() - 8));
+    }
+    format!(
+        "{} was damaged and has been repaired:\n\n{}\n\nThe file itself was not changed. Check the result, then save to keep the repaired version.",
+        path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
+        list.join("\n")
+    )
 }
