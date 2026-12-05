@@ -199,6 +199,10 @@ pub struct Plane {
     /// Patches of terrain with a name and / or their own look (see `PatchLook`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<PatchLook>,
+    /// Squares that are solid wall blocks of their terrain (standing high, casting shadows),
+    /// one per square, or empty when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid: Vec<bool>,
 }
 
 /// One patch of terrain (all squares of the same terrain joined to square x, y) with a name
@@ -214,8 +218,10 @@ pub struct PatchLook {
     /// Use the settings below (otherwise the terrain's whole-map look).
     #[serde(default)]
     pub own: bool,
-    pub straightness: u8,
-    pub fuzziness: u8,
+    pub straightness: f32,
+    pub fuzziness: f32,
+    #[serde(default = "one")]
+    pub spacing: f32,
     #[serde(default)]
     pub black_border: bool,
     #[serde(default)]
@@ -241,8 +247,11 @@ pub struct WallWindow {
     pub x: u32,
     pub y: u32,
     pub align: WindowAlign,
-    /// Share of the wall section the window takes, 0.2..=1.
+    /// Share of the wall section the window takes (its length), 0.2..=1.
     pub size: f32,
+    /// Share of the wall's thickness the window takes (1 = from side to side), 0.2..=1.
+    #[serde(default = "one")]
+    pub width: f32,
     /// The wall's picture starts anew in the window (its bricks do not run on into the sill).
     #[serde(default = "yes")]
     pub fresh_pattern: bool,
@@ -255,8 +264,8 @@ impl WallWindow {
 
     pub fn on(e: Edge, align: WindowAlign, size: f32) -> Self {
         match e {
-            Edge::V { x, y } => Self { vertical: true, x, y, align, size, fresh_pattern: true },
-            Edge::H { x, y } => Self { vertical: false, x, y, align, size, fresh_pattern: true },
+            Edge::V { x, y } => Self { vertical: true, x, y, align, size, width: 1.0, fresh_pattern: true },
+            Edge::H { x, y } => Self { vertical: false, x, y, align, size, width: 1.0, fresh_pattern: true },
         }
     }
 
@@ -306,6 +315,7 @@ impl Plane {
             slopes_v: Vec::new(),
             slopes_h: Vec::new(),
             patches: Vec::new(),
+            solid: Vec::new(),
         }
     }
 
@@ -325,14 +335,39 @@ impl Plane {
         self.elevation[self.idx(x, y)]
     }
 
+    /// Paints a floor (a solid wall block there becomes floor).
     pub fn set_floor(&mut self, x: i32, y: i32, t: u16) -> bool {
         if !self.contains(x, y) {
             return false;
         }
         let i = self.idx(x as u32, y as u32);
-        let changed = self.floor[i] != t;
+        let changed = self.floor[i] != t || self.solid.get(i).copied().unwrap_or(false);
         self.floor[i] = t;
+        if let Some(s) = self.solid.get_mut(i) {
+            *s = false;
+        }
         changed
+    }
+
+    /// Is the square a solid wall block?
+    pub fn solid_at(&self, x: u32, y: u32) -> bool {
+        self.solid.get(self.idx(x, y)).copied().unwrap_or(false)
+    }
+
+    /// Makes the square a solid wall block (or floor again). Returns whether anything changed.
+    pub fn set_solid(&mut self, x: i32, y: i32, on: bool) -> bool {
+        if !self.contains(x, y) {
+            return false;
+        }
+        let i = self.idx(x as u32, y as u32);
+        if self.solid.get(i).copied().unwrap_or(false) == on {
+            return false;
+        }
+        if self.solid.len() != self.floor.len() {
+            self.solid.resize(self.floor.len(), false);
+        }
+        self.solid[i] = on;
+        true
     }
 
     /// Adds `delta` to the elevation, clamped to −5..=5.
@@ -549,8 +584,10 @@ impl Plane {
         }
         let start = self.idx(x as u32, y as u32);
         let (target, level) = (self.floor[start], self.elevation[start]);
+        let is_solid = |p: &Self, i: usize| p.solid.get(i).copied().unwrap_or(false);
+        let target_solid = is_solid(self, start);
         let new_level = new_level.map(|l| l.clamp(MIN_ELEVATION, MAX_ELEVATION));
-        if target == t && new_level.is_none_or(|l| l == level) {
+        if target == t && !target_solid && new_level.is_none_or(|l| l == level) {
             return 0;
         }
         let mut seen = vec![false; self.floor.len()];
@@ -558,11 +595,14 @@ impl Plane {
         let mut n = 0;
         while let Some((cx, cy)) = stack.pop() {
             let i = self.idx(cx, cy);
-            if seen[i] || self.floor[i] != target || self.elevation[i] != level {
+            if seen[i] || self.floor[i] != target || self.elevation[i] != level || is_solid(self, i) != target_solid {
                 continue;
             }
             seen[i] = true;
             self.floor[i] = t;
+            if let Some(s) = self.solid.get_mut(i) {
+                *s = false;
+            }
             if let Some(l) = new_level {
                 self.elevation[i] = l;
             }
@@ -670,7 +710,8 @@ impl Reference {
     }
 }
 
-pub const FORMAT_VERSION: u32 = 1;
+/// 2: solid wall squares are marked on the map (before, a terrain made its squares walls).
+pub const FORMAT_VERSION: u32 = 2;
 
 impl Map {
     pub fn new(width: u32, height: u32, base: Option<AssetRef>) -> Self {
@@ -678,6 +719,26 @@ impl Map {
         let floor = base.map_or(NONE, |r| m.terrain_index(r));
         m.planes.push(Plane::new("Ground", width, height, floor));
         m
+    }
+
+    /// Maps from before format 2 (and imports from Floorplan Generator): squares of terrains
+    /// that were walls become solid wall squares, so every terrain is a plain floor from then on.
+    pub fn upgrade_solid(&mut self, is_wall: impl Fn(&AssetRef) -> bool) {
+        if self.version >= 2 {
+            return;
+        }
+        let walls: Vec<bool> = self.terrain_palette.iter().map(&is_wall).collect();
+        for p in &mut self.planes {
+            for y in 0..p.height {
+                for x in 0..p.width {
+                    let t = p.floor_at(x, y);
+                    if walls.get(t as usize).copied().unwrap_or(false) {
+                        p.set_solid(x as i32, y as i32, true);
+                    }
+                }
+            }
+        }
+        self.version = FORMAT_VERSION;
     }
 
     /// Palette index for a terrain, adding it if new.
@@ -708,6 +769,7 @@ impl Map {
                 || !(p.wall_heights_h.is_empty() || p.wall_heights_h.len() == p.walls_h.len())
                 || !(p.slopes_v.is_empty() || p.slopes_v.len() == p.walls_v.len())
                 || !(p.slopes_h.is_empty() || p.slopes_h.len() == p.walls_h.len())
+                || !(p.solid.is_empty() || p.solid.len() == n)
             {
                 return Err(format!("Plane '{}' is damaged (wrong size).", p.name));
             }
@@ -892,7 +954,7 @@ mod tests {
         for x in [0, 1, 4] {
             p.set_floor(x, 0, 1);
         }
-        p.patches.push(PatchLook { x: 1, y: 0, t: 1, name: "a".into(), own: true, straightness: 1, fuzziness: 4, black_border: false, casts_no_shadow: false });
+        p.patches.push(PatchLook { x: 1, y: 0, t: 1, name: "a".into(), own: true, straightness: 1.0, fuzziness: 4.0, spacing: 1.0, black_border: false, casts_no_shadow: false });
         assert_eq!(p.patch_at(0, 0), Some(0));
         assert_eq!(p.patch_at(4, 0), None);
         p.set_floor(1, 0, 0);

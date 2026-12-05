@@ -152,6 +152,8 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
             return Err(format!("room \"{name}\" has an unexpected size {w} x {h}"));
         }
         let mut map = Map::new(w, h, None);
+        // Wall terrains are told apart from floors once the library is known.
+        map.version = 1;
         let (rarity, unique) = match rarity_code {
             0 => (Rarity::Common, false),
             1 => (Rarity::Uncommon, false),
@@ -325,6 +327,7 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
         for x in 0..w {
             let (nx, ny) = place_square(w, h, q, mirror, x, y);
             np.set_floor(nx as i32, ny as i32, p.floor_at(x, y));
+            np.set_solid(nx as i32, ny as i32, p.solid_at(x, y));
             np.set_elevation(nx as i32, ny as i32, p.elevation_at(x, y));
         }
     }
@@ -353,7 +356,7 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
                 (WindowAlign::End, true) => WindowAlign::Start,
                 (a, _) => a,
             };
-            np.set_window(ne, Some(WallWindow { fresh_pattern: w.fresh_pattern, ..WallWindow::on(ne, align, w.size) }));
+            np.set_window(ne, Some(WallWindow { fresh_pattern: w.fresh_pattern, width: w.width, ..WallWindow::on(ne, align, w.size) }));
         }
     };
     for y in 0..h {
@@ -402,6 +405,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, f);
                 let p = &mut map.planes[pi];
                 p.set_floor(tx, ty, i);
+                p.set_solid(tx, ty, rp.solid_at(x, y));
                 p.set_elevation(tx, ty, rp.elevation_at(x, y));
             }
         }
@@ -426,7 +430,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
-                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, ..WallWindow::on(to, w.align, w.size) }));
+                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, width: w.width, ..WallWindow::on(to, w.align, w.size) }));
             }
         }
     }
@@ -446,7 +450,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
-                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, ..WallWindow::on(to, w.align, w.size) }));
+                map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, width: w.width, ..WallWindow::on(to, w.align, w.size) }));
             }
         }
     }

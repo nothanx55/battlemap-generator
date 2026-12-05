@@ -1083,8 +1083,8 @@ impl BattlemapApp {
                         let a = ids.get(t as usize).copied().flatten().and_then(|id| assets.get(id as usize));
                         let name = a.map_or_else(|| "terrain".to_string(), |a| a.name.clone());
                         let look = match a.map(|a| &a.attrs) {
-                            Some(Attrs::Terrain(l)) => (l.straightness, l.fuzziness, l.black_border, l.casts_no_shadow),
-                            _ => (1, 2, false, false),
+                            Some(Attrs::Terrain(l)) => (l.straightness, l.fuzziness, l.spacing, l.black_border, l.casts_no_shadow),
+                            _ => (1.0, 2.0, 1.0, false, false),
                         };
                         (name, look)
                     };
@@ -1093,9 +1093,9 @@ impl BattlemapApp {
                         doc.dirty = true;
                     }
                     // A new whole-map look for a terrain: saved in the settings, as in "Terrain look".
-                    if let Some((id, (st, fz, bb, ns))) = global.and_then(|(t, v)| ids.get(t as usize).copied().flatten().map(|id| (id, v))) {
+                    if let Some((id, (st, fz, sp, bb, ns))) = global.and_then(|(t, v)| ids.get(t as usize).copied().flatten().map(|id| (id, v))) {
                         if let Some(Attrs::Terrain(a)) = self.assets.get_mut(id as usize).map(|a| &mut a.attrs) {
-                            (a.straightness, a.fuzziness, a.black_border, a.casts_no_shadow) = (st, fz, bb, ns);
+                            (a.straightness, a.fuzziness, a.spacing, a.black_border, a.casts_no_shadow) = (st, fz, sp, bb, ns);
                         }
                         let key = override_key(&self.settings.roots, &self.assets[id as usize]);
                         self.settings.overrides.insert(key, self.assets[id as usize].attrs.clone());
@@ -1123,21 +1123,12 @@ impl BattlemapApp {
             .id_salt("terrain_look")
             .default_open(true)
             .show(ui, |ui| {
-                let row = |ui: &mut egui::Ui, label: &str, tip: &str, v: &mut u8, names: [&str; 4]| -> bool {
-                    let mut c = false;
-                    ui.horizontal(|ui| {
-                        ui.add_sized(vec2(78.0, 18.0), egui::Label::new(label)).on_hover_text(tip);
-                        for (k, n) in (1..=4u8).zip(names) {
-                            c |= ui.selectable_value(v, k, n).on_hover_text(tip).changed();
-                        }
-                    });
-                    c
-                };
-                changed |= row(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, ["Ragged", "Rough", "Slight", "Straight"]);
-                changed |= row(ui, "Blend", "How softly it fades into neighbouring floors", &mut t.fuzziness, ["Crisp", "Soft", "Softer", "Softest"]);
+                use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
+                changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, EDGE_NAMES, 78.0);
+                changed |= spacing_ui(ui, &mut t.spacing, 78.0);
+                changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors", &mut t.fuzziness, BLEND_NAMES, 78.0);
                 changed |= crate::picker::px_per_square_ui(ui, &mut t.px_per_square);
                 ui.horizontal_wrapped(|ui| {
-                    changed |= ui.checkbox(&mut t.wall, "Wall").on_hover_text("Squares of it stand high and cast shadows; listed under Walls").changed();
                     changed |= ui.checkbox(&mut t.black_border, "Black border").changed();
                     changed |= ui.checkbox(&mut t.casts_no_shadow, "No shadow").on_hover_text("Casts no shadow when higher than its neighbours").changed();
                     changed |= ui
@@ -1310,10 +1301,9 @@ impl BattlemapApp {
         let Some(a) = self.assets.get(id as usize) else { return };
         match &a.attrs {
             Attrs::Terrain(t) => {
+                let _ = t;
                 self.active_terrain = Some(id);
-                if t.wall && self.canvas.tool != Tool::Wall && !matches!(self.canvas.tool, Tool::Floor | Tool::Fill | Tool::Rect) {
-                    self.canvas.tool = Tool::Wall;
-                } else if matches!(self.canvas.tool, Tool::Icon | Tool::Select | Tool::Elevation) {
+                if matches!(self.canvas.tool, Tool::Icon | Tool::Select | Tool::Elevation) {
                     self.canvas.tool = Tool::Floor;
                 }
             }
@@ -1327,6 +1317,41 @@ impl BattlemapApp {
         }
     }
 
+    /// Maps from before solid wall squares were marked: squares of terrains that were walls
+    /// become solid squares (once the library is known).
+    fn upgrade_solid(&self, map: &mut Map) {
+        if map.version >= 2 || self.scan_rx.is_some() {
+            return;
+        }
+        let (index, assets) = (&self.index, &self.assets);
+        map.upgrade_solid(|r| {
+            index.find(bm_core::assets::AssetKind::Terrain, r).and_then(|id| assets.get(id as usize)).is_some_and(|a| matches!(&a.attrs, Attrs::Terrain(t) if t.wall))
+        });
+    }
+
+    /// Converts open maps and rooms from before solid wall squares were marked, once the library
+    /// has been scanned.
+    fn upgrade_open_maps(&mut self) {
+        if self.scan_rx.is_some() {
+            return;
+        }
+        if let Some(mut doc) = self.doc.take() {
+            self.upgrade_solid(&mut doc.map);
+            self.doc = Some(doc);
+        }
+        if let Some(mut g) = self.generator.take() {
+            for r in &mut g.scheme.rooms {
+                self.upgrade_solid(&mut r.map);
+            }
+            self.generator = Some(g);
+        }
+        let mut lib = std::mem::take(self.room_lib.entries_mut());
+        for e in &mut lib {
+            self.upgrade_solid(&mut e.room.map);
+        }
+        *self.room_lib.entries_mut() = lib;
+    }
+
     /// Makes a room follow the mouse, to be put down on the open map.
     fn start_placing(&mut self, r: bm_core::scheme::Room) {
         if self.doc.is_none() {
@@ -1336,6 +1361,8 @@ impl BattlemapApp {
         if r.map.planes.is_empty() {
             return;
         }
+        let mut r = r;
+        self.upgrade_solid(&mut r.map);
         self.canvas.placing = Some(crate::place::Placing::new(r.name, r.map));
     }
 
@@ -1516,6 +1543,7 @@ impl eframe::App for BattlemapApp {
             crate::mark_started();
         }
         self.poll_scan(&ctx);
+        self.upgrade_open_maps();
         self.thumbs.begin_frame(&ctx);
         self.terrain_tex.begin_frame(&ctx);
         self.icon_tex.begin_frame(&ctx);
@@ -1688,6 +1716,7 @@ impl eframe::App for BattlemapApp {
                 let (zoom, pan) = self.canvas.view();
                 let restore = (zoom, pan, self.canvas.show_grid, self.hide_ui);
                 let foundry = self.export_opts.foundry.then(|| {
+                    let old = doc.map.version < 2;
                     let solid: Vec<bool> = doc
                         .map
                         .terrain_palette
@@ -1696,7 +1725,7 @@ impl eframe::App for BattlemapApp {
                             self.index
                                 .find(bm_core::assets::AssetKind::Terrain, r)
                                 .and_then(|id| self.assets.get(id as usize))
-                                .is_some_and(|a| matches!(&a.attrs, bm_core::assets::Attrs::Terrain(t) if t.wall))
+                                .is_some_and(|a| old && matches!(&a.attrs, bm_core::assets::Attrs::Terrain(t) if t.wall))
                         })
                         .collect();
                     let img = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

@@ -159,6 +159,8 @@ pub fn import(bytes: &[u8]) -> Result<(Map, ImportReport), String> {
     }
 
     let mut map = Map::new(1, 1, None);
+    // Wall terrains are told apart from floors once the library is known.
+    map.version = 1;
     map.planes.clear();
     let mut slot_of: std::collections::HashMap<u16, (u16, i8)> = std::collections::HashMap::new();
     let mut resolve = |map: &mut Map, v: u16| -> (u16, i8) {

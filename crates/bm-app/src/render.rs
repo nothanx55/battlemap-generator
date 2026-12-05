@@ -24,10 +24,12 @@ pub struct Look {
     pub repeat: (f32, f32),
     /// Colour used while the texture is not available.
     pub placeholder: Color32,
-    /// 1 (wobbly borders) ..= 4 (straight).
-    pub straightness: u8,
-    /// 1 (crisp borders) ..= 4 (very soft).
-    pub fuzziness: u8,
+    /// 1 (wobbly borders) ..= 4 (straight), any value between.
+    pub straightness: f32,
+    /// 1 (crisp borders) ..= 4 (very soft), any value between.
+    pub fuzziness: f32,
+    /// How far apart the bumps of a rough border are (1 = standard).
+    pub spacing: f32,
     pub wall: bool,
     pub casts_no_shadow: bool,
     pub black_border: bool,
@@ -51,7 +53,8 @@ impl Look {
         self.repeat.0.to_bits().hash(h);
         self.repeat.1.to_bits().hash(h);
         self.placeholder.hash(h);
-        (self.straightness, self.fuzziness, self.wall, self.casts_no_shadow, self.black_border).hash(h);
+        (self.straightness.to_bits(), self.fuzziness.to_bits(), self.spacing.to_bits()).hash(h);
+        (self.wall, self.casts_no_shadow, self.black_border).hash(h);
         (self.turn, self.turn_on_vertical_walls, self.rank, self.custom).hash(h);
     }
 }
@@ -376,36 +379,32 @@ fn fractal(seed: u32, t: f32) -> f32 {
     (v * 1.6).clamp(-1.0, 1.0)
 }
 
-/// How far a border wanders from the grid line (in squares). Straight (4) = not at all.
-fn amplitude(straightness: u8) -> f32 {
-    match straightness {
-        0 | 1 => 0.24,
-        2 => 0.15,
-        3 => 0.07,
-        _ => 0.0,
-    }
+/// Value for a setting of 1..=4 (any value between): `at` holds the values at 1, 2, 3 and 4.
+fn levels(v: f32, at: [f32; 4]) -> f32 {
+    let v = v.clamp(1.0, 4.0) - 1.0;
+    let i = (v.floor() as usize).min(2);
+    at[i] + (at[i + 1] - at[i]) * (v - i as f32)
 }
 
-/// Width of the soft blend across a border (in squares). Crisp (1) = a hard edge.
-fn feather(fuzziness: u8) -> f32 {
-    match fuzziness {
-        0 | 1 => 0.0,
-        2 => 0.3,
-        3 => 0.6,
-        _ => 0.95,
-    }
+/// How far a border wanders from the grid line (in squares). Straight (4) = not at all.
+fn amplitude(straightness: f32) -> f32 {
+    levels(straightness, [0.24, 0.15, 0.07, 0.0])
+}
+
+/// Width of the soft blend across a drawn border (in squares). Crisp (1) = a hard edge.
+fn feather(fuzziness: f32) -> f32 {
+    levels(fuzziness, [0.0, 0.22, 0.7, 0.95])
 }
 
 /// Width (in squares) of a soft blend drawn as a smooth field: each terrain fades into its
 /// neighbours by its distance to them, so the blend follows the real shape of the patches
-/// (round around corners, no steps). Crisp (1) keeps the drawn edges instead.
-fn field_width(fuzziness: u8) -> f32 {
-    match fuzziness {
-        0 | 1 => 0.0,
-        2 => 0.7,
-        3 => 1.5,
-        _ => 2.6,
-    }
+/// (round around corners, no steps). Narrow blends keep the drawn edges (with `feather`)
+/// instead. Soft stays close to Crisp; Softest is very wide.
+fn field_width(fuzziness: f32) -> f32 {
+    // Narrow blends keep the drawn, ragged edge (fading over `feather`): the field is too coarse
+    // for fine teeth.
+    let w = levels(fuzziness, [0.0, 0.35, 1.1, 2.6]);
+    if w < 0.8 { 0.0 } else { w }
 }
 
 /// How far (in squares) a soft blend may reach from its patch.
@@ -419,7 +418,7 @@ fn fbm2(seed: u32, x: f32, y: f32) -> f32 {
 /// Does the border between these two floors blend as a field (see `field_width`)?
 fn field_pair(a: &Side, b: &Side) -> bool {
     let ok = |s: &Side| s.look.is_some_and(|l| l.tex.is_some() && !l.wall);
-    a.rank != b.rank && ok(a) && ok(b) && field_width(rules_of(a, b).look.map_or(1, |l| l.fuzziness)) > 0.0
+    a.rank != b.rank && ok(a) && ok(b) && field_width(rules_of(a, b).look.map_or(1.0, |l| l.fuzziness)) > 0.0
 }
 
 /// Brightness change per level of height (lower ground darker, higher ground brighter).
@@ -582,12 +581,17 @@ fn rules_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
 
 /// Roughness of a border between two floors: the floor on top decides.
 fn border_amp(a: &Side, b: &Side) -> f32 {
-    amplitude(rules_of(a, b).look.map_or(4, |l| l.straightness))
+    amplitude(rules_of(a, b).look.map_or(4.0, |l| l.straightness))
+}
+
+/// How far apart the bumps of a rough border are: the floor on top decides.
+fn border_spacing(a: &Side, b: &Side) -> f32 {
+    rules_of(a, b).look.map_or(1.0, |l| l.spacing).clamp(0.3, 4.0)
 }
 
 /// Width of the soft blend across a border: the floor on top decides.
 fn border_feather(a: &Side, b: &Side) -> f32 {
-    feather(rules_of(a, b).look.map_or(1, |l| l.fuzziness))
+    feather(rules_of(a, b).look.map_or(1.0, |l| l.fuzziness))
 }
 
 fn differs(a: &Side, b: &Side) -> bool {
@@ -750,6 +754,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 // Floors stay straight along edge walls.
                 let walled = |x: u32, y: u32| plane.wall(if vertical { Edge::V { x, y } } else { Edge::H { x, y } }) != NONE;
                 let amp = if detail == Detail::Low || walled(x, y) { 0.0 } else { border_amp(&a, &b) };
+                let spacing = border_spacing(&a, &b);
                 // Neighbouring stretches of the same line, to decide whether the edge
                 // continues (keep the wobble) or ends (fade it out).
                 let continues = |dt: i32| -> bool {
@@ -768,7 +773,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     };
                     let (na, nb) = (Side::of(plane, looks, nx, ny), Side::of(plane, looks, mx, my));
                     let namp = if walled(mx, my) { 0.0 } else { border_amp(&na, &nb) };
-                    differs(&na, &nb) && (namp - amp).abs() < 1e-4
+                    differs(&na, &nb) && (namp - amp).abs() < 1e-4 && (border_spacing(&na, &nb) - spacing).abs() < 1e-4
                 };
                 let (keep_start, keep_end) = (continues(-1), continues(1));
                 // Rounded corners take over the last bit of the edge.
@@ -793,7 +798,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                         let t = ta + (tb - ta) * i as f32 / segs as f32;
                         let ts = if keep_start { 1.0 } else { smooth((t - ta) / 0.4) };
                         let te = if keep_end { 1.0 } else { smooth((tb - t) / 0.4) };
-                        amp * fractal(seed, t) * ts.min(te)
+                        amp * fractal(seed, t / spacing) * ts.min(te)
                     })
                     .collect();
                 let zero = vec![0.0; o.len()];
@@ -888,6 +893,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 a1 += if a1 < a0 { std::f32::consts::TAU } else { -std::f32::consts::TAU };
             }
             let amp = border_amp(&c.cut, &c.rest);
+            let spacing = border_spacing(&c.cut, &c.rest);
             let seed = hash32(x.wrapping_mul(7919) ^ y.wrapping_mul(104_729) ^ 0x51ed);
             let dirs: Vec<Vec2> = (0..=arc_segs).map(|k| {
                 let a = a0 + (a1 - a0) * k as f32 / arc_segs as f32;
@@ -895,7 +901,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
             }).collect();
             let rho: Vec<f32> = (0..=arc_segs).map(|k| {
                 let s = k as f32 / arc_segs as f32;
-                r + amp * 0.6 * fractal(seed, s * 2.5) * (std::f32::consts::PI * s).sin()
+                r + amp * 0.6 * fractal(seed, s * 2.5 / spacing) * (std::f32::consts::PI * s).sin()
             }).collect();
             let arc: Vec<Pos2> = (0..=arc_segs).map(|k| centre + dirs[k] * rho[k]).collect();
             mark(&mut used, c.cut.t);
@@ -977,7 +983,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     // so nothing flickers.
     pieces.sort_by_key(|p| !p.0);
     let shade_area = Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32)).expand(0.45);
-    let straightness = |t: u16| looks.get(t as usize).copied().flatten().map_or(4, |l| l.straightness);
+    let straightness = |t: u16| looks.get(t as usize).copied().flatten().map_or(4.0, |l| l.straightness);
     let shape_of = |vertical: bool, t: u16, r: Rect| {
         let st = straightness(t);
         WallShape::new(plane, vertical, r, st, wall_segments(detail, st))
@@ -1027,7 +1033,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                         } else {
                             Vec2::ZERO
                         };
-                        shape.sill(walls.mesh((t, t), tex), &|p| world_uv(&l, p + shift), (a0, a1), tint);
+                        shape.sill(walls.mesh((t, t), tex), &|p| world_uv(&l, p + shift), (a0, a1), w.width, tint);
                     }
                 }
                 if e > 0 {
@@ -1215,13 +1221,8 @@ struct WallShape {
 }
 
 /// How much a wall's sides wander (smooth, in squares) and how jagged they are (sharp chips).
-fn wall_wobble(straightness: u8) -> (f32, f32) {
-    match straightness {
-        0 | 1 => (0.035, 0.032),
-        2 => (0.022, 0.016),
-        3 => (0.012, 0.005),
-        _ => (0.0035, 0.0),
-    }
+fn wall_wobble(straightness: f32) -> (f32, f32) {
+    (levels(straightness, [0.035, 0.022, 0.012, 0.0035]), levels(straightness, [0.032, 0.016, 0.005, 0.0]))
 }
 
 /// Noise in -1..1 that runs in straight lines between random points: sharp corners, like
@@ -1234,17 +1235,17 @@ fn jag_noise(seed: u32, t: f32) -> f32 {
 }
 
 /// Points along a wall per square: enough for its chips.
-fn wall_segments(detail: Detail, straightness: u8) -> usize {
-    match (detail, straightness) {
-        (Detail::Low, _) => 1,
-        (Detail::Medium, 0..=2) => 24,
-        (Detail::High, 0..=2) => 72,
-        (d, _) => d.segments(),
+fn wall_segments(detail: Detail, straightness: f32) -> usize {
+    match detail {
+        Detail::Low => 1,
+        Detail::Medium if straightness < 2.5 => 24,
+        Detail::High if straightness < 2.5 => 72,
+        d => d.segments(),
     }
 }
 
 impl WallShape {
-    fn new(plane: &Plane, vertical: bool, r: Rect, straightness: u8, segs: usize) -> Self {
+    fn new(plane: &Plane, vertical: bool, r: Rect, straightness: f32, segs: usize) -> Self {
         let h = WALL_HALF;
         let (t0, t1, c) = if vertical { (r.min.y, r.max.y, r.center().x) } else { (r.min.x, r.max.x, r.center().y) };
         let (amp, jag) = wall_wobble(straightness);
@@ -1334,8 +1335,12 @@ impl WallShape {
 
     /// A window: the wall between `a0` and `a1` along it, drawn again lower and darker (in its
     /// own outline, so it never sticks out of the wall), with a soft shadow from the upper /
-    /// left rim and the wall at its first end. `tint` is the wall's colour.
-    fn sill(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, (a0, a1): (f32, f32), tint: Color32) {
+    /// left rim and the wall at its first end. `width` is the share of the wall's thickness it
+    /// takes (1: side to side, covering the wall's soft edge too). `tint` is the wall's colour.
+    fn sill(&self, m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, (a0, a1): (f32, f32), width: f32, tint: Color32) {
+        let width = width.clamp(0.2, 1.0);
+        let full = width > 0.999;
+        let (lo, hi) = ((1.0 - width) / 2.0, 1.0 - (1.0 - width) / 2.0);
         let mut cols = vec![a0];
         cols.extend(self.t.iter().copied().filter(|&t| t > a0 + 1e-3 && t < a1 - 1e-3));
         cols.push(a1);
@@ -1356,14 +1361,27 @@ impl WallShape {
             Color32::from_rgb((tint.r() as f32 * k) as u8, (tint.g() as f32 * k) as u8, (tint.b() as f32 * k) as u8)
         };
         let start = m.vertices.len() as u32;
+        // Across the wall: the window's rows, and (right across the wall) the wall's soft edge
+        // beyond each side, fading out, so no strip of bright wall is left along the sides.
+        const FEATHER: f32 = 0.012;
+        let clear = Color32::from_rgba_premultiplied(0, 0, 0, 0);
+        let n = ROWS.len() as u32 + if full { 2 } else { 0 };
         for &a in &cols {
             let (s0, s1) = self.sides_at(a);
+            let at = |f: f32| s0 + (s1 - s0) * (lo + (hi - lo) * f);
+            if full {
+                let p = self.at(a, s0 - FEATHER);
+                m.vertices.push(Vertex { pos: p, uv: uv(p), color: clear });
+            }
             for f in ROWS {
-                let p = self.at(a, s0 + (s1 - s0) * f);
+                let p = self.at(a, at(f));
                 m.vertices.push(Vertex { pos: p, uv: uv(p), color: shade(a, f) });
             }
+            if full {
+                let p = self.at(a, s1 + FEATHER);
+                m.vertices.push(Vertex { pos: p, uv: uv(p), color: clear });
+            }
         }
-        let n = ROWS.len() as u32;
         for c in 0..cols.len() as u32 - 1 {
             for r in 0..n - 1 {
                 let v = start + c * n + r;
@@ -1544,12 +1562,17 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             // Blend width and roughness of each terrain against the others.
             let mut width = vec![0.0f32; n];
             let mut rough = vec![0.0f32; n];
+            let mut spacing = vec![1.0f32; n];
             for i in 0..n {
                 for j in 0..n {
                     if i != j && field_pair(&kinds[i], &kinds[j]) {
                         let rules = rules_of(&kinds[i], &kinds[j]).look;
-                        width[i] = width[i].max(field_width(rules.map_or(2, |l| l.fuzziness)));
-                        rough[i] = rough[i].max(amplitude(rules.map_or(4, |l| l.straightness)) * 1.4);
+                        width[i] = width[i].max(field_width(rules.map_or(2.0, |l| l.fuzziness)));
+                        let r = amplitude(rules.map_or(4.0, |l| l.straightness)) * 1.4;
+                        if r > rough[i] {
+                            rough[i] = r;
+                            spacing[i] = border_spacing(&kinds[i], &kinds[j]);
+                        }
                     }
                 }
                 if width[i] == 0.0 {
@@ -1604,7 +1627,7 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                         if -d > reach[k] {
                             1.0
                         } else {
-                            let noise = rough[k] * fbm2(seeds[k], p.x * 1.3, p.y * 1.3) + w * 0.22 * noise2(seeds[k] ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
+                            let noise = rough[k] * fbm2(seeds[k], p.x * 1.3 / spacing[k], p.y * 1.3 / spacing[k]) + w * 0.22 * noise2(seeds[k] ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
                             let v = ((-d + noise) / w + 0.5).clamp(0.0, 1.0);
                             v * v * (3.0 - 2.0 * v)
                         }
@@ -1693,8 +1716,9 @@ mod bench {
                     tex: Some(TextureId::Managed(t as u64 + 1)),
                     repeat: (4.0, 4.0),
                     placeholder: Color32::GRAY,
-                    straightness: 1,
-                    fuzziness: std::env::var("FZ").map_or(3, |v| v.parse().unwrap()),
+                    straightness: 1.0,
+                    fuzziness: std::env::var("FZ").map_or(3.0, |v| v.parse().unwrap()),
+                    spacing: 1.0,
                     wall: false,
                     casts_no_shadow: false,
                     black_border: false,

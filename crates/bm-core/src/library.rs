@@ -144,7 +144,7 @@ mod tests {
         let t = &found[1];
         assert_eq!(t.category, "(A) Floors");
         assert_eq!(t.name, "Stone");
-        assert!(matches!(&t.attrs, Attrs::Terrain(a) if a.wall && a.straightness == 4));
+        assert!(matches!(&t.attrs, Attrs::Terrain(a) if a.wall && a.straightness == 4.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

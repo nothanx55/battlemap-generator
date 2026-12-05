@@ -42,6 +42,10 @@ pub enum RoomAction {
 }
 
 impl RoomLibrary {
+    pub fn entries_mut(&mut self) -> &mut Vec<Entry> {
+        &mut self.entries
+    }
+
     pub fn new(dir: PathBuf) -> Self {
         Self { open: false, dir, entries: Vec::new(), loaded: false, selected: None, filter: String::new(), importing: None, note: None }
     }

@@ -13,13 +13,16 @@ pub enum AssetKind {
 }
 
 /// How a terrain texture behaves on the map.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerrainAttrs {
     pub wall: bool,
-    /// 1 (wobbly borders) ..= 4 (perfectly straight).
-    pub straightness: u8,
-    /// 1 (crisp transition) ..= 4 (wide, soft transition).
-    pub fuzziness: u8,
+    /// 1 (wobbly borders) ..= 4 (perfectly straight), any value between.
+    pub straightness: f32,
+    /// 1 (crisp transition) ..= 4 (wide, soft transition), any value between.
+    pub fuzziness: f32,
+    /// How far apart the bumps of a rough border are: 1 as standard, 2 twice as far.
+    #[serde(default = "one")]
+    pub spacing: f32,
     pub black_border: bool,
     pub never_shaded: bool,
     pub casts_no_shadow: bool,
@@ -34,6 +37,10 @@ pub struct TerrainAttrs {
     pub turn_on_vertical_walls: bool,
 }
 
+fn one() -> f32 {
+    1.0
+}
+
 fn default_px_per_square() -> u16 {
     64
 }
@@ -42,8 +49,9 @@ impl Default for TerrainAttrs {
     fn default() -> Self {
         Self {
             wall: false,
-            straightness: 1,
-            fuzziness: 2,
+            straightness: 1.0,
+            fuzziness: 2.0,
+            spacing: 1.0,
             black_border: false,
             never_shaded: false,
             casts_no_shadow: false,
@@ -75,7 +83,7 @@ pub struct IconAttrs {
     pub tags: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Attrs {
     Terrain(TerrainAttrs),
     Icon(IconAttrs),
@@ -98,8 +106,8 @@ pub fn terrain_attrs_from_codes(codes: &str) -> TerrainAttrs {
     for c in codes.chars() {
         match c {
             'w' => a.wall = true,
-            '1'..='4' => a.straightness = c as u8 - b'0',
-            '5'..='8' => a.fuzziness = c as u8 - b'4',
+            '1'..='4' => a.straightness = (c as u8 - b'0') as f32,
+            '5'..='8' => a.fuzziness = (c as u8 - b'4') as f32,
             'b' => a.black_border = true,
             's' => a.never_shaded = true,
             'S' => a.casts_no_shadow = true,
@@ -179,8 +187,8 @@ mod tests {
         assert_eq!(name, "Roof_01_up");
         let a = terrain_attrs_from_codes(codes);
         assert!(a.wall);
-        assert_eq!(a.straightness, 3);
-        assert_eq!(a.fuzziness, 1);
+        assert_eq!(a.straightness, 3.0);
+        assert_eq!(a.fuzziness, 1.0);
         assert_eq!(terrain_attrs_from_codes(""), TerrainAttrs::default());
     }
 

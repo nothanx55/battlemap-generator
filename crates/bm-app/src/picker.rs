@@ -148,7 +148,6 @@ impl Picker {
             let name = if a.category.is_empty() { "(no folder)".to_string() } else { a.category.clone() };
             let e = folders.entry(name).or_default();
             match &a.attrs {
-                Attrs::Terrain(t) if t.wall => e.1.push(id),
                 _ => e.0.push(id),
             }
         }
@@ -760,15 +759,9 @@ pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]
     ui.separator();
     match &mut asset.attrs {
         Attrs::Terrain(t) => {
-            changed |= ui.checkbox(&mut t.wall, "Wall").on_hover_text("Listed under Walls; squares of it count as high ground and cast shadows").changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut t.straightness, 1..=4).text("Straightness"))
-                .on_hover_text("How rough its borders with other floors are (4 = perfectly straight)")
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut t.fuzziness, 1..=4).text("Fuzziness"))
-                .on_hover_text("How soft the blend into other floors is (1 = crisp, 4 = very soft)")
-                .changed();
+            changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, EDGE_NAMES, 52.0);
+            changed |= spacing_ui(ui, &mut t.spacing, 52.0);
+            changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors", &mut t.fuzziness, BLEND_NAMES, 52.0);
             changed |= px_per_square_ui(ui, &mut t.px_per_square);
             changed |= ui.checkbox(&mut t.black_border, "Black border").changed();
             changed |= ui.checkbox(&mut t.never_shaded, "Never shaded").changed();
@@ -840,4 +833,38 @@ mod tests {
         v.sort_by(|a, b| super::natural_cmp(a, b));
         assert_eq!(v, ["Apple", "bed 1", "Bed 2", "Bed 10"]);
     }
+}
+
+pub const EDGE_NAMES: [&str; 4] = ["Ragged", "Rough", "Slight", "Straight"];
+pub const BLEND_NAMES: [&str; 4] = ["Crisp", "Soft", "Softer", "Softest"];
+
+/// A border setting from 1 to 4: four named presets, and a slider for any value between them.
+pub fn level_ui(ui: &mut egui::Ui, label: &str, tip: &str, v: &mut f32, names: [&str; 4], label_width: f32) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(vec2(label_width, 18.0), egui::Label::new(label)).on_hover_text(tip);
+        for (k, n) in names.into_iter().enumerate() {
+            let at = (k + 1) as f32;
+            if ui.selectable_label((*v - at).abs() < 0.01, n).on_hover_text(tip).clicked() {
+                *v = at;
+                changed = true;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(label_width + ui.spacing().item_spacing.x);
+        changed |= ui.add(egui::Slider::new(v, 1.0..=4.0).step_by(0.05).fixed_decimals(2)).on_hover_text(tip).changed();
+    });
+    changed
+}
+
+/// How far apart the bumps of a rough border are.
+pub fn spacing_ui(ui: &mut egui::Ui, v: &mut f32, label_width: f32) -> bool {
+    let tip = "How far apart the bumps of a ragged or rough border are: 1 is standard, higher values space the teeth further apart (fewer, wider bumps), lower values pack them closer.";
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(vec2(label_width, 18.0), egui::Label::new("Spacing")).on_hover_text(tip);
+        changed |= ui.add(egui::Slider::new(v, 0.5..=3.0).step_by(0.05).fixed_decimals(2)).on_hover_text(tip).changed();
+    });
+    changed
 }

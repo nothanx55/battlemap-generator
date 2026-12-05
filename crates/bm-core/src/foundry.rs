@@ -7,18 +7,17 @@
 use crate::map::{Plane, NONE};
 use serde_json::json;
 
-/// Wall lines in squares: (x0, y0, x1, y1). Drawn walls, plus the border between solid
-/// ("Wall") terrain and open floor. Straight runs are joined into one line.
+/// Wall lines in squares: (x0, y0, x1, y1). Drawn walls, plus the border between solid wall
+/// squares and open floor. Straight runs are joined into one line. `solid` lists terrains whose
+/// squares are solid as well (maps from before solid squares were marked).
 pub fn wall_lines(plane: &Plane, solid: &[bool]) -> Vec<(u32, u32, u32, u32)> {
     let (w, h) = (plane.width, plane.height);
-    let is_solid = |x: u32, y: u32| {
+    let solid_here = |x: u32, y: u32| {
         let t = plane.floor[(y * w + x) as usize];
-        t != NONE && solid.get(t as usize).copied().unwrap_or(false)
+        plane.solid_at(x, y) || solid.get(t as usize).copied().unwrap_or(false)
     };
-    let is_open = |x: u32, y: u32| {
-        let t = plane.floor[(y * w + x) as usize];
-        t != NONE && !solid.get(t as usize).copied().unwrap_or(false)
-    };
+    let is_solid = |x: u32, y: u32| plane.floor[(y * w + x) as usize] != NONE && solid_here(x, y);
+    let is_open = |x: u32, y: u32| plane.floor[(y * w + x) as usize] != NONE && !solid_here(x, y);
     // Vertical edge x (between columns x-1 and x), row y.
     let v = |x: u32, y: u32| {
         if plane.walls_v[(y * (w + 1) + x) as usize] != NONE {

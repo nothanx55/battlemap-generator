@@ -14,7 +14,10 @@ use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallMode {
+    /// Walls along square edges.
     Build,
+    /// Whole squares as solid walls.
+    Solid,
     Window,
 }
 
@@ -65,10 +68,10 @@ impl Tool {
                 "X: turn terrain · M / Shift+M: mirror / flip it",
             ],
             Tool::Wall => &[
-                "Drag along square edges to build walls (Window mode: click walls to put windows in)",
-                "Window mode: right click removes a window",
+                "Line walls: drag along square edges · Solid walls: paint whole squares",
+                "Windows: click walls to put windows in; right click removes one",
+                "D: delete the wall (Solid: the solid square) under the cursor",
                 "Right click: pick the wall under the cursor",
-                "D: delete the wall under the cursor",
                 "T: choose wall terrain",
                 "X: turn its picture · M / Shift+M: mirror / flip it",
             ],
@@ -182,6 +185,8 @@ pub struct Canvas {
     pub window_align: WindowAlign,
     /// Share of the wall section a new window takes.
     pub window_size: f32,
+    /// Share of the wall's thickness new windows take.
+    pub window_width: f32,
     /// New windows start the wall's picture anew.
     pub window_fresh: bool,
     /// Height of new walls; None = as high as the higher floor beside them.
@@ -265,6 +270,7 @@ impl Default for Canvas {
             wall_mode: WallMode::Build,
             window_align: WindowAlign::Middle,
             window_size: 0.5,
+            window_width: 1.0,
             window_fresh: true,
             wall_level: None,
             selected_patch: None,
@@ -422,11 +428,14 @@ impl Canvas {
         }
         if self.tool == Tool::Wall {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.wall_mode, WallMode::Build, "Build walls");
+                ui.selectable_value(&mut self.wall_mode, WallMode::Build, "Line walls")
+                    .on_hover_text("Drag along square edges to build thin walls");
+                ui.selectable_value(&mut self.wall_mode, WallMode::Solid, "Solid walls")
+                    .on_hover_text("Paint whole squares as solid walls of the chosen terrain (any terrain); D turns the square under the cursor back into floor");
                 ui.selectable_value(&mut self.wall_mode, WallMode::Window, "Windows")
                     .on_hover_text("Click or drag over walls to put windows in them; right click removes one");
             });
-            if self.wall_mode == WallMode::Build {
+            if self.wall_mode != WallMode::Window {
                 ui.horizontal(|ui| {
                     let mut on = self.wall_level.is_some();
                     if ui
@@ -454,9 +463,14 @@ impl Canvas {
                     ui.selectable_value(&mut self.window_align, WindowAlign::End, "Right/bottom");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Width");
-                    ui.add(egui::Slider::new(&mut self.window_size, 0.25..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
-                        .on_hover_text("Share of the wall section the window takes");
+                    ui.add_sized(vec2(62.0, 18.0), egui::Label::new("Length"));
+                    ui.add(egui::Slider::new(&mut self.window_size, 0.2..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
+                        .on_hover_text("How much of the wall's length the window takes (100%: the whole section)");
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized(vec2(62.0, 18.0), egui::Label::new("Thickness"));
+                    ui.add(egui::Slider::new(&mut self.window_width, 0.2..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
+                        .on_hover_text("How much of the wall's thickness the window takes (100%: right across the wall, side to side; less: a slit in the middle)");
                 });
                 ui.checkbox(&mut self.window_fresh, "Own pattern in the window")
                     .on_hover_text("The wall's picture starts anew in the window, so bricks and seams do not run on into the sill. Click a window again to change it.");
@@ -478,7 +492,7 @@ impl Canvas {
                 }
             });
         }
-        if matches!(self.tool, Tool::Floor | Tool::Elevation) {
+        if matches!(self.tool, Tool::Floor | Tool::Elevation) || (self.tool == Tool::Wall && self.wall_mode == WallMode::Solid) {
             ui.horizontal(|ui| {
                 ui.label("Brush");
                 for s in BRUSH_SIZES {
@@ -560,7 +574,7 @@ impl Canvas {
     /// `terrain` gives a terrain's name and whole-map look (edges, blend, black border, no shadow).
     /// Returns whether the map changed, and a new whole-map look for a terrain, if one was set.
     #[allow(clippy::type_complexity)]
-    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (u8, u8, bool, bool))) -> (bool, Option<(u16, (u8, u8, bool, bool))>) {
+    pub fn patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History, terrain: &dyn Fn(u16) -> (String, (f32, f32, f32, bool, bool))) -> (bool, Option<(u16, (f32, f32, f32, bool, bool))>) {
         let Some((pi, x, y)) = self.selected_patch else { return (false, None) };
         let Some(plane) = map.planes.get(pi).filter(|p| x < p.width && y < p.height) else {
             self.selected_patch = None;
@@ -584,8 +598,9 @@ impl Canvas {
             own: true,
             straightness: whole.0,
             fuzziness: whole.1,
-            black_border: whole.2,
-            casts_no_shadow: whole.3,
+            spacing: whole.2,
+            black_border: whole.3,
+            casts_no_shadow: whole.4,
         });
         let mut changed = false;
         let mut close = false;
@@ -610,32 +625,24 @@ impl Canvas {
             .changed()
         {
             rec.own = !same;
-            (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) = whole;
+            (rec.straightness, rec.fuzziness, rec.spacing, rec.black_border, rec.casts_no_shadow) = whole;
             equalize = same;
             changed = true;
         }
-        let mut v = if same { whole } else { (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) };
-        let row = |ui: &mut egui::Ui, label: &str, v: &mut u8, names: [&str; 4]| -> bool {
-            let mut c = false;
-            ui.horizontal(|ui| {
-                ui.add_sized(vec2(52.0, 18.0), egui::Label::new(label));
-                for (k, n) in (1..=4u8).zip(names) {
-                    c |= ui.selectable_value(v, k, n).changed();
-                }
-            });
-            c
-        };
-        let mut edited = row(ui, "Edges", &mut v.0, ["Ragged", "Rough", "Slight", "Straight"]);
-        edited |= row(ui, "Blend", &mut v.1, ["Crisp", "Soft", "Softer", "Softest"]);
+        let mut v = if same { whole } else { (rec.straightness, rec.fuzziness, rec.spacing, rec.black_border, rec.casts_no_shadow) };
+        use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
+        let mut edited = level_ui(ui, "Edges", "How rough its borders are", &mut v.0, EDGE_NAMES, 52.0);
+        edited |= spacing_ui(ui, &mut v.2, 52.0);
+        edited |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors", &mut v.1, BLEND_NAMES, 52.0);
         ui.horizontal(|ui| {
-            edited |= ui.checkbox(&mut v.2, "Black border").changed();
-            edited |= ui.checkbox(&mut v.3, "No shadow").changed();
+            edited |= ui.checkbox(&mut v.3, "Black border").changed();
+            edited |= ui.checkbox(&mut v.4, "No shadow").changed();
         });
         if edited {
             if same {
                 global = Some((t, v));
             } else {
-                (rec.straightness, rec.fuzziness, rec.black_border, rec.casts_no_shadow) = v;
+                (rec.straightness, rec.fuzziness, rec.spacing, rec.black_border, rec.casts_no_shadow) = v;
                 changed = true;
             }
         }
@@ -937,6 +944,14 @@ impl Canvas {
             let col = Color32::from_rgba_unmultiplied(255, 220, 120, 220);
             let outline = Stroke::new(1.5, col);
             let cell = |x: i32, y: i32| Rect::from_min_max(to_screen(x as f32, y as f32), to_screen(x as f32 + 1.0, y as f32 + 1.0));
+            let brush_box = || {
+                let lo = -(self.brush - 1) / 2;
+                let r = Rect::from_min_max(
+                    to_screen((cx + lo) as f32, (cy + lo) as f32),
+                    to_screen((cx + lo + self.brush) as f32, (cy + lo + self.brush) as f32),
+                );
+                painter.rect_stroke(r, 0.0, outline, egui::StrokeKind::Inside);
+            };
             match self.tool {
                 Tool::Elevation if self.elevation_mode == ElevationMode::Slope => {
                     if let Some(e) = plane.nearest_edge(h.x, h.y, 0.35) {
@@ -944,14 +959,8 @@ impl Canvas {
                         painter.line_segment([to_screen(a.0, a.1), to_screen(b.0, b.1)], Stroke::new(4.0, col));
                     }
                 }
-                Tool::Floor | Tool::Elevation => {
-                    let lo = -(self.brush - 1) / 2;
-                    let r = Rect::from_min_max(
-                        to_screen((cx + lo) as f32, (cy + lo) as f32),
-                        to_screen((cx + lo + self.brush) as f32, (cy + lo + self.brush) as f32),
-                    );
-                    painter.rect_stroke(r, 0.0, outline, egui::StrokeKind::Inside);
-                }
+                Tool::Floor | Tool::Elevation => brush_box(),
+                Tool::Wall if self.wall_mode == WallMode::Solid => brush_box(),
                 Tool::Fill => {
                     painter.rect_stroke(cell(cx, cy), 0.0, outline, egui::StrokeKind::Inside);
                 }
@@ -1358,7 +1367,15 @@ impl Canvas {
                     out.changed = true;
                 }
             }
-            if k.del_wall {
+            if k.del_wall && self.tool == Tool::Wall && self.wall_mode == WallMode::Solid {
+                if let Some(h) = hover {
+                    history.record(pi, &map.planes[pi]);
+                    for (x, y) in brush_cells(h.x.floor() as i32, h.y.floor() as i32, self.brush) {
+                        out.changed |= map.planes[pi].set_solid(x, y, false);
+                    }
+                    history.discard_if_unchanged(map);
+                }
+            } else if k.del_wall {
                 if let Some(e) = hover.and_then(|h| map.planes[pi].nearest_edge(h.x, h.y, 0.5)) {
                     history.record(pi, &map.planes[pi]);
                     out.changed |= map.planes[pi].set_wall(e, NONE);
@@ -1558,8 +1575,8 @@ impl Canvas {
                 }
                 return;
             }
-            if self.tool == Tool::Wall {
-                // The edge wall nearest the cursor, or else the floor (e.g. a wall terrain square).
+            if self.tool == Tool::Wall && self.wall_mode != WallMode::Solid {
+                // The edge wall nearest the cursor, or else the floor (e.g. a solid wall square).
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.3) {
                     let t = map.planes[pi].wall(e);
                     if t != NONE {
@@ -1597,6 +1614,13 @@ impl Canvas {
                 history.record(pi, &map.planes[pi]);
                 out.changed |= map.planes[pi].bucket_fill_at(cx, cy, t, self.paint_level) > 0;
                 history.discard_if_unchanged(map);
+            }
+            Tool::Wall if self.wall_mode == WallMode::Solid => {
+                let Some(t) = terrain_paint(map) else { return };
+                s.paint = t;
+                history.record(pi, &map.planes[pi]);
+                self.apply(&mut s, p, map);
+                self.stroke = Some(s);
             }
             Tool::Wall => {
                 if self.wall_mode == WallMode::Build {
@@ -1667,7 +1691,7 @@ impl Canvas {
             if plane.wall(e) == NONE {
                 return false;
             }
-            return plane.set_window(e, Some(WallWindow { fresh_pattern: self.window_fresh, ..WallWindow::on(e, self.window_align, self.window_size) }));
+            return plane.set_window(e, Some(WallWindow { fresh_pattern: self.window_fresh, width: self.window_width, ..WallWindow::on(e, self.window_align, self.window_size) }));
         }
         let mut changed = plane.set_wall(e, paint);
         let level = self.wall_level.unwrap_or_else(|| {
@@ -1712,6 +1736,17 @@ impl Canvas {
                             (ElevationMode::Set, _) => plane.set_elevation(x, y, self.set_level),
                             (ElevationMode::Slope, _) => false,
                         };
+                    }
+                }
+            }
+            Tool::Wall if self.wall_mode == WallMode::Solid => {
+                for (x, y) in brush_cells(cx, cy, self.brush) {
+                    if s.visited.insert((x, y)) {
+                        s.changed |= plane.set_floor(x, y, s.paint);
+                        s.changed |= plane.set_solid(x, y, true);
+                        if let Some(l) = self.wall_level {
+                            s.changed |= plane.set_elevation(x, y, l);
+                        }
                     }
                 }
             }
@@ -1870,8 +1905,9 @@ pub struct MapLayer {
 struct PatchCache {
     key: u64,
     plane: Plane,
-    /// For each extra terrain number: (the patch's terrain, index of its record).
-    extra: Vec<(u16, usize)>,
+    /// For each extra terrain number: the terrain, and the index of its patch record (None:
+    /// solid wall squares of that terrain).
+    extra: Vec<(u16, Option<usize>)>,
 }
 
 fn patch_key(map: &Map, pi: usize) -> u64 {
@@ -1879,12 +1915,12 @@ fn patch_key(map: &Map, pi: usize) -> u64 {
     let p = &map.planes[pi];
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (pi, map.terrain_palette.len(), p.width, p.height).hash(&mut h);
-    (&p.floor, &p.elevation, &p.walls_v, &p.walls_h, &p.wall_heights_v, &p.wall_heights_h).hash(&mut h);
+    (&p.floor, &p.elevation, &p.walls_v, &p.walls_h, &p.wall_heights_v, &p.wall_heights_h, &p.solid, map.version).hash(&mut h);
     for w in &p.windows {
-        (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits(), w.fresh_pattern).hash(&mut h);
+        (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits(), w.width.to_bits(), w.fresh_pattern).hash(&mut h);
     }
     for pt in &p.patches {
-        (pt.x, pt.y, pt.t, pt.own, pt.straightness, pt.fuzziness, pt.black_border, pt.casts_no_shadow).hash(&mut h);
+        (pt.x, pt.y, pt.t, pt.own, pt.straightness.to_bits(), pt.fuzziness.to_bits(), pt.spacing.to_bits(), pt.black_border, pt.casts_no_shadow).hash(&mut h);
     }
     h.finish()
 }
@@ -1944,7 +1980,9 @@ impl MapLayer {
             placeholder: if missing { MISSING } else { LOADING },
             straightness: attrs.straightness,
             fuzziness: attrs.fuzziness,
-            wall: attrs.wall,
+            spacing: attrs.spacing,
+            // Every terrain is a floor; solid wall squares are marked on the map.
+            wall: false,
             casts_no_shadow: attrs.casts_no_shadow,
             black_border: attrs.black_border,
             turn: self.terrain_turns.get(t as usize).copied().unwrap_or_default(),
@@ -1952,6 +1990,15 @@ impl MapLayer {
             rank: t,
             custom: false,
         }
+    }
+
+    /// Was this terrain a wall (its squares solid) in maps from before solid squares were marked?
+    pub fn terrain_is_old_wall(&self, t: u16, env: &Env) -> bool {
+        self.resolved_terrain
+            .get(t as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|id| matches!(&env.assets[id as usize].attrs, Attrs::Terrain(a) if a.wall))
     }
 
     /// Squares of the plane inside `clip` (screen), as x0, x1, y0, y1.
@@ -1969,21 +2016,46 @@ impl MapLayer {
         self.resolve(map, env);
         // Patches with their own look: draw a copy of the level in which they have their own
         // terrain numbers.
-        if map.planes[pi].patches.iter().any(|p| p.own) {
-            let key = patch_key(map, pi);
+        // Solid wall squares too: they get their terrain's look, standing high. (Maps from before
+        // solid squares were marked: squares of terrains that were walls, until converted.)
+        let old_walls: Vec<bool> = if map.version < 2 {
+            (0..map.terrain_palette.len()).map(|t| self.terrain_is_old_wall(t as u16, env)).collect()
+        } else {
+            Vec::new()
+        };
+        let src = &map.planes[pi];
+        let solid_at = |i: usize| src.solid.get(i).copied().unwrap_or(false) || old_walls.get(src.floor[i] as usize).copied().unwrap_or(false);
+        let any_solid = src.solid.iter().any(|&s| s) || old_walls.iter().any(|&w| w);
+        if src.patches.iter().any(|p| p.own) || any_solid {
+            let key = patch_key(map, pi) ^ {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                old_walls.hash(&mut h);
+                h.finish()
+            };
             if self.patch_cache.as_ref().is_none_or(|c| c.key != key) {
-                let src = &map.planes[pi];
                 let labels = src.patch_labels();
                 let mut plane = Plane { icons: Vec::new(), ..src.clone() };
-                let mut extra: Vec<(u16, usize)> = Vec::new();
+                let mut extra: Vec<(u16, Option<usize>)> = Vec::new();
                 let mut number: Vec<Option<u16>> = vec![None; src.patches.len()];
+                let mut solid_number: Vec<Option<u16>> = vec![None; map.terrain_palette.len()];
                 for (i, l) in labels.iter().enumerate() {
+                    let t = src.floor[i];
+                    if t != NONE && solid_at(i) {
+                        if let Some(slot) = solid_number.get_mut(t as usize) {
+                            plane.floor[i] = *slot.get_or_insert_with(|| {
+                                extra.push((t, None));
+                                (map.terrain_palette.len() + extra.len() - 1) as u16
+                            });
+                        }
+                        continue;
+                    }
                     let Some(k) = l.map(|k| k as usize) else { continue };
                     if !src.patches[k].own {
                         continue;
                     }
                     let n = *number[k].get_or_insert_with(|| {
-                        extra.push((src.patches[k].t, k));
+                        extra.push((src.patches[k].t, Some(k)));
                         (map.terrain_palette.len() + extra.len() - 1) as u16
                     });
                     plane.floor[i] = n;
@@ -2004,10 +2076,14 @@ impl MapLayer {
             let look = match t as usize {
                 i if i < map.terrain_palette.len() => Some(self.look(t, env, px)),
                 i => self.patch_cache.as_ref().and_then(|c| c.extra.get(i - map.terrain_palette.len())).map(|&(base, k)| {
+                    let Some(k) = k else {
+                        return Look { wall: true, rank: t, ..self.look(base, env, px) };
+                    };
                     let p = &map.planes[pi].patches[k];
                     Look {
-                        straightness: p.straightness.clamp(1, 4),
-                        fuzziness: p.fuzziness.clamp(1, 4),
+                        straightness: p.straightness.clamp(1.0, 4.0),
+                        fuzziness: p.fuzziness.clamp(1.0, 4.0),
+                        spacing: p.spacing.clamp(0.3, 4.0),
                         black_border: p.black_border,
                         casts_no_shadow: p.casts_no_shadow,
                         custom: true,
@@ -2041,17 +2117,11 @@ impl MapLayer {
                 .into_iter()
                 .map(|(_, _, r)| r)
                 .collect();
-            let is_wall = |t: u16| {
-                self.resolved_terrain
-                    .get(t as usize)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|id| matches!(&env.assets[id as usize].attrs, Attrs::Terrain(a) if a.wall))
-            };
+            let old = map.version < 2;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let t = plane.floor_at(x, y);
-                    if t != NONE && is_wall(t) {
+                    if t != NONE && (plane.solid_at(x, y) || (old && self.terrain_is_old_wall(t, env))) {
                         rects.push(Rect::from_min_size(pos2(x as f32, y as f32), vec2(1.0, 1.0)));
                     }
                 }
