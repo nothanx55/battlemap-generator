@@ -971,8 +971,9 @@ fn index_of(palette: &mut Vec<AssetRef>, r: AssetRef) -> u16 {
 /// (a 100 × 100 map is about 60 KB), so this is simple and reliable.
 #[derive(Default)]
 pub struct History {
-    undo: Vec<(usize, Plane)>,
-    redo: Vec<(usize, Plane)>,
+    // Each step holds the planes it changed (usually one).
+    undo: Vec<Vec<(usize, Plane)>>,
+    redo: Vec<Vec<(usize, Plane)>>,
     pub limit: usize,
 }
 
@@ -983,7 +984,15 @@ impl History {
 
     /// Call before changing a plane.
     pub fn record(&mut self, plane_index: usize, before: &Plane) {
-        self.undo.push((plane_index, before.clone()));
+        self.record_planes(vec![(plane_index, before.clone())]);
+    }
+
+    /// Call before changing several planes at once: they undo together, in one step.
+    pub fn record_planes(&mut self, before: Vec<(usize, Plane)>) {
+        if before.is_empty() {
+            return;
+        }
+        self.undo.push(before);
         if self.undo.len() > self.limit {
             self.undo.remove(0);
         }
@@ -992,8 +1001,8 @@ impl History {
 
     /// Drops the last record if the action turned out to change nothing.
     pub fn discard_if_unchanged(&mut self, map: &Map) {
-        if let Some((i, p)) = self.undo.last() {
-            if map.planes.get(*i) == Some(p) {
+        if let Some(step) = self.undo.last() {
+            if step.iter().all(|(i, p)| map.planes.get(*i) == Some(p)) {
                 self.undo.pop();
             }
         }
@@ -1021,15 +1030,40 @@ impl History {
     }
 }
 
-fn swap(from: &mut Vec<(usize, Plane)>, to: &mut Vec<(usize, Plane)>, map: &mut Map) -> bool {
-    let Some((i, plane)) = from.pop() else { return false };
-    let Some(slot) = map.planes.get_mut(i) else { return false };
-    to.push((i, std::mem::replace(slot, plane)));
+fn swap(from: &mut Vec<Vec<(usize, Plane)>>, to: &mut Vec<Vec<(usize, Plane)>>, map: &mut Map) -> bool {
+    let Some(step) = from.pop() else { return false };
+    let mut back = Vec::with_capacity(step.len());
+    for (i, plane) in step {
+        if let Some(slot) = map.planes.get_mut(i) {
+            back.push((i, std::mem::replace(slot, plane)));
+        }
+    }
+    if back.is_empty() {
+        return false;
+    }
+    to.push(back);
     true
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn several_planes_undo_in_one_step() {
+        use super::*;
+        let mut map = Map::new(4, 4, None);
+        map.planes.push(Plane::new("Up", 4, 4, 0));
+        let before = map.clone();
+        let mut h = History::new(10);
+        h.record_planes(vec![(0, map.planes[0].clone()), (1, map.planes[1].clone())]);
+        map.planes[0].set_floor(1, 1, 3);
+        map.planes[1].set_floor(2, 2, 3);
+        assert!(h.undo(&mut map));
+        assert!(map.planes == before.planes);
+        assert!(!h.can_undo());
+        assert!(h.redo(&mut map));
+        assert_eq!((map.planes[0].floor_at(1, 1), map.planes[1].floor_at(2, 2)), (3, 3));
+    }
+
     #[test]
     fn wall_groups_follow_corners() {
         let mut p = Plane::new("G", 5, 5, 0);

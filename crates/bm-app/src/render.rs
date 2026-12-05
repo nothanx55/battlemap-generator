@@ -398,14 +398,12 @@ fn feather(fuzziness: f32) -> f32 {
 }
 
 /// Width (in squares) of a soft blend drawn as a smooth field: each terrain fades into its
-/// neighbours by its distance to them, so the blend follows the real shape of the patches
-/// (round around corners, no steps). Narrow blends keep the drawn edges (with `feather`)
-/// instead. Soft stays close to Crisp; Softest is very wide.
+/// neighbours by its distance to them (the way round walls), so the blend follows the real shape
+/// of the patches, with rounded corners and no steps. Only Crisp borders (no blend at all) keep
+/// the drawn, hard edge.
 fn field_width(fuzziness: f32) -> f32 {
-    // Narrow blends keep the drawn, ragged edge (fading over `feather`): the field is too coarse
-    // for fine teeth.
     let w = feather(fuzziness);
-    if w < 0.45 { 0.0 } else { w }
+    if w < 0.01 { 0.0 } else { w.max(0.08) }
 }
 
 /// How far (in squares) a soft blend may reach from its patch.
@@ -1528,97 +1526,197 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
 /// smoothly across square edges, also where three or more terrains meet. Each square draws the
 /// terrains in one fixed order with see-through amounts that add up to exactly those shares.
 fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail, over: &mut Layers, used: &mut Vec<bool>) {
-    let sub = if detail == Detail::High { 6 } else { 3 };
+    // Cells per square of the distance grid.
+    let res: i32 = if detail == Detail::High { 6 } else { 3 };
     let r = FIELD_REACH as i32;
     let wall_v = |x: u32, y: u32| plane.wall(Edge::V { x, y }) != NONE;
     let wall_h = |x: u32, y: u32| plane.wall(Edge::H { x, y }) != NONE;
+    // Distance from each point to each terrain, the way round walls: a wall keeps the
+    // terrains on its two sides apart, and through a doorway a blend fades out with the way
+    // round the wall ends. Measured on a fine grid over this block and the squares around it,
+    // where each cell keeps the nearest point of the terrain, so where nothing is in the way it
+    // is the real straight distance. Every point gets one distance, whichever square draws it,
+    // so the blend runs on without seams (also between blocks: the grid reaches far enough).
+    let margin = r + 1;
+    let (rx0, ry0) = ((x0 as i32 - margin).max(0), (y0 as i32 - margin).max(0));
+    let (rx1, ry1) = ((x1 as i32 + margin).min(plane.width as i32), (y1 as i32 + margin).min(plane.height as i32));
+    let (cw, ch) = ((rx1 - rx0) * res, (ry1 - ry0) * res);
+    let cells = (cw.max(0) * ch.max(0)) as usize;
+    const FAR: f32 = 8.0;
+    // Open edge on the left of / above square (sx, sy).
+    let open_v = |sx: i32, sy: i32| sx > 0 && sx < plane.width as i32 && sy >= 0 && sy < plane.height as i32 && !wall_v(sx as u32, sy as u32);
+    let open_h = |sx: i32, sy: i32| sy > 0 && sy < plane.height as i32 && sx >= 0 && sx < plane.width as i32 && !wall_h(sx as u32, sy as u32);
+    // Can one step from square a to the touching square b? Diagonally only when both ways
+    // round the corner are open.
+    let pass = |ax: i32, ay: i32, bx: i32, by: i32| -> bool {
+        if bx < rx0 || by < ry0 || bx >= rx1 || by >= ry1 {
+            return false;
+        }
+        match (bx - ax, by - ay) {
+            (0, 0) => true,
+            (_, 0) => open_v(ax.max(bx), ay),
+            (0, _) => open_h(ax, ay.max(by)),
+            _ => open_v(ax.max(bx), ay) && open_h(bx, ay.max(by)) && open_h(ax, ay.max(by)) && open_v(ax.max(bx), by),
+        }
+    };
+    let centre = |cx: i32, cy: i32| pos2(rx0 as f32 + (cx as f32 + 0.5) / res as f32, ry0 as f32 + (cy as f32 + 0.5) / res as f32);
+    // Distance (0 inside) and nearest point of terrain t for every cell.
+    let measure = |t: u16| -> (Vec<f32>, Vec<Pos2>) {
+        let mut dist = vec![FAR; cells];
+        let mut near = vec![Pos2::ZERO; cells];
+        let mut heap = std::collections::BinaryHeap::new();
+        let is_t = |sx: i32, sy: i32| sx >= rx0 && sy >= ry0 && sx < rx1 && sy < ry1 && plane.floor_at(sx as u32, sy as u32) == t;
+        for sy in ry0..ry1 {
+            for sx in rx0..rx1 {
+                if !is_t(sx, sy) {
+                    continue;
+                }
+                // Only squares at the terrain's edge start the spread (from their rim).
+                let edge = (-1..=1).any(|dy| (-1..=1).any(|dx| plane.contains(sx + dx, sy + dy) && !is_t(sx + dx, sy + dy)));
+                for j in 0..res {
+                    for i in 0..res {
+                        let (cx, cy) = ((sx - rx0) * res + i, (sy - ry0) * res + j);
+                        dist[(cy * cw + cx) as usize] = 0.0;
+                        if edge && (i == 0 || j == 0 || i == res - 1 || j == res - 1) {
+                            heap.push(std::cmp::Reverse((0u32, cx, cy)));
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(std::cmp::Reverse((bits, cx, cy))) = heap.pop() {
+            let i = (cy * cw + cx) as usize;
+            let d = f32::from_bits(bits);
+            if d > dist[i] {
+                continue;
+            }
+            let (ax, ay) = (rx0 + cx / res, ry0 + cy / res);
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                let (nx, ny) = (cx + dx, cy + dy);
+                if nx < 0 || ny < 0 || nx >= cw || ny >= ch {
+                    continue;
+                }
+                let j = (ny * cw + nx) as usize;
+                if dist[j] == 0.0 || !pass(ax, ay, rx0 + nx / res, ry0 + ny / res) {
+                    continue;
+                }
+                let c = centre(nx, ny);
+                // Nearest point: on the rim of this square of the terrain, or the one the cell
+                // next to it found.
+                let q = if d == 0.0 {
+                    let (x0, y0) = (ax as f32, ay as f32);
+                    pos2(c.x.clamp(x0, x0 + 1.0), c.y.clamp(y0, y0 + 1.0))
+                } else {
+                    near[i]
+                };
+                let nd = (c - q).length();
+                if nd < dist[j] - 1e-5 && nd < FIELD_REACH as f32 + 0.5 {
+                    dist[j] = nd;
+                    near[j] = q;
+                    heap.push(std::cmp::Reverse((nd.to_bits(), nx, ny)));
+                }
+            }
+        }
+        (dist, near)
+    };
+    let mut fields: std::collections::HashMap<u16, (Vec<f32>, Vec<Pos2>)> = std::collections::HashMap::new();
     for y in y0..y1 {
         for x in x0..x1 {
             let b = Side::of(plane, looks, x, y);
             if !b.look.is_some_and(|l| l.tex.is_some() && !l.wall) {
                 continue;
             }
-            // All squares within reach that can be got to without crossing a wall, with their
-            // terrain: walls keep the terrains on their two sides apart.
-            // Steps (straight or diagonal) to each square: round walls, a square counts as at
-            // least that far away, so a blend through a doorway fades out with the way round.
-            let side = (2 * r + 1) as usize;
-            let mut dist = vec![u8::MAX; side * side];
-            let mut queue = std::collections::VecDeque::from([(x as i32, y as i32)]);
-            dist[(r as usize) * side + r as usize] = 0;
-            let mut window: Vec<(u16, u32, u32, u8)> = Vec::new();
+            // The squares around (within reach) and their terrains. Walls are dealt with below,
+            // when measuring distances.
+            let (ox, oy) = (x as i32 - r, y as i32 - r);
+            let mut window: Vec<(u16, u32, u32)> = Vec::new();
             let mut any_other = false;
-            let open_v = |sx: i32, sy: i32| sx > 0 && sx < plane.width as i32 && !wall_v(sx as u32, sy as u32);
-            let open_h = |sx: i32, sy: i32| sy > 0 && sy < plane.height as i32 && !wall_h(sx as u32, sy as u32);
-            while let Some((sx, sy)) = queue.pop_front() {
-                let here = dist[(sy - y as i32 + r) as usize * side + (sx - x as i32 + r) as usize];
-                let t = plane.floor_at(sx as u32, sy as u32);
-                if t != NONE {
-                    any_other |= t != b.t;
-                    window.push((t, sx as u32, sy as u32, here));
-                }
-                // Through the edge between this square and the next (left/right/up/down).
-                let left = open_v(sx, sy);
-                let right = open_v(sx + 1, sy);
-                let up = open_h(sx, sy);
-                let down = open_h(sx, sy + 1);
-                // Diagonal: both ways round the corner open.
-                let diag = |dx: i32, dy: i32| {
-                    let (hx, vy) = (if dx < 0 { left } else { right }, if dy < 0 { up } else { down });
-                    let (cx, cy) = (sx + dx, sy + dy);
-                    let other_h = if dy < 0 { open_h(cx, sy) } else { open_h(cx, sy + 1) };
-                    let other_v = if dx < 0 { open_v(sx, cy) } else { open_v(sx + 1, cy) };
-                    hx && vy && other_h && other_v
-                };
-                let steps = [
-                    (-1, 0, left),
-                    (1, 0, right),
-                    (0, -1, up),
-                    (0, 1, down),
-                    (-1, -1, diag(-1, -1)),
-                    (1, -1, diag(1, -1)),
-                    (-1, 1, diag(-1, 1)),
-                    (1, 1, diag(1, 1)),
-                ];
-                for (dx, dy, open) in steps {
-                    let (nx, ny) = (sx + dx, sy + dy);
-                    let (wx, wy) = (nx - x as i32 + r, ny - y as i32 + r);
-                    if !open || wx < 0 || wy < 0 || wx > 2 * r || wy > 2 * r {
+            for sy in oy..=oy + 2 * r {
+                for sx in ox..=ox + 2 * r {
+                    if !plane.contains(sx, sy) {
                         continue;
                     }
-                    let i = wy as usize * side + wx as usize;
-                    if dist[i] == u8::MAX {
-                        dist[i] = here + 1;
-                        queue.push_back((nx, ny));
+                    let t = plane.floor_at(sx as u32, sy as u32);
+                    if t != NONE {
+                        any_other |= t != b.t;
+                        window.push((t, sx as u32, sy as u32));
                     }
                 }
             }
             if !any_other {
                 continue;
             }
-            // The terrains that blend with this square's (soft borders) and reach into it, in
-            // drawing order, with their squares.
-            let gap = |sx: u32, sy: u32| {
-                let dx = (sx as f32 - (x as f32 + 1.0)).max(x as f32 - (sx as f32 + 1.0)).max(0.0);
-                let dy = (sy as f32 - (y as f32 + 1.0)).max(y as f32 - (sy as f32 + 1.0)).max(0.0);
-                (dx * dx + dy * dy).sqrt()
-            };
+            // The terrains that blend with this square's (soft borders), in drawing order.
             let mut kinds: Vec<Side> = vec![b];
-            let mut closest: Vec<f32> = vec![0.0];
-            for &(t, sx, sy, steps) in &window {
-                let d = gap(sx, sy).max(steps as f32 - 1.0);
-                if let Some(k) = kinds.iter().position(|k| k.t == t) {
-                    closest[k] = closest[k].min(d);
+            for &(t, sx, sy) in &window {
+                if kinds.iter().any(|k| k.t == t) {
                     continue;
                 }
                 let side = Side::of(plane, looks, sx, sy);
                 if field_pair(&b, &side) {
                     kinds.push(side);
-                    closest.push(d);
                 }
             }
             if kinds.len() < 2 {
                 continue;
+            }
+            kinds.truncate(8);
+            let n = kinds.len();
+            // Distance from a point to each terrain around, from the nearest points found by the
+            // cells close to it (on this side of any wall).
+            let mut around: Vec<u16> = window.iter().map(|w| w.0).collect();
+            around.sort_unstable();
+            around.dedup();
+            for &t in &around {
+                if !fields.contains_key(&t) {
+                    let f = measure(t);
+                    fields.insert(t, f);
+                }
+            }
+            let groups = around.len();
+            let maps: Vec<&(Vec<f32>, Vec<Pos2>)> = around.iter().map(|t| &fields[t]).collect();
+            let dist_at = |p: Pos2, out: &mut [f32]| {
+                out.iter_mut().for_each(|v| *v = FAR);
+                let (u, w) = ((p.x - rx0 as f32) * res as f32 - 0.5, (p.y - ry0 as f32) * res as f32 - 0.5);
+                let (u0, w0) = (u.floor() as i32, w.floor() as i32);
+                for cy in w0..=w0 + 1 {
+                    for cx in u0..=u0 + 1 {
+                        if cx < 0 || cy < 0 || cx >= cw || cy >= ch {
+                            continue;
+                        }
+                        let (sx, sy) = (rx0 + cx / res, ry0 + cy / res);
+                        if !pass(x as i32, y as i32, sx, sy) {
+                            continue;
+                        }
+                        let c = (cy * cw + cx) as usize;
+                        for (g, (dist, near)) in maps.iter().map(|m| (&m.0, &m.1)).enumerate() {
+                            let d = if dist[c] == 0.0 {
+                                // Inside the terrain: the distance to that square of it.
+                                let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
+                                let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
+                                (dx * dx + dy * dy).sqrt()
+                            } else if dist[c] < FAR {
+                                (p - near[c]).length()
+                            } else {
+                                FAR
+                            };
+                            if d < out[g] {
+                                out[g] = d;
+                            }
+                        }
+                    }
+                }
+            };
+            let slot_of = |t: u16| around.iter().position(|&a| a == t).unwrap();
+            let mut closest = vec![FAR; n];
+            let mut row = vec![FAR; groups];
+            for j in 0..=res {
+                for i in 0..=res {
+                    dist_at(pos2(x as f32 + i as f32 / res as f32, y as f32 + j as f32 / res as f32), &mut row);
+                    for (k, c) in closest.iter_mut().enumerate() {
+                        *c = c.min(row[slot_of(kinds[k].t)]);
+                    }
+                }
             }
             let n = kinds.len();
             // Blend width and roughness of each terrain against the others.
@@ -1676,38 +1774,74 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             let bias: Vec<f32> = bias.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
             let spacing: Vec<f32> = spacing.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
             let n = kinds.len();
-            // Index of each window square's terrain among `kinds` (n: none of them).
-            let which: Vec<usize> = window.iter().map(|&(t, ..)| kinds.iter().position(|k| k.t == t).unwrap_or(n)).collect();
-            let seeds: Vec<u32> = kinds.iter().map(|k| hash32((k.rank as u32).wrapping_mul(0x9e37_79b9) ^ 0x2c1b_3c6d)).collect();
-            let own = 0;
-            // Share of each terrain at point p (adding up to 1).
-            let shares = |p: Pos2, m: &mut [f32]| {
-                let mut inside = [f32::MAX; 8];
-                let mut other = f32::MAX; // squares of terrains that do not blend here
-                for (&(_, sx, sy, steps), &k) in window.iter().zip(&which) {
-                    let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
-                    let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
-                    let round = (steps as f32 - 1.0).max(0.0);
-                    let d2 = (dx * dx + dy * dy).max(round * round);
-                    if k < n.min(8) {
-                        inside[k] = inside[k].min(d2);
+            // Finer mesh for narrow or rough blends (a wide smooth fade needs few points).
+            let fine = (0..n).any(|k| width[k] < 0.6 || rough[k] > 0.05);
+            let sub: u32 = match (detail == Detail::High, fine) {
+                (true, true) => 10,
+                (true, false) => 6,
+                (false, true) => 5,
+                (false, false) => 3,
+            };
+            let n1 = sub + 1;
+            let nv = (n1 * n1) as usize;
+            // Signed distance (negative inside) at each mesh corner to each terrain kept. It is
+            // averaged with the distances on a small ring around the corner, which rounds the
+            // corners of the patches (rough borders more) instead of leaving square steps.
+            let pts: Vec<Pos2> = (0..n1 * n1).map(|k| pos2(x as f32 + (k % n1) as f32 / sub as f32, y as f32 + (k / n1) as f32 / sub as f32)).collect();
+            let slots: Vec<usize> = around.iter().map(|&t| kinds.iter().position(|k| k.t == t).unwrap_or(n)).collect();
+            let rho: Vec<f32> = (0..n).map(|k| (0.12 + 0.6 * rough[k]).min(0.5)).collect();
+            let rmax = rho.iter().copied().fold(0.0f32, f32::max);
+            let mut raw = vec![FAR; n + 1];
+            let mut signed_at = |p: Pos2, out: &mut [f32]| -> bool {
+                dist_at(p, &mut row);
+                if row.iter().all(|&d| d >= FAR) {
+                    return false;
+                }
+                raw.iter_mut().for_each(|v| *v = FAR);
+                for g in 0..groups {
+                    raw[slots[g]] = raw[slots[g]].min(row[g]);
+                }
+                for k in 0..n {
+                    out[k] = if raw[k] > 0.0 {
+                        raw[k]
                     } else {
-                        other = other.min(d2);
+                        -(0..=n).filter(|&j| j != k).map(|j| raw[j]).fold(FAR, f32::min).min(4.0)
+                    };
+                }
+                true
+            };
+            let mut vk = vec![FAR; nv * n];
+            let (mut ring, mut acc) = (vec![0.0f32; n], vec![0.0f32; n]);
+            for (v, &p) in pts.iter().enumerate() {
+                let centre = &mut vk[v * n..(v + 1) * n];
+                signed_at(p, centre);
+                acc.iter_mut().for_each(|a| *a = 0.0);
+                let mut count = 0.0;
+                for a in 0..4 {
+                    let ang = a as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
+                    if signed_at(p + vec2(ang.cos(), ang.sin()) * rmax, &mut ring) {
+                        acc.iter_mut().zip(&ring).for_each(|(a, r)| *a += r);
+                        count += 1.0;
                     }
                 }
+                if count > 0.0 {
+                    for k in 0..n {
+                        centre[k] += (acc[k] / count - centre[k]) * rho[k] / rmax;
+                    }
+                }
+            }
+            let seeds: Vec<u32> = kinds.iter().map(|k| hash32((k.rank as u32).wrapping_mul(0x9e37_79b9) ^ 0x2c1b_3c6d)).collect();
+            let own = 0;
+            // Share of each terrain at mesh corner v (at p), adding up to 1.
+            let shares = |v: usize, p: Pos2, m: &mut [f32]| {
+                let row = &vk[v * n..(v + 1) * n];
                 let mut total = 0.0;
-                for k in 0..n.min(8) {
-                    let s_in = inside[k].sqrt();
-                    m[k] = if s_in > reach[k] {
+                for k in 0..n {
+                    // Signed distance: negative inside the terrain.
+                    let d = row[k];
+                    m[k] = if d > reach[k] {
                         0.0
                     } else {
-                        // Signed distance: negative inside the terrain.
-                        let d = if s_in > 0.0 {
-                            s_in
-                        } else {
-                            let out = (0..n.min(8)).filter(|&j| j != k).map(|j| inside[j]).fold(other, f32::min);
-                            -out.min(16.0).sqrt()
-                        };
                         let w = width[k];
                         if -d > whole[k] {
                             1.0
@@ -1725,12 +1859,9 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                     m.iter_mut().for_each(|v| *v /= total);
                 }
             };
-            let n = n.min(8);
-            let n1 = sub + 1;
-            let pts: Vec<Pos2> = (0..n1 * n1).map(|k| pos2(x as f32 + (k % n1) as f32 / sub as f32, y as f32 + (k / n1) as f32 / sub as f32)).collect();
             let mut all = vec![0.0f32; pts.len() * n];
             for (v, &p) in pts.iter().enumerate() {
-                shares(p, &mut all[v * n..(v + 1) * n]);
+                shares(v, p, &mut all[v * n..(v + 1) * n]);
             }
             // Drawn in order (by drawing order), layer k needs this opacity so that, over the
             // layers before it, each terrain ends up with its share.

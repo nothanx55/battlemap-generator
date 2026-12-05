@@ -1442,7 +1442,7 @@ impl BattlemapApp {
         egui::CollapsingHeader::new(egui::RichText::new("Terrain look").color(BAR_TEXT))
             .id_salt("terrain_look")
             .default_open(true)
-            .show(ui, |ui| {
+            .show_unindented(ui, |ui| {
                 use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
                 changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, EDGE_NAMES, 78.0);
                 changed |= spacing_ui(ui, &mut t.spacing, 78.0);

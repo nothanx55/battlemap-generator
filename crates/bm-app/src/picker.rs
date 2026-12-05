@@ -879,8 +879,10 @@ pub fn level_ui(ui: &mut egui::Ui, label: &str, tip: &str, v: &mut f32, names: [
     let tip = format!("{tip}. Drag for any value in between; it settles on {} near the marks. Right click for the presets.", names.join(" / "));
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(label_width, 18.0), egui::Label::new(label)).on_hover_text(&tip);
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(60.0, 140.0);
+        slider_label(ui, label, label_width).on_hover_text(&tip);
+        let presets: Vec<(f32, String)> = names.iter().enumerate().map(|(k, n)| ((k + 1) as f32, n.to_string())).collect();
+        changed |= preset_buttons(ui, v, &presets);
+        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(90.0, 160.0);
         let r = ui.add(
             egui::Slider::new(v, 1.0..=4.0)
                 .step_by(0.05)
@@ -918,13 +920,44 @@ pub fn level_ui(ui: &mut egui::Ui, label: &str, tip: &str, v: &mut f32, names: [
     changed
 }
 
+/// A slider's name, flush with the left edge, in a narrow column so the slider gets the room.
+fn slider_label(ui: &mut egui::Ui, text: &str, label_width: f32) -> egui::Response {
+    let w = label_width.min(46.0);
+    ui.allocate_ui_with_layout(vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(w);
+        ui.label(text)
+    })
+    .inner
+}
+
+/// Tiny numbered buttons that set a slider to one of its presets (the name shows on hover).
+fn preset_buttons(ui: &mut egui::Ui, v: &mut f32, presets: &[(f32, String)]) -> bool {
+    let mut changed = false;
+    let (gap, pad) = (ui.spacing().item_spacing.x, ui.spacing().button_padding);
+    ui.spacing_mut().item_spacing.x = 1.0;
+    ui.spacing_mut().button_padding = vec2(2.0, 0.0);
+    for (k, (at, name)) in presets.iter().enumerate() {
+        let on = (*v - at).abs() < 0.01;
+        let b = egui::Button::new(egui::RichText::new(format!("{}", k + 1)).small()).selected(on).min_size(vec2(11.0, 15.0));
+        if ui.add(b).on_hover_text(name).clicked() {
+            *v = *at;
+            changed = true;
+        }
+    }
+    ui.spacing_mut().item_spacing.x = gap;
+    ui.spacing_mut().button_padding = pad;
+    changed
+}
+
 /// How far apart the bumps of a rough border are.
 pub fn spacing_ui(ui: &mut egui::Ui, v: &mut f32, label_width: f32) -> bool {
     let tip = "How far apart the bumps of a ragged or rough border are: 1 is standard, higher values space the teeth further apart (fewer, wider bumps), lower values pack them closer.";
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(label_width, 18.0), egui::Label::new("Spacing")).on_hover_text(tip);
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(60.0, 140.0);
+        slider_label(ui, "Spacing", label_width).on_hover_text(tip);
+        let presets: Vec<(f32, String)> = [0.5, 1.0, 1.5, 2.0].iter().map(|&x| (x, format!("{x:.1}"))).collect();
+        changed |= preset_buttons(ui, v, &presets);
+        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(90.0, 160.0);
         changed |= ui.add(egui::Slider::new(v, 0.5..=3.0).step_by(0.05).fixed_decimals(2)).on_hover_text(tip).changed();
     });
     changed

@@ -77,7 +77,8 @@ impl Tool {
                 "1. Choose the new terrain (T, or right click something on the map)",
                 "2. Point at a wall, a floor patch or a solid block: what changes is outlined",
                 "3. Click: all of it joined together and looking the same changes",
-                "Shift+click: every one of that look on this level",
+                "Shift+click: every one of that look on the whole map",
+                "Ctrl+Shift+click: every one of that look on this level only",
                 "Heights, windows and patch settings stay",
             ],
             Tool::Wall => &[
@@ -1064,8 +1065,15 @@ impl Canvas {
                     if !what.is_empty() {
                         let label = match (env.active_terrain, self.shift_held) {
                             (None, _) => format!("{what}: choose the new terrain first (T)"),
-                            (Some(_), false) => format!("Click: replace {what} · Shift: all of this look"),
-                            (Some(_), true) => format!("Click: replace {what} (all on this level)"),
+                            (Some(_), false) => format!("Click: replace {what} · Shift: all of this look on the map"),
+                            (Some(_), true) if self.ctrl_held || map.planes.len() <= 1 => format!("Click: replace {what} (all on this level)"),
+                            (Some(_), true) => {
+                                let more: usize = map.planes.iter().enumerate().filter(|(i, _)| *i != self.plane).map(|(_, pl)| {
+                                    let (w, q) = Self::replace_look(plane, h.to_pos2()).map_or((Vec::new(), Vec::new()), |l| Self::replace_all_of(pl, l));
+                                    w.len() + q.len()
+                                }).sum();
+                                format!("Click: replace {what} here + {more} on other levels (whole map) · Ctrl: this level only")
+                            }
                         };
                         let at = to_screen(h.x, h.y) + vec2(16.0, 18.0);
                         let font = egui::FontId::proportional(13.0);
@@ -1752,13 +1760,22 @@ impl Canvas {
             }
             Tool::Replace => {
                 let Some(t) = terrain_paint(map) else { return };
-                history.record(pi, &map.planes[pi]);
-                let (walls, squares) = Self::replace_target(&map.planes[pi], p, self.shift_held);
-                let plane = &mut map.planes[pi];
-                for e in walls {
-                    out.changed |= plane.set_wall(e, t);
+                // Shift: everywhere on the map (Ctrl too: only this level).
+                let levels: Vec<usize> = if self.shift_held && !self.ctrl_held && map.planes.len() > 1 { (0..map.planes.len()).collect() } else { vec![pi] };
+                let look = Self::replace_look(&map.planes[pi], p);
+                history.record_planes(levels.iter().map(|&i| (i, map.planes[i].clone())).collect());
+                for &i in &levels {
+                    let (walls, squares) = if i == pi || look.is_none() {
+                        Self::replace_target(&map.planes[i], p, self.shift_held)
+                    } else {
+                        Self::replace_all_of(&map.planes[i], look.unwrap())
+                    };
+                    let plane = &mut map.planes[i];
+                    for e in walls {
+                        out.changed |= plane.set_wall(e, t);
+                    }
+                    out.changed |= plane.replace_floor(&squares, t) > 0;
                 }
-                out.changed |= plane.replace_floor(&squares, t) > 0;
                 history.discard_if_unchanged(map);
             }
             Tool::Wall => {
@@ -1830,6 +1847,29 @@ impl Canvas {
     /// Applies the current stroke at point `p` (in squares).
     /// What a Replace click at `p` changes: the wall nearest the cursor and those of the same
     /// look joined to it, or else the solid block under it; with `all`, every one of that look.
+    /// What the Replace tool points at: a wall of this terrain (true) or squares of it
+    /// (false), with whether they are solid.
+    fn replace_look(plane: &Plane, p: Pos2) -> Option<(u16, bool, bool)> {
+        if let Some(e) = plane.nearest_edge(p.x, p.y, 0.25).filter(|&e| plane.wall(e) != NONE) {
+            return Some((plane.wall(e), true, false));
+        }
+        let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+        if !plane.contains(x, y) {
+            return None;
+        }
+        let t = plane.floor_at(x as u32, y as u32);
+        (t != NONE).then(|| (t, false, plane.solid_at(x as u32, y as u32)))
+    }
+
+    /// Everything of that look on a plane.
+    fn replace_all_of(plane: &Plane, (t, wall, solid): (u16, bool, bool)) -> (Vec<Edge>, Vec<(u32, u32)>) {
+        if wall {
+            (plane.walls_of(t), Vec::new())
+        } else {
+            (Vec::new(), plane.squares_of(t, Some(solid)))
+        }
+    }
+
     fn replace_target(plane: &Plane, p: Pos2, all: bool) -> (Vec<Edge>, Vec<(u32, u32)>) {
         if let Some(e) = plane.nearest_edge(p.x, p.y, 0.25).filter(|&e| plane.wall(e) != NONE) {
             return (if all { plane.walls_of(plane.wall(e)) } else { plane.wall_group(e) }, Vec::new());
