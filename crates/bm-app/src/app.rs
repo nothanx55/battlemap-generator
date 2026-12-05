@@ -1066,13 +1066,56 @@ impl BattlemapApp {
                     });
                 }
                 self.canvas.tool_options(ui);
-                if matches!(tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Wall) {
+                // With a patch picked, its own panel below is the one that changes the look, so
+                // a change only reaches that patch unless asked for everywhere.
+                if matches!(tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Wall) && self.canvas.selected_patch.is_none() {
                     self.terrain_look_ui(ui);
                 }
                 if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_icon.is_some()) {
                     ui.separator();
                     if self.canvas.selection_ui(ui, &mut doc.map, &mut doc.history) {
                         doc.dirty = true;
+                    }
+                }
+                if let (Some(doc), Some((ap, ax, ay, aw, ah)), Tool::Select) = (&self.doc, self.canvas.area, tool) {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.heading("Area");
+                        if ui.small_button("Let go").on_hover_text("Or click an empty spot").clicked() {
+                            self.canvas.area = None;
+                        }
+                    });
+                    ui.label(egui::RichText::new(format!("{aw} × {ah} squares")).small());
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add(egui::TextEdit::singleline(&mut self.canvas.area_name).desired_width(140.0));
+                    });
+                    let make = ui
+                        .button("Make a room from it")
+                        .on_hover_text("Copies the floors, heights, walls, windows, patches and icons in the area into a new room of the room library, where you can edit it and add it to schemes or place it on maps.")
+                        .clicked();
+                    if make {
+                        if let Some(plane) = doc.map.planes.get(ap) {
+                            let mut map = doc.map.clone();
+                            map.planes = vec![plane.crop(ax, ay, aw, ah)];
+                            map.references.clear();
+                            let name = self.canvas.area_name.trim();
+                            let room = bm_core::scheme::Room {
+                                name: if name.is_empty() { "New room".into() } else { name.to_string() },
+                                rarity: bm_core::scheme::Rarity::Common,
+                                unique: false,
+                                rotate: true,
+                                map,
+                                markers: Vec::new(),
+                            };
+                            match self.room_lib.add(&room) {
+                                Ok(_) => {
+                                    self.room_lib.open = true;
+                                    self.canvas.area = None;
+                                }
+                                Err(e) => self.message = Some(format!("Could not make the room: {e}")),
+                            }
+                        }
                     }
                 }
                 if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_patch.is_some()) {

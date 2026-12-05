@@ -840,20 +840,44 @@ pub const BLEND_NAMES: [&str; 4] = ["Crisp", "Soft", "Softer", "Softest"];
 
 /// A border setting from 1 to 4: four named presets, and a slider for any value between them.
 pub fn level_ui(ui: &mut egui::Ui, label: &str, tip: &str, v: &mut f32, names: [&str; 4], label_width: f32) -> bool {
+    let tip = format!("{tip}. Drag for any value in between; it settles on {} near the marks. Right click for the presets.", names.join(" / "));
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(label_width, 18.0), egui::Label::new(label)).on_hover_text(tip);
-        for (k, n) in names.into_iter().enumerate() {
-            let at = (k + 1) as f32;
-            if ui.selectable_label((*v - at).abs() < 0.01, n).on_hover_text(tip).clicked() {
-                *v = at;
-                changed = true;
+        ui.add_sized(vec2(label_width, 18.0), egui::Label::new(label)).on_hover_text(&tip);
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(60.0, 140.0);
+        let r = ui.add(
+            egui::Slider::new(v, 1.0..=4.0)
+                .step_by(0.05)
+                .custom_formatter(move |x, _| {
+                    let k = x.round();
+                    if (x - k).abs() < 0.01 && (1.0..=4.0).contains(&k) {
+                        names[k as usize - 1].to_string()
+                    } else {
+                        format!("{x:.2}")
+                    }
+                })
+                .custom_parser(move |t| {
+                    names.iter().position(|n| n.eq_ignore_ascii_case(t.trim())).map(|k| (k + 1) as f64).or_else(|| t.trim().parse().ok())
+                }),
+        );
+        if r.dragged() || r.changed() {
+            // A slight pull towards the four presets so they are easy to land on.
+            let k = v.round();
+            if (*v - k).abs() < 0.08 && *v != k {
+                *v = k;
             }
         }
-    });
-    ui.horizontal(|ui| {
-        ui.add_space(label_width + ui.spacing().item_spacing.x);
-        changed |= ui.add(egui::Slider::new(v, 1.0..=4.0).step_by(0.05).fixed_decimals(2)).on_hover_text(tip).changed();
+        changed |= r.changed();
+        r.on_hover_text(&tip).context_menu(|ui| {
+            for (k, n) in names.into_iter().enumerate() {
+                let at = (k + 1) as f32;
+                if ui.selectable_label((*v - at).abs() < 0.01, n).clicked() {
+                    *v = at;
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
     });
     changed
 }
@@ -864,6 +888,7 @@ pub fn spacing_ui(ui: &mut egui::Ui, v: &mut f32, label_width: f32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized(vec2(label_width, 18.0), egui::Label::new("Spacing")).on_hover_text(tip);
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(60.0, 140.0);
         changed |= ui.add(egui::Slider::new(v, 0.5..=3.0).step_by(0.05).fixed_decimals(2)).on_hover_text(tip).changed();
     });
     changed

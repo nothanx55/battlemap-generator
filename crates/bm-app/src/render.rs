@@ -391,9 +391,10 @@ fn amplitude(straightness: f32) -> f32 {
     levels(straightness, [0.24, 0.15, 0.07, 0.0])
 }
 
-/// Width of the soft blend across a drawn border (in squares). Crisp (1) = a hard edge.
+/// How far (in squares) a floor fades out across its border. Crisp (1) = a hard edge. The
+/// same for drawn borders and smooth fields, so the two meet without a jump.
 fn feather(fuzziness: f32) -> f32 {
-    levels(fuzziness, [0.0, 0.22, 0.7, 0.95])
+    levels(fuzziness, [0.0, 0.3, 1.0, 2.0])
 }
 
 /// Width (in squares) of a soft blend drawn as a smooth field: each terrain fades into its
@@ -403,12 +404,15 @@ fn feather(fuzziness: f32) -> f32 {
 fn field_width(fuzziness: f32) -> f32 {
     // Narrow blends keep the drawn, ragged edge (fading over `feather`): the field is too coarse
     // for fine teeth.
-    let w = levels(fuzziness, [0.0, 0.35, 1.1, 2.6]);
-    if w < 0.8 { 0.0 } else { w }
+    let w = feather(fuzziness);
+    if w < 0.45 { 0.0 } else { w }
 }
 
 /// How far (in squares) a soft blend may reach from its patch.
 const FIELD_REACH: u32 = 3;
+
+/// Slow wander of a soft blend's width, as a share of the width.
+const FIELD_NOISE: f32 = 0.15;
 
 /// Smooth 2D noise in about -1..1 with finer detail (for ragged soft edges).
 fn fbm2(seed: u32, x: f32, y: f32) -> f32 {
@@ -418,7 +422,26 @@ fn fbm2(seed: u32, x: f32, y: f32) -> f32 {
 /// Does the border between these two floors blend as a field (see `field_width`)?
 fn field_pair(a: &Side, b: &Side) -> bool {
     let ok = |s: &Side| s.look.is_some_and(|l| l.tex.is_some() && !l.wall);
-    a.rank != b.rank && ok(a) && ok(b) && field_width(rules_of(a, b).look.map_or(1.0, |l| l.fuzziness)) > 0.0
+    a.rank != b.rank && ok(a) && ok(b) && field_width(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness)) > 0.0
+}
+
+/// Which of two floors fades out over the other: a patch with its own look, or else the softer
+/// one. None when they are alike (the blend then lies evenly across the border).
+fn blend_winner<'s>(a: &'s Side, b: &'s Side) -> Option<&'s Side> {
+    let custom = |s: &Side| s.look.is_some_and(|l| l.custom);
+    let soft = |s: &Side| s.look.map_or(1.0, |l| l.fuzziness);
+    if custom(a) != custom(b) {
+        Some(if custom(a) { a } else { b })
+    } else if (soft(a) - soft(b)).abs() > 0.01 {
+        Some(if soft(a) > soft(b) { a } else { b })
+    } else {
+        None
+    }
+}
+
+/// The floor whose blend setting applies between two floors.
+fn blend_rules<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
+    blend_winner(a, b).unwrap_or_else(|| top_of(a, b))
 }
 
 /// Brightness change per level of height (lower ground darker, higher ground brighter).
@@ -591,7 +614,7 @@ fn border_spacing(a: &Side, b: &Side) -> f32 {
 
 /// Width of the soft blend across a border: the floor on top decides.
 fn border_feather(a: &Side, b: &Side) -> f32 {
-    feather(rules_of(a, b).look.map_or(1.0, |l| l.fuzziness))
+    feather(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness))
 }
 
 fn differs(a: &Side, b: &Side) -> bool {
@@ -812,15 +835,18 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     // Walls separate floors: no blending underneath (or through) them.
                     let fw = if walled(x, y) { 0.0 } else { border_feather(&a, &b) };
                     let fseed = seed ^ 0x6c8e_9cf5;
-                    // Distance of the edge from the line, towards the floor below; half the blend
-                    // width, varying a little along the edge so the blend looks natural.
+                    // Distance of the edge from the line, towards the floor below; the blend width,
+                    // varying a little along the edge so the blend looks natural.
                     let d: Vec<f32> = o.iter().map(|v| v * st).collect();
-                    let h: Vec<f32> = (0..=segs)
+                    let bw: Vec<f32> = (0..=segs)
                         .map(|i| {
                             let t = ta + (tb - ta) * i as f32 / segs as f32;
-                            0.5 * fw * (1.0 + 0.45 * fractal(fseed, t * 1.3))
+                            fw * (1.0 + 0.45 * fractal(fseed, t * 1.3))
                         })
                         .collect();
+                    // Narrow drawn blends lie evenly across the edge (fading out from it would
+                    // leave the corners bare); wide ones are smooth fields, see `blend_fields`.
+                    let h: Vec<f32> = bw.iter().map(|w| w * 0.5).collect();
                     let solid = vec![Color32::WHITE; o.len()];
                     if let Some(l @ Look { tex: Some(tex), .. }) = low.look {
                         let reach: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).min(0.0) * st).collect();
@@ -835,7 +861,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                             // Several steps so the fade follows a smooth curve, with a mottled
                             // look in the middle so it blends like paint rather than a gradient.
                             const STEPS: usize = 8;
-                            let at = |k: usize| -> Vec<f32> { d.iter().zip(&h).map(|(d, h)| (d - h + 2.0 * h * k as f32 / STEPS as f32) * st).collect() };
+                            let at = |k: usize| -> Vec<f32> { d.iter().zip(&h).zip(&bw).map(|((d, h), w)| (d - h + w * k as f32 / STEPS as f32) * st).collect() };
                             let alpha = |k: usize| -> Vec<Color32> {
                                 let s = k as f32 / STEPS as f32;
                                 (0..=segs)
@@ -1512,23 +1538,59 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             if !b.look.is_some_and(|l| l.tex.is_some() && !l.wall) {
                 continue;
             }
-            // Walls on this square's edges keep other terrains on that side out.
-            let (wl, wr, wt, wb) = (wall_v(x, y), wall_v(x + 1, y), wall_h(x, y), wall_h(x, y + 1));
-            // All squares within reach, with their terrain.
-            let mut window: Vec<(u16, u32, u32)> = Vec::new();
+            // All squares within reach that can be got to without crossing a wall, with their
+            // terrain: walls keep the terrains on their two sides apart.
+            // Steps (straight or diagonal) to each square: round walls, a square counts as at
+            // least that far away, so a blend through a doorway fades out with the way round.
+            let side = (2 * r + 1) as usize;
+            let mut dist = vec![u8::MAX; side * side];
+            let mut queue = std::collections::VecDeque::from([(x as i32, y as i32)]);
+            dist[(r as usize) * side + r as usize] = 0;
+            let mut window: Vec<(u16, u32, u32, u8)> = Vec::new();
             let mut any_other = false;
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let (sx, sy) = (x as i32 + dx, y as i32 + dy);
-                    if !plane.contains(sx, sy) || (dx < 0 && wl) || (dx > 0 && wr) || (dy < 0 && wt) || (dy > 0 && wb) {
-                        continue;
-                    }
-                    let t = plane.floor_at(sx as u32, sy as u32);
-                    if t == NONE {
-                        continue;
-                    }
+            let open_v = |sx: i32, sy: i32| sx > 0 && sx < plane.width as i32 && !wall_v(sx as u32, sy as u32);
+            let open_h = |sx: i32, sy: i32| sy > 0 && sy < plane.height as i32 && !wall_h(sx as u32, sy as u32);
+            while let Some((sx, sy)) = queue.pop_front() {
+                let here = dist[(sy - y as i32 + r) as usize * side + (sx - x as i32 + r) as usize];
+                let t = plane.floor_at(sx as u32, sy as u32);
+                if t != NONE {
                     any_other |= t != b.t;
-                    window.push((t, sx as u32, sy as u32));
+                    window.push((t, sx as u32, sy as u32, here));
+                }
+                // Through the edge between this square and the next (left/right/up/down).
+                let left = open_v(sx, sy);
+                let right = open_v(sx + 1, sy);
+                let up = open_h(sx, sy);
+                let down = open_h(sx, sy + 1);
+                // Diagonal: both ways round the corner open.
+                let diag = |dx: i32, dy: i32| {
+                    let (hx, vy) = (if dx < 0 { left } else { right }, if dy < 0 { up } else { down });
+                    let (cx, cy) = (sx + dx, sy + dy);
+                    let other_h = if dy < 0 { open_h(cx, sy) } else { open_h(cx, sy + 1) };
+                    let other_v = if dx < 0 { open_v(sx, cy) } else { open_v(sx + 1, cy) };
+                    hx && vy && other_h && other_v
+                };
+                let steps = [
+                    (-1, 0, left),
+                    (1, 0, right),
+                    (0, -1, up),
+                    (0, 1, down),
+                    (-1, -1, diag(-1, -1)),
+                    (1, -1, diag(1, -1)),
+                    (-1, 1, diag(-1, 1)),
+                    (1, 1, diag(1, 1)),
+                ];
+                for (dx, dy, open) in steps {
+                    let (nx, ny) = (sx + dx, sy + dy);
+                    let (wx, wy) = (nx - x as i32 + r, ny - y as i32 + r);
+                    if !open || wx < 0 || wy < 0 || wx > 2 * r || wy > 2 * r {
+                        continue;
+                    }
+                    let i = wy as usize * side + wx as usize;
+                    if dist[i] == u8::MAX {
+                        dist[i] = here + 1;
+                        queue.push_back((nx, ny));
+                    }
                 }
             }
             if !any_other {
@@ -1543,8 +1605,8 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             };
             let mut kinds: Vec<Side> = vec![b];
             let mut closest: Vec<f32> = vec![0.0];
-            for &(t, sx, sy) in &window {
-                let d = gap(sx, sy);
+            for &(t, sx, sy, steps) in &window {
+                let d = gap(sx, sy).max(steps as f32 - 1.0);
                 if let Some(k) = kinds.iter().position(|k| k.t == t) {
                     closest[k] = closest[k].min(d);
                     continue;
@@ -1563,12 +1625,20 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             let mut width = vec![0.0f32; n];
             let mut rough = vec![0.0f32; n];
             let mut spacing = vec![1.0f32; n];
+            // Where each terrain's fade lies: 1 = it stays whole up to its edge and fades out
+            // over its neighbours (it wins against one), 0 = it gives way, 0.5 = evenly across.
+            let (mut wins, mut loses) = (vec![false; n], vec![false; n]);
             for i in 0..n {
                 for j in 0..n {
                     if i != j && field_pair(&kinds[i], &kinds[j]) {
+                        match blend_winner(&kinds[i], &kinds[j]) {
+                            Some(w) if std::ptr::eq(w, &kinds[i]) => wins[i] = true,
+                            Some(_) => loses[i] = true,
+                            None => {}
+                        }
+                        width[i] = width[i].max(field_width(blend_rules(&kinds[i], &kinds[j]).look.map_or(2.0, |l| l.fuzziness)));
                         let rules = rules_of(&kinds[i], &kinds[j]).look;
-                        width[i] = width[i].max(field_width(rules.map_or(2.0, |l| l.fuzziness)));
-                        let r = amplitude(rules.map_or(4.0, |l| l.straightness)) * 1.4;
+                        let r = amplitude(rules.map_or(4.0, |l| l.straightness)) * 2.2;
                         if r > rough[i] {
                             rough[i] = r;
                             spacing[i] = border_spacing(&kinds[i], &kinds[j]);
@@ -1578,9 +1648,20 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                 if width[i] == 0.0 {
                     width[i] = 0.1;
                 }
+                // The fade and its noise must end within the squares looked at (or it would be
+                // cut off in a straight line).
+                let room = FIELD_REACH as f32 - 0.1 - 1.35 * rough[i] - 0.05;
+                width[i] = width[i].min(room / (1.0 + 1.35 * FIELD_NOISE)).max(0.1);
             }
-            // How far each terrain's blend can reach out of its squares (noise included).
-            let reach: Vec<f32> = (0..n).map(|k| width[k] / 2.0 + 1.35 * (rough[k] + 0.22 * width[k]) + 0.05).collect();
+            // How far each terrain's blend can reach out of its squares (noise included), and
+            // how deep inside them it is whole.
+            let noise_max: Vec<f32> = (0..n).map(|k| 1.35 * (rough[k] + FIELD_NOISE * width[k])).collect();
+            // Just past the narrow drawn blends (which lie evenly across the edge) the fade moves
+            // out gradually, so the look does not jump.
+            let lean = |w: f32| 0.5 * ((w - 0.45) / 0.6).clamp(0.0, 1.0);
+            let bias: Vec<f32> = (0..n).map(|k| if wins[k] { 0.5 + lean(width[k]) } else if loses[k] { 0.5 - lean(width[k]) } else { 0.5 }).collect();
+            let reach: Vec<f32> = (0..n).map(|k| bias[k] * width[k] + noise_max[k] + 0.05).collect();
+            let whole: Vec<f32> = (0..n).map(|k| (1.0 - bias[k]) * width[k] + noise_max[k] + 0.05).collect();
             // Nothing reaches this square, and it reaches nothing that is drawn here: done.
             let own_reach = reach[0];
             let keep: Vec<bool> = (0..n).map(|k| k == 0 || closest[k] <= reach[k].max(own_reach)).collect();
@@ -1591,6 +1672,9 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             let width: Vec<f32> = width.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
             let rough: Vec<f32> = rough.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
             let reach: Vec<f32> = reach.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
+            let whole: Vec<f32> = whole.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
+            let bias: Vec<f32> = bias.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
+            let spacing: Vec<f32> = spacing.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
             let n = kinds.len();
             // Index of each window square's terrain among `kinds` (n: none of them).
             let which: Vec<usize> = window.iter().map(|&(t, ..)| kinds.iter().position(|k| k.t == t).unwrap_or(n)).collect();
@@ -1600,10 +1684,11 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
             let shares = |p: Pos2, m: &mut [f32]| {
                 let mut inside = [f32::MAX; 8];
                 let mut other = f32::MAX; // squares of terrains that do not blend here
-                for (&(_, sx, sy), &k) in window.iter().zip(&which) {
+                for (&(_, sx, sy, steps), &k) in window.iter().zip(&which) {
                     let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
                     let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
-                    let d2 = dx * dx + dy * dy;
+                    let round = (steps as f32 - 1.0).max(0.0);
+                    let d2 = (dx * dx + dy * dy).max(round * round);
                     if k < n.min(8) {
                         inside[k] = inside[k].min(d2);
                     } else {
@@ -1624,11 +1709,11 @@ fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                             -out.min(16.0).sqrt()
                         };
                         let w = width[k];
-                        if -d > reach[k] {
+                        if -d > whole[k] {
                             1.0
                         } else {
-                            let noise = rough[k] * fbm2(seeds[k], p.x * 1.3 / spacing[k], p.y * 1.3 / spacing[k]) + w * 0.22 * noise2(seeds[k] ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
-                            let v = ((-d + noise) / w + 0.5).clamp(0.0, 1.0);
+                            let noise = rough[k] * fbm2(seeds[k], p.x * 1.3 / spacing[k], p.y * 1.3 / spacing[k]) + w * FIELD_NOISE * noise2(seeds[k] ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
+                            let v = ((-d + noise) / w + bias[k]).clamp(0.0, 1.0);
                             v * v * (3.0 - 2.0 * v)
                         }
                     };

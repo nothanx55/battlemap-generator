@@ -56,6 +56,7 @@ impl Tool {
         match self {
             Tool::Select => &[
                 "Click an icon to select it, drag to move it",
+                "Drag on an empty spot: mark an area (to make a room)",
                 "X: rotate · Ctrl+wheel: rotate · Alt+wheel: resize",
                 "M / Shift+M: mirror · < >: under / over walls",
                 "U / O: under / over all icons · Shift+S: shadow",
@@ -193,6 +194,10 @@ pub struct Canvas {
     pub wall_level: Option<i8>,
     /// The terrain patch picked with P: level and one of its squares.
     pub selected_patch: Option<(usize, u32, u32)>,
+    /// Area marked with the Select tool: level, first square, width and height (in squares).
+    pub area: Option<(usize, u32, u32, u32, u32)>,
+    /// Name for a room made from the area.
+    pub area_name: String,
     /// While S is held: whether edges passed over become slopes (true) or edges again.
     slope_drag: Option<bool>,
     pub ghost_layer: i8,
@@ -244,6 +249,8 @@ struct StrokeState {
     wall_axis: Option<bool>,
     icon_offset: Vec2,
     changed: bool,
+    /// Select tool: dragging out an area (see `Canvas::area`).
+    area: bool,
 }
 
 impl Default for Canvas {
@@ -274,6 +281,8 @@ impl Default for Canvas {
             window_fresh: true,
             wall_level: None,
             selected_patch: None,
+            area: None,
+            area_name: "New room".into(),
             slope_drag: None,
             ghost_layer: 0,
             paint_level: None,
@@ -629,6 +638,11 @@ impl Canvas {
             equalize = same;
             changed = true;
         }
+        ui.label(
+            egui::RichText::new(if same { "Changes below reach every patch of it on this level." } else { "Changes below reach only this patch." })
+                .small()
+                .weak(),
+        );
         let mut v = if same { whole } else { (rec.straightness, rec.fuzziness, rec.spacing, rec.black_border, rec.casts_no_shadow) };
         use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
         let mut edited = level_ui(ui, "Edges", "How rough its borders are", &mut v.0, EDGE_NAMES, 52.0);
@@ -897,6 +911,15 @@ impl Canvas {
             pl.draw(&painter, rect, env, origin, zoom);
         }
 
+        // Area marked with the Select tool.
+        if let Some((ap, ax, ay, aw, ah)) = self.area.filter(|&(ap, ..)| ap == self.plane && !self.exporting) {
+            let _ = ap;
+            let r = Rect::from_min_max(to_screen(ax as f32, ay as f32), to_screen((ax + aw) as f32, (ay + ah) as f32));
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(255, 210, 90, 22));
+            painter.rect_stroke(r, 0.0, Stroke::new(3.0, Color32::from_black_alpha(70)), egui::StrokeKind::Middle);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::from_rgb(255, 210, 90)), egui::StrokeKind::Middle);
+        }
+
         // Outline of the picked terrain patch.
         if let Some((sp, sx, sy)) = self.selected_patch.filter(|&(sp, ..)| sp == self.plane && !self.exporting) {
             let plane = &map.planes[sp];
@@ -914,10 +937,10 @@ impl Canvas {
                 if !inside(0, 1) { lines.push([to_screen(xf, yf + 1.0), to_screen(xf + 1.0, yf + 1.0)]); }
             }
             for l in &lines {
-                painter.line_segment(*l, Stroke::new(3.5, Color32::from_black_alpha(140)));
+                painter.line_segment(*l, Stroke::new(3.0, Color32::from_black_alpha(45)));
             }
             for l in &lines {
-                painter.line_segment(*l, Stroke::new(1.5, Color32::from_rgb(110, 230, 255)));
+                painter.line_segment(*l, Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 230, 255, 95)));
             }
             if let Some(name) = plane.patch_at(sx, sy).map(|k| plane.patches[k].name.clone()).filter(|n| !n.is_empty()) {
                 let top = squares.iter().min_by_key(|&&(x, y)| (y, x)).copied().unwrap_or((sx, sy));
@@ -926,7 +949,7 @@ impl Canvas {
                     egui::Align2::LEFT_BOTTOM,
                     name,
                     egui::FontId::proportional(13.0),
-                    Color32::from_rgb(150, 235, 255),
+                    Color32::from_rgba_unmultiplied(150, 235, 255, 200),
                 );
             }
         }
@@ -1482,6 +1505,16 @@ impl Canvas {
                     }
                 }
                 s.last = p;
+                if s.area {
+                    let plane = &map.planes[pi];
+                    let (ax, ay) = (s.start.x.floor() as i32, s.start.y.floor() as i32);
+                    let (bx, by) = (p.x.floor() as i32, p.y.floor() as i32);
+                    let clamp = |v: i32, n: u32| v.clamp(0, n as i32 - 1) as u32;
+                    let (x0, x1) = (clamp(ax.min(bx), plane.width), clamp(ax.max(bx), plane.width));
+                    let (y0, y1) = (clamp(ay.min(by), plane.height), clamp(ay.max(by), plane.height));
+                    let moved = (p - s.start).length() > 0.3;
+                    self.area = moved.then_some((pi, x0, y0, x1 - x0 + 1, y1 - y0 + 1));
+                }
             }
             if down {
                 self.stroke = Some(s);
@@ -1499,7 +1532,9 @@ impl Canvas {
                         }
                     }
                 }
-                history.discard_if_unchanged(map);
+                if !s.area {
+                    history.discard_if_unchanged(map);
+                }
                 out.changed |= s.changed;
             }
         }
@@ -1518,6 +1553,7 @@ impl Canvas {
             wall_axis: None,
             icon_offset: Vec2::ZERO,
             changed: false,
+            area: false,
         };
         let assets = env.assets;
         let active_terrain = env.active_terrain;
@@ -1678,6 +1714,11 @@ impl Canvas {
                     s.icon_offset = vec2(ic.x - p.x, ic.y - p.y);
                     history.record(pi, &map.planes[pi]);
                     self.stroke = Some(s);
+                } else {
+                    // Empty spot: drag out an area (to make a room from); a click lets go of it.
+                    self.area = None;
+                    s.area = true;
+                    self.stroke = Some(s);
                 }
             }
         }
@@ -1769,6 +1810,7 @@ impl Canvas {
                     s.changed |= self.put_wall(plane, e, s.paint);
                 }
             }
+            Tool::Select if s.area => {}
             Tool::Select => {
                 if let Some(i) = self.selected_icon.filter(|&i| i < plane.icons.len()) {
                     let target = p + s.icon_offset;

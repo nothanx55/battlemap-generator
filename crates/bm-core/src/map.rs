@@ -554,6 +554,72 @@ impl Plane {
         changed
     }
 
+    /// A copy of the squares x0..x0+w, y0..y0+h: floors, heights, solid squares, the walls on
+    /// and inside the rectangle (with their heights, slopes and windows), named patches, and the
+    /// icons whose centre lies inside it. Links to icons left outside are dropped.
+    pub fn crop(&self, x0: u32, y0: u32, w: u32, h: u32) -> Plane {
+        let w = w.min(self.width.saturating_sub(x0));
+        let h = h.min(self.height.saturating_sub(y0));
+        let mut out = Plane::new(&self.name, w, h, NONE);
+        for y in 0..h {
+            for x in 0..w {
+                let (sx, sy) = (x0 + x, y0 + y);
+                let (ix, iy) = (x as i32, y as i32);
+                out.set_floor(ix, iy, self.floor_at(sx, sy));
+                out.set_elevation(ix, iy, self.elevation_at(sx, sy));
+                if self.solid_at(sx, sy) {
+                    out.set_solid(ix, iy, true);
+                }
+            }
+        }
+        let mut edge = |from: Edge, to: Edge| {
+            let t = self.wall(from);
+            if t != NONE {
+                out.set_wall(to, t);
+                out.set_wall_height(to, self.wall_height(from));
+                if let Some(win) = self.window(from) {
+                    let (x, y) = match to {
+                        Edge::V { x, y } | Edge::H { x, y } => (x, y),
+                    };
+                    out.set_window(to, Some(WallWindow { x, y, ..*win }));
+                }
+            }
+            if self.slope(from) {
+                out.set_slope(to, true);
+            }
+        };
+        for y in 0..h {
+            for x in 0..=w {
+                edge(Edge::V { x: x0 + x, y: y0 + y }, Edge::V { x, y });
+            }
+        }
+        for y in 0..=h {
+            for x in 0..w {
+                edge(Edge::H { x: x0 + x, y: y0 + y }, Edge::H { x, y });
+            }
+        }
+        let inside = |x: f32, y: f32| x >= x0 as f32 && y >= y0 as f32 && x < (x0 + w) as f32 && y < (y0 + h) as f32;
+        out.patches = self
+            .patches
+            .iter()
+            .filter(|p| p.x >= x0 && p.y >= y0 && p.x < x0 + w && p.y < y0 + h)
+            .map(|p| PatchLook { x: p.x - x0, y: p.y - y0, ..p.clone() })
+            .collect();
+        out.icons = self
+            .icons
+            .iter()
+            .filter(|ic| inside(ic.x, ic.y))
+            .map(|ic| IconInstance { x: ic.x - x0 as f32, y: ic.y - y0 as f32, ..ic.clone() })
+            .collect();
+        let kept: Vec<u32> = out.icons.iter().map(|ic| ic.id).filter(|&id| id != 0).collect();
+        for ic in &mut out.icons {
+            if ic.link.is_some_and(|l| !kept.contains(&l.to)) {
+                ic.link = None;
+            }
+        }
+        out
+    }
+
     /// The edge closest to a point (in squares), if within `max_dist` squares of it.
     pub fn nearest_edge(&self, px: f32, py: f32, max_dist: f32) -> Option<Edge> {
         let (fx, fy) = (px.round(), py.round());
@@ -849,6 +915,29 @@ fn swap(from: &mut Vec<(usize, Plane)>, to: &mut Vec<(usize, Plane)>, map: &mut 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crop_keeps_what_is_inside() {
+        let mut p = Plane::new("G", 6, 5, 0);
+        p.set_floor(2, 1, 1);
+        p.set_solid(3, 2, true);
+        p.set_elevation(2, 2, 2);
+        p.set_wall(Edge::V { x: 2, y: 1 }, 3);
+        p.set_wall_height(Edge::V { x: 2, y: 1 }, 1);
+        p.set_window(Edge::V { x: 2, y: 1 }, Some(WallWindow::on(Edge::V { x: 2, y: 1 }, WindowAlign::Middle, 0.5)));
+        p.set_wall(Edge::H { x: 3, y: 4 }, 3);
+        p.set_wall(Edge::V { x: 5, y: 1 }, 3);
+        let c = p.crop(2, 1, 3, 3);
+        assert_eq!((c.width, c.height), (3, 3));
+        assert_eq!(c.floor_at(0, 0), 1);
+        assert!(c.solid_at(1, 1));
+        assert_eq!(c.elevation_at(0, 1), 2);
+        assert_eq!(c.wall(Edge::V { x: 0, y: 0 }), 3);
+        assert_eq!(c.wall_height(Edge::V { x: 0, y: 0 }), 1);
+        assert_eq!(c.window(Edge::V { x: 0, y: 0 }).map(|w| (w.x, w.y, w.vertical)), Some((0, 0, true)));
+        assert_eq!(c.wall(Edge::H { x: 1, y: 3 }), 3);
+        assert_eq!(c.wall(Edge::V { x: 3, y: 0 }), 3);
+    }
+
     #[test]
     fn turns() {
         let id = Turn::default();
