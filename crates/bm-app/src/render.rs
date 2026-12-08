@@ -102,6 +102,8 @@ struct Block {
     swap: Vec<(TextureId, TextureId)>,
     last_frame: u64,
     base: Vec<Mesh>,
+    /// Floors reaching across a border under a blend (drawn over all plain squares).
+    ext: Vec<Mesh>,
     over: Vec<Mesh>,
     shade: Mesh,
     /// Shadow of the edge walls: the area it covers and its picture (uploaded when first drawn).
@@ -136,8 +138,8 @@ impl MapRenderer {
     /// Terrains used by the visible part of the plane (with a one-square margin).
     pub fn visible_terrains(plane: &Plane, (bx0, bx1, by0, by1): (u32, u32, u32, u32)) -> Vec<u16> {
         let mut seen = vec![false; 0];
-        // Blends reach in from a few squares around the blocks.
-        let m = FIELD_REACH + 1;
+        // Borders and corners reach in from the squares around the blocks.
+        let m = REACH;
         let (x0, y0) = ((bx0 * CHUNK).saturating_sub(m), (by0 * CHUNK).saturating_sub(m));
         let (x1, y1) = ((bx1 * CHUNK + m).min(plane.width), (by1 * CHUNK + m).min(plane.height));
         for y in y0..y1 {
@@ -236,12 +238,13 @@ impl MapRenderer {
 
     /// Floors, their borders and the shadows on them.
     pub fn draw_floors(&self, painter: &Painter, f: &Frame) {
-        for layer in 0..3 {
+        for layer in 0..4 {
             for k in &f.keys {
                 let Some(b) = self.blocks.get(k) else { continue };
                 match layer {
                     0 => b.base.iter().for_each(|m| emit(painter, m, f, &b.swap)),
-                    1 => b.over.iter().for_each(|m| emit(painter, m, f, &b.swap)),
+                    1 => b.ext.iter().for_each(|m| emit(painter, m, f, &b.swap)),
+                    2 => b.over.iter().for_each(|m| emit(painter, m, f, &b.swap)),
                     _ => emit(painter, &b.shade, f, &b.swap),
                 }
             }
@@ -313,7 +316,7 @@ fn looks_sig(used: &[u16], looks: &[Option<Look>]) -> u64 {
 fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (plane.width, plane.height, detail).hash(&mut h);
-    let m = FIELD_REACH + 1;
+    let m = REACH;
     let (x0, y0) = ((bx * CHUNK).saturating_sub(m), (by * CHUNK).saturating_sub(m));
     let (x1, y1) = (((bx + 1) * CHUNK + m).min(plane.width), ((by + 1) * CHUNK + m).min(plane.height));
     let mut row: Vec<u8> = Vec::with_capacity(((x1 - x0) * 3) as usize);
@@ -370,15 +373,6 @@ fn value_noise(seed: u32, t: f32) -> f32 {
     a + (b - a) * s
 }
 
-/// Fractal noise in about -1..1: large wobbles plus finer tears.
-fn fractal(seed: u32, t: f32) -> f32 {
-    let v = 0.5 * value_noise(seed, t * 1.7)
-        + 0.28 * value_noise(seed ^ 0x9e37_79b9, t * 4.3)
-        + 0.15 * value_noise(seed ^ 0x51ed_270b, t * 10.0)
-        + 0.07 * value_noise(seed ^ 0x2545_f491, t * 21.0);
-    (v * 1.6).clamp(-1.0, 1.0)
-}
-
 /// Value for a setting of 1..=4 (any value between): `at` holds the values at 1, 2, 3 and 4.
 fn levels(v: f32, at: [f32; 4]) -> f32 {
     let v = v.clamp(1.0, 4.0) - 1.0;
@@ -391,55 +385,26 @@ fn amplitude(straightness: f32) -> f32 {
     levels(straightness, [0.24, 0.15, 0.07, 0.0])
 }
 
-/// How far (in squares) a floor fades out across its border. Crisp (1) = a hard edge. The
-/// same for drawn borders and smooth fields, so the two meet without a jump.
+/// Width (in squares) of the soft blend across a border, for a fuzziness of 1 (Crisp, a hard
+/// edge) to 4. Measured from Floorplan Generator's own pictures: there the softest blend is
+/// about half a square across; ours goes a little further.
 fn feather(fuzziness: f32) -> f32 {
-    levels(fuzziness, [0.0, 0.3, 1.0, 2.0])
+    levels(fuzziness, [0.0, 0.22, 0.5, 0.85])
 }
 
-/// Width (in squares) of a soft blend drawn as a smooth field: each terrain fades into its
-/// neighbours by its distance to them (the way round walls), so the blend follows the real shape
-/// of the patches, with rounded corners and no steps. Only Crisp borders (no blend at all) keep
-/// the drawn, hard edge.
-fn field_width(fuzziness: f32) -> f32 {
-    let w = feather(fuzziness);
-    if w < 0.01 { 0.0 } else { w.max(0.08) }
+/// Squares around a block whose floors can change its look (borders and rounded corners).
+const REACH: u32 = 2;
+
+/// Straightness from which a floor counts as straight (tiles, planks): it keeps a clean line,
+/// and two such floors meet without any blend.
+const STRAIGHT: f32 = 3.95;
+
+fn straightness(s: &Side) -> f32 {
+    s.look.map_or(4.0, |l| l.straightness)
 }
 
-/// How far (in squares) a soft blend may reach from its patch.
-const FIELD_REACH: u32 = 3;
-
-/// Slow wander of a soft blend's width, as a share of the width.
-const FIELD_NOISE: f32 = 0.15;
-
-/// Smooth 2D noise in about -1..1 with finer detail (for ragged soft edges).
-fn fbm2(seed: u32, x: f32, y: f32) -> f32 {
-    (0.6 * noise2(seed, x, y) + 0.3 * noise2(seed ^ 0x68e3_1da4, x * 2.7 + 13.1, y * 2.7 - 7.3) + 0.15 * noise2(seed ^ 0x1b56_c4e9, x * 6.1, y * 6.1)) * 1.25
-}
-
-/// Does the border between these two floors blend as a field (see `field_width`)?
-fn field_pair(a: &Side, b: &Side) -> bool {
-    let ok = |s: &Side| s.look.is_some_and(|l| l.tex.is_some() && !l.wall);
-    a.rank != b.rank && ok(a) && ok(b) && !crisp(a) && !crisp(b) && field_width(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness)) > 0.0
-}
-
-/// Which of two floors fades out over the other: a patch with its own look, or else the softer
-/// one. None when they are alike (the blend then lies evenly across the border).
-fn blend_winner<'s>(a: &'s Side, b: &'s Side) -> Option<&'s Side> {
-    let custom = |s: &Side| s.look.is_some_and(|l| l.custom);
-    let soft = |s: &Side| s.look.map_or(1.0, |l| l.fuzziness);
-    if custom(a) != custom(b) {
-        Some(if custom(a) { a } else { b })
-    } else if (soft(a) - soft(b)).abs() > 0.01 {
-        Some(if soft(a) > soft(b) { a } else { b })
-    } else {
-        None
-    }
-}
-
-/// The floor whose blend setting applies between two floors.
-fn blend_rules<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
-    blend_winner(a, b).unwrap_or_else(|| top_of(a, b))
+fn fuzziness(s: &Side) -> f32 {
+    s.look.map_or(1.0, |l| l.fuzziness)
 }
 
 /// Brightness change per level of height (lower ground darker, higher ground brighter).
@@ -590,32 +555,55 @@ fn top_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
     }
 }
 
-/// Whose settings decide the border between two floors: a patch with its own settings, else
-/// the floor on top.
-fn rules_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
-    match (a.look.is_some_and(|l| l.custom), b.look.is_some_and(|l| l.custom)) {
-        (true, false) => a,
-        (false, true) => b,
-        _ => top_of(a, b),
+// How two floors meet, by Floorplan Generator's rules (measured from its own pictures):
+// - the straighter floor decides how rough the line is, so tiles keep their clean edges next to
+//   ragged grass, and two ragged floors tear into each other;
+// - the softer floor decides how wide the blend is, but a Crisp floor stays sharp against
+//   everything, and two straight floors always meet in a clean line;
+// - the rougher floor spills over the straighter one: next to a straight floor the whole
+//   blend lies on the straight floor's side, between two alike it lies evenly across the line.
+// Only the two floors at a border count, so a blend never reaches past its neighbour.
+
+/// The floor that spills over the other at their border (it is drawn over it, fading out):
+/// the rougher one, or with equal settings the one later in the drawing order.
+fn over_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
+    if a.look.is_some() != b.look.is_some() {
+        return top_of(a, b);
+    }
+    let (sa, sb) = (straightness(a), straightness(b));
+    if (sa - sb).abs() > 0.01 {
+        if sa < sb { a } else { b }
+    } else {
+        top_of(a, b)
     }
 }
 
-/// Roughness of a border between two floors: the floor on top decides.
+/// Roughness of a border between two floors: the straighter one decides.
 fn border_amp(a: &Side, b: &Side) -> f32 {
-    amplitude(rules_of(a, b).look.map_or(4.0, |l| l.straightness))
+    amplitude(straightness(a).max(straightness(b)))
 }
 
-/// How far apart the bumps of a rough border are: the floor on top decides.
+/// How far apart the bumps of a rough border are: the rougher floor's setting.
 fn border_spacing(a: &Side, b: &Side) -> f32 {
-    rules_of(a, b).look.map_or(1.0, |l| l.spacing).clamp(0.3, 4.0)
+    over_of(a, b).look.map_or(1.0, |l| l.spacing).clamp(0.3, 4.0)
 }
 
-/// Width of the soft blend across a border: the floor on top decides.
+/// Width of the soft blend across a border: the softer floor decides, but Crisp floors and two
+/// straight floors keep a sharp line.
 fn border_feather(a: &Side, b: &Side) -> f32 {
-    if crisp(a) || crisp(b) {
+    if crisp(a) || crisp(b) || (straightness(a) >= STRAIGHT && straightness(b) >= STRAIGHT) {
         return 0.0;
     }
-    feather(blend_rules(a, b).look.map_or(1.0, |l| l.fuzziness))
+    feather(fuzziness(a).max(fuzziness(b)))
+}
+
+/// How much of the blend lies on the spilling floor's own side of the line: half between
+/// floors that are alike, none when the other one is straight.
+fn border_inset(a: &Side, b: &Side) -> f32 {
+    let over = over_of(a, b);
+    let under = if std::ptr::eq(over, a) { b } else { a };
+    let gap = straightness(under) - straightness(over);
+    0.5 * (1.0 - smooth((straightness(under) - 3.0).max(0.0)) * smooth(gap / 1.5))
 }
 
 /// A floor set to Crisp keeps a sharp edge against every neighbour, however soft that one is.
@@ -655,14 +643,269 @@ fn world_uv(look: &Look, p: Pos2) -> Pos2 {
     pos2(q.x / look.repeat.0, q.y / look.repeat.1)
 }
 
-/// Adds a band between two curves offset from a line: point i is `base[i] + n * d0[i]` to
-/// `base[i] + n * d1[i]`, with colours c0 / c1 at each side.
+fn flat_uv(_: Pos2) -> Pos2 {
+    WHITE_UV
+}
+
+// ---------------------------------------------------------------------------------------------
+// Torn borders.
+
+/// Smooth value noise in about -1..1, one layer.
+fn vnoise2(seed: u32, x: f32, y: f32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (fx, fy) = (x - ix, y - iy);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let v = |dx: i32, dy: i32| rnd(seed ^ hash32((ix as i32 + dx) as u32).wrapping_mul(31), iy as i32 + dy);
+    let top = v(0, 0) + (v(1, 0) - v(0, 0)) * sx;
+    let bottom = v(0, 1) + (v(1, 1) - v(0, 1)) * sx;
+    top + (bottom - top) * sy
+}
+
+/// Fractal noise in about -1..1: rounded bumps with smaller bumps on them.
+fn tear_noise(seed: u32, x: f32, y: f32) -> f32 {
+    let mut v = 0.0;
+    let mut a = 0.62;
+    let mut f = 1.0;
+    for k in 0..3u32 {
+        v += a * vnoise2(seed ^ k.wrapping_mul(0x9e37_79b9), x * f + k as f32 * 7.31, y * f - k as f32 * 3.17);
+        a *= 0.5;
+        f *= 2.17;
+    }
+    (v * 1.35).clamp(-1.0, 1.0)
+}
+
+/// How rough borders are drawn: every point near a border is moved by a smooth random offset,
+/// the same for the floors on both sides, so neighbouring squares stay fitted together and
+/// corners tear as naturally as straight stretches (Floorplan Generator tears its borders the
+/// same way). How far points move (the roughness) and how fine the tears are (the spacing) are
+/// set at each border, and run smoothly into each other where borders meet.
+struct Warp {
+    /// Lattice of points every half square: (ox, oy) is the first one, in half squares.
+    ox: i32,
+    oy: i32,
+    w: i32,
+    h: i32,
+    amp: Vec<f32>,
+    spacing: Vec<f32>,
+    /// Middles of the edges that are borders (other edges only follow their corners).
+    border: Vec<bool>,
+}
+
+impl Warp {
+    /// For the squares `x0..x1` x `y0..y1` (plus a square around them).
+    fn new(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail) -> Self {
+        let (rx0, ry0) = (x0.saturating_sub(1) as i32, y0.saturating_sub(1) as i32);
+        let (rx1, ry1) = ((x1 + 1).min(plane.width) as i32, (y1 + 1).min(plane.height) as i32);
+        let (ox, oy) = (rx0 * 2, ry0 * 2);
+        let (w, h) = ((rx1 - rx0) * 2 + 1, (ry1 - ry0) * 2 + 1);
+        let n = (w * h) as usize;
+        let mut amp = vec![0.0f32; n];
+        let mut spacing = vec![1.0f32; n];
+        // Middles of the edges that are borders: their own roughness. Walls and the map's edge
+        // keep floors straight.
+        let mut border = vec![false; n];
+        let mut wall = vec![false; n];
+        let idx = |i: i32, j: i32| ((j - oy) * w + (i - ox)) as usize;
+        for y in ry0..=ry1 {
+            for x in rx0..=rx1 {
+                for vertical in [true, false] {
+                    let (i, j) = if vertical { (2 * x, 2 * y + 1) } else { (2 * x + 1, 2 * y) };
+                    if i - ox >= w || j - oy >= h {
+                        continue;
+                    }
+                    let k = idx(i, j);
+                    let (ux, uy) = (x as u32, y as u32);
+                    let at_edge = if vertical { x == 0 || ux >= plane.width || uy >= plane.height } else { y == 0 || uy >= plane.height || ux >= plane.width };
+                    if at_edge {
+                        border[k] = true;
+                        wall[k] = true;
+                        continue;
+                    }
+                    let edge = if vertical { Edge::V { x: ux, y: uy } } else { Edge::H { x: ux, y: uy } };
+                    let a = if vertical { Side::of(plane, looks, ux - 1, uy) } else { Side::of(plane, looks, ux, uy - 1) };
+                    let b = Side::of(plane, looks, ux, uy);
+                    if plane.wall(edge) != NONE {
+                        border[k] = true;
+                        wall[k] = true;
+                    } else if differs(&a, &b) {
+                        border[k] = true;
+                        amp[k] = if detail == Detail::Low { 0.0 } else { border_amp(&a, &b) };
+                        spacing[k] = border_spacing(&a, &b);
+                    }
+                }
+            }
+        }
+        // Grid points: the smoothest of the borders meeting there, so a rough border runs out
+        // into a straight one.
+        for y in ry0..=ry1 {
+            for x in rx0..=rx1 {
+                let (i, j) = (2 * x, 2 * y);
+                let mut a = f32::MAX;
+                let (mut s, mut c) = (0.0, 0);
+                for (di, dj) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                    let (ni, nj) = (i + di, j + dj);
+                    if ni < ox || nj < oy || ni - ox >= w || nj - oy >= h {
+                        continue;
+                    }
+                    let k = idx(ni, nj);
+                    if border[k] {
+                        a = a.min(if wall[k] { 0.0 } else { amp[k] });
+                        s += spacing[k];
+                        c += 1;
+                    }
+                }
+                let k = idx(i, j);
+                if x == 0 || y == 0 || x as u32 >= plane.width || y as u32 >= plane.height {
+                    a = 0.0;
+                }
+                if a < f32::MAX {
+                    amp[k] = a;
+                }
+                if c > 0 {
+                    spacing[k] = s / c as f32;
+                }
+            }
+        }
+        Warp { ox, oy, w, h, amp, spacing, border }
+    }
+
+    fn lerp_at(&self, v: &[f32], p: Pos2) -> f32 {
+        let fx = (p.x * 2.0 - self.ox as f32).clamp(0.0, (self.w - 1) as f32);
+        let fy = (p.y * 2.0 - self.oy as f32).clamp(0.0, (self.h - 1) as f32);
+        let (i, j) = ((fx.floor() as i32).min(self.w - 2).max(0), (fy.floor() as i32).min(self.h - 2).max(0));
+        let (tx, ty) = (fx - i as f32, fy - j as f32);
+        let at = |di: i32, dj: i32| {
+            let (a, b) = ((i + di).min(self.w - 1), (j + dj).min(self.h - 1));
+            v[(b * self.w + a) as usize]
+        };
+        let top = at(0, 0) * (1.0 - tx) + at(1, 0) * tx;
+        let bottom = at(0, 1) * (1.0 - tx) + at(1, 1) * tx;
+        top * (1.0 - ty) + bottom * ty
+    }
+
+    /// Roughness at a point (0 = the floors meet in a straight line there).
+    fn amp_at(&self, p: Pos2) -> f32 {
+        self.lerp_at(&self.amp, p)
+    }
+
+    /// Where a point of the grid lines is drawn (points elsewhere stay put). Borders tear; an
+    /// edge between two squares of the same floor runs straight between its (moved) corners,
+    /// so it never crosses a border nearby.
+    fn at(&self, p: Pos2) -> Pos2 {
+        let (on_v, on_h) = (p.x == p.x.round(), p.y == p.y.round());
+        if on_v == on_h {
+            return if on_v { self.torn(p) } else { p };
+        }
+        let (v0, t) = if on_v { (pos2(p.x, p.y.floor()), p.y - p.y.floor()) } else { (pos2(p.x.floor(), p.y), p.x - p.x.floor()) };
+        let v1 = if on_v { v0 + vec2(0.0, 1.0) } else { v0 + vec2(1.0, 0.0) };
+        let mid = (v0 + (v1 - v0) * 0.5) * 2.0;
+        let (i, j) = (mid.x.round() as i32 - self.ox, mid.y.round() as i32 - self.oy);
+        if i >= 0 && j >= 0 && i < self.w && j < self.h && self.border[(j * self.w + i) as usize] {
+            return self.torn(p);
+        }
+        let (d0, d1) = (self.torn(v0) - v0, self.torn(v1) - v1);
+        p + d0 + (d1 - d0) * t
+    }
+
+    /// A point of a border moved by the tearing. The sideways shift changes quickly going up
+    /// or down and only slowly going across (and the other way round for the shift up and
+    /// down), so vertical borders tear finely, horizontal ones too, and no border ever folds
+    /// over itself; corners move with both and tear as well.
+    fn torn(&self, p: Pos2) -> Pos2 {
+        let a = self.amp_at(p);
+        if a <= 0.0 {
+            return p;
+        }
+        let f = 2.4 / self.lerp_at(&self.spacing, p).clamp(0.3, 4.0);
+        const SLOW: f32 = 0.15;
+        let dx = tear_noise(0x2f6b_1d93, p.x * f * SLOW, p.y * f);
+        let dy = tear_noise(0x85eb_ca6b, p.x * f, p.y * f * SLOW);
+        p + vec2(dx, dy) * a
+    }
+
+    /// Is the square at (x, y) drawn as a plain square (no rough edge anywhere around it)?
+    fn plain(&self, x: u32, y: u32) -> bool {
+        let (i, j) = (2 * x as i32, 2 * y as i32);
+        (0..=2).all(|dj| {
+            (0..=2).all(|di| {
+                if di == 1 && dj == 1 {
+                    return true;
+                }
+                let (a, b) = (i + di - self.ox, j + dj - self.oy);
+                a < 0 || b < 0 || a >= self.w || b >= self.h || self.amp[(b * self.w + a) as usize] <= 0.0
+            })
+        })
+    }
+}
+
+/// Cuts a simple polygon into triangles (ear clipping), adding their corners (as `start` +
+/// index into `pts`) to `out`. Works for any shape a torn square takes, however jagged.
+fn triangulate(pts: &[Pos2], start: u32, out: &mut Vec<u32>) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let cross = |a: Pos2, b: Pos2, c: Pos2| (b - a).x * (c - a).y - (b - a).y * (c - a).x;
+    let area: f32 = (0..n).map(|i| { let (a, b) = (pts[i], pts[(i + 1) % n]); a.x * b.y - b.x * a.y }).sum();
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    let inside = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| cross(a, b, p) * sign >= 0.0 && cross(b, c, p) * sign >= 0.0 && cross(c, a, p) * sign >= 0.0;
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut i = 0;
+    let mut since = 0;
+    while idx.len() > 3 {
+        let m = idx.len();
+        let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i % m], idx[(i + 1) % m]);
+        let (a, b, c) = (pts[ia], pts[ib], pts[ic]);
+        let turn = cross(a, b, c) * sign;
+        if turn.abs() < 1e-9 {
+            // A point on a straight stretch: no triangle needed.
+            idx.remove(i % m);
+            since = 0;
+            continue;
+        }
+        let ear = turn > 0.0 && !idx.iter().any(|&j| j != ia && j != ib && j != ic && pts[j] != a && pts[j] != b && pts[j] != c && inside(pts[j], a, b, c));
+        if ear || since > m {
+            // (A polygon that crosses itself has no ear left: cut anyway rather than stop.)
+            out.extend_from_slice(&[start + ia as u32, start + ib as u32, start + ic as u32]);
+            idx.remove(i % m);
+            since = 0;
+        } else {
+            i = (i + 1) % m;
+            since += 1;
+        }
+        if i >= idx.len() {
+            i = 0;
+        }
+    }
+    out.extend_from_slice(&[start + idx[0] as u32, start + idx[1] as u32, start + idx[2] as u32]);
+}
+
+/// A point on a grid line, the same however it is reached (so neighbours share their edges
+/// exactly): `k` of `segs` steps along the edge starting at (x, y).
+fn edge_point(vertical: bool, x: u32, y: u32, k: usize, segs: usize) -> Pos2 {
+    let t = k as f32 / segs as f32;
+    if vertical { pos2(x as f32, y as f32 + t) } else { pos2(x as f32 + t, y as f32) }
+}
+
+/// The outline of square (x, y), clockwise from its top left corner, `segs` points per side.
+fn square_outline(x: u32, y: u32, segs: usize) -> Vec<Pos2> {
+    let mut v = Vec::with_capacity(segs * 4);
+    v.extend((0..segs).map(|k| edge_point(false, x, y, k, segs)));
+    v.extend((0..segs).map(|k| edge_point(true, x + 1, y, k, segs)));
+    v.extend((0..segs).map(|k| edge_point(false, x, y + 1, segs - k, segs)));
+    v.extend((0..segs).map(|k| edge_point(true, x, y, segs - k, segs)));
+    v
+}
+
+/// Adds a band between two curves offset from a line, with every point moved by the warp:
+/// point i is `base[i] + n * d0[i]` to `base[i] + n * d1[i]`, with colours c0 / c1 at each side.
 #[allow(clippy::too_many_arguments)]
-fn band(m: &mut Mesh, base: &[Pos2], n: Vec2, d0: &[f32], d1: &[f32], c0: &[Color32], c1: &[Color32], uv: &dyn Fn(Pos2) -> Pos2) {
+fn warped_band(m: &mut Mesh, warp: &Warp, base: &[Pos2], n: Vec2, d0: &[f32], d1: &[f32], c0: &[Color32], c1: &[Color32], uv: &dyn Fn(Pos2) -> Pos2) {
     let start = m.vertices.len() as u32;
     for i in 0..base.len() {
-        let p0 = base[i] + n * d0[i];
-        let p1 = base[i] + n * d1[i];
+        // Offsets from where the line is drawn, so the band follows its tears without folding.
+        let b = warp.at(base[i]);
+        let (p0, p1) = (b + n * d0[i], b + n * d1[i]);
         m.vertices.push(Vertex { pos: p0, uv: uv(p0), color: c0[i] });
         m.vertices.push(Vertex { pos: p1, uv: uv(p1), color: c1[i] });
     }
@@ -672,55 +915,53 @@ fn band(m: &mut Mesh, base: &[Pos2], n: Vec2, d0: &[f32], d1: &[f32], c0: &[Colo
     }
 }
 
-fn flat_uv(_: Pos2) -> Pos2 {
-    WHITE_UV
+/// A quarter ring round grid point `p`, in the quarter `dir` points into, from radius r0 to r1
+/// (colours c0 to c1), with every point moved by the warp.
+#[allow(clippy::too_many_arguments)]
+fn warped_fan(m: &mut Mesh, warp: &Warp, p: Pos2, dir: Vec2, r0: f32, r1: f32, c0: Color32, c1: Color32, uv: &dyn Fn(Pos2) -> Pos2) {
+    const ARC: usize = 8;
+    let start = m.vertices.len() as u32;
+    for k in 0..=ARC {
+        let a = std::f32::consts::FRAC_PI_2 * k as f32 / ARC as f32;
+        let d = vec2(a.cos() * dir.x, a.sin() * dir.y);
+        let c = warp.at(p);
+        let (q0, q1) = (c + d * r0, c + d * r1);
+        m.vertices.push(Vertex { pos: q0, uv: uv(q0), color: c0 });
+        m.vertices.push(Vertex { pos: q1, uv: uv(q1), color: c1 });
+    }
+    for k in 0..ARC as u32 {
+        let a = start + k * 2;
+        m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+    }
 }
 
-/// A rounded corner: at a grid point where one square differs from the other three, that
-/// square's corner is cut off by a curve (a fillet) and given to the other three.
-struct Corner {
-    /// Grid point.
-    p: Pos2,
-    /// Direction from the point into the cut square (each -1 or 1).
-    dir: Vec2,
-    cut: Side,
-    rest: Side,
-    radius: f32,
+/// Steps across a soft blend, so the fade follows a smooth curve.
+const BLEND_STEPS: usize = 8;
+
+/// How much of the spilling floor shows at fraction t (0..1) across a blend (mottled in the
+/// middle, so it blends like paint rather than a gradient) at point p.
+fn top_share(t: f32, p: Pos2) -> f32 {
+    let mottle = 0.15 * noise2(0x6c8e_9cf5, p.x * 2.2 + t * 2.7, p.y * 2.2 - t * 1.9) * (std::f32::consts::PI * t).sin();
+    (1.0 - smooth(t) + mottle).clamp(0.0, 1.0)
 }
 
-fn corner_at(plane: &Plane, looks: &[Option<Look>], x: u32, y: u32, detail: Detail) -> Option<Corner> {
-    if detail == Detail::Low || x == 0 || y == 0 || x >= plane.width || y >= plane.height {
-        return None;
-    }
-    // Floors stay straight along edge walls.
-    if [Edge::V { x, y: y - 1 }, Edge::V { x, y }, Edge::H { x: x - 1, y }, Edge::H { x, y }].iter().any(|&e| plane.wall(e) != NONE) {
-        return None;
-    }
-    let cells = [(x - 1, y - 1, -1.0, -1.0), (x, y - 1, 1.0, -1.0), (x - 1, y, -1.0, 1.0), (x, y, 1.0, 1.0)];
-    let sides: Vec<Side> = cells.iter().map(|&(cx, cy, _, _)| Side::of(plane, looks, cx, cy)).collect();
-    for i in 0..4 {
-        let others: Vec<&Side> = (0..4).filter(|&j| j != i).map(|j| &sides[j]).collect();
-        let same = others.iter().all(|o| !differs(o, others[0]));
-        if same && differs(&sides[i], others[0]) {
-            let amp = border_amp(&sides[i], others[0]);
-            // Straight borders keep sharp corners, unless they blend softly: then the corner
-            // is rounded off a little, as a blur would.
-            // (Only outer corners of the floor on top: inner ones blend well by themselves.)
-            let outer = std::ptr::eq(top_of(&sides[i], others[0]), &sides[i]);
-            let radius = if amp > 0.0 { 0.14 + amp * 1.3 } else if outer { border_feather(&sides[i], others[0]) * 0.35 } else { 0.0 };
-            if radius == 0.0 {
-                return None;
-            }
-            return Some(Corner {
-                p: pos2(x as f32, y as f32),
-                dir: vec2(cells[i].2, cells[i].3),
-                cut: sides[i],
-                rest: *others[0],
-                radius,
-            });
-        }
-    }
-    None
+fn white(a: f32) -> Color32 {
+    Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+/// The fractions across a blend where its steps lie: the line itself (at fraction `line`) is
+/// always one of them. The first list runs over the lower floor's side, the second beyond.
+fn blend_steps(line: f32) -> (Vec<f32>, Vec<f32>) {
+    let n_in = if line < 1e-3 { 0 } else { ((BLEND_STEPS as f32 * line).round() as usize).max(2) };
+    let n_out = ((BLEND_STEPS as f32 * (1.0 - line)).round() as usize).max(2);
+    let inside = if n_in == 0 { vec![] } else { (0..=n_in).map(|j| line * j as f32 / n_in as f32).collect() };
+    let beyond = (0..=n_out).map(|j| line + (1.0 - line) * j as f32 / n_out as f32).collect();
+    (inside, beyond)
+}
+
+/// Width of a blend at point p: it varies a little along a border, so it looks natural.
+fn blend_width(fw: f32, p: Pos2) -> f32 {
+    fw * (1.0 + 0.35 * noise2(0x51ed_270b, p.x * 1.3, p.y * 1.3))
 }
 
 fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: Detail) -> Block {
@@ -729,11 +970,16 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     let mut used = vec![false; 0];
     let mut base = Layers::default();
     let mut flat = Mesh::default();
+    // The other floor reaching into the spilling floor's side of a blend: drawn after all
+    // plain squares, before the blends.
+    let mut ext = Layers::default();
     let mut over = Layers::default();
     let mut shade = Mesh::default();
     let mut lift = Layers::default();
+    let warp = Warp::new(plane, looks, (x0, x1, y0, y1), detail);
+    let segs = detail.segments();
 
-    // Plain squares.
+    // The squares, with their rough edges.
     for y in y0..y1 {
         for x in x0..x1 {
             let s = Side::of(plane, looks, x, y);
@@ -741,19 +987,29 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 continue;
             }
             mark(&mut used, s.t);
+            let plain = warp.plain(x, y);
             let r = Rect::from_min_size(pos2(x as f32, y as f32), vec2(1.0, 1.0));
-            match s.look {
-                Some(l @ Look { tex: Some(tex), .. }) => {
-                    // Each corner gets its own picture position, so turned pictures work too.
-                    let m = base.mesh(s.key(), tex);
+            let fan = |m: &mut Mesh, uv: &dyn Fn(Pos2) -> Pos2, color: Color32| {
+                if plain {
                     let i = m.vertices.len() as u32;
                     for p in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
-                        m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::WHITE });
+                        m.vertices.push(Vertex { pos: p, uv: uv(p), color });
                     }
                     m.indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
+                } else {
+                    // The moved outline, cut into triangles.
+                    let ring: Vec<Pos2> = square_outline(x, y, segs).iter().map(|p| warp.at(*p)).collect();
+                    let start = m.vertices.len() as u32;
+                    for q in &ring {
+                        m.vertices.push(Vertex { pos: *q, uv: uv(*q), color });
+                    }
+                    triangulate(&ring, start, &mut m.indices);
                 }
-                Some(l) => flat.add_colored_rect(r, l.placeholder),
-                None => flat.add_colored_rect(r, Color32::from_rgb(110, 40, 60)),
+            };
+            match s.look {
+                Some(l @ Look { tex: Some(tex), .. }) => fan(base.mesh(s.key(), tex), &|p| world_uv(&l, p), Color32::WHITE),
+                Some(l) => fan(&mut flat, &flat_uv, l.placeholder),
+                None => fan(&mut flat, &flat_uv, Color32::from_rgb(110, 40, 60)),
             }
             height_tint(plane, x, y, &mut shade, tint_of, &|_| WHITE_UV);
             if let Some(l @ Look { tex: Some(tex), .. }) = s.look {
@@ -765,7 +1021,6 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     }
 
     // Borders. A block owns the borders on the top and left side of each of its squares.
-    let segs = detail.segments();
     for vertical in [true, false] {
         for y in y0..y1 {
             for x in x0..x1 {
@@ -780,219 +1035,122 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 if !differs(&a, &b) {
                     continue;
                 }
-                // Floors stay straight along edge walls.
-                let walled = |x: u32, y: u32| plane.wall(if vertical { Edge::V { x, y } } else { Edge::H { x, y } }) != NONE;
-                let amp = if detail == Detail::Low || walled(x, y) { 0.0 } else { border_amp(&a, &b) };
-                let spacing = border_spacing(&a, &b);
-                // Neighbouring stretches of the same line, to decide whether the edge
-                // continues (keep the wobble) or ends (fade it out).
-                let continues = |dt: i32| -> bool {
-                    let (nx, ny, mx, my) = if vertical {
-                        let ny = y as i32 + dt;
-                        if ny < 0 || ny >= plane.height as i32 {
-                            return false;
-                        }
-                        (ax, ny as u32, x, ny as u32)
-                    } else {
-                        let nx = x as i32 + dt;
-                        if nx < 0 || nx >= plane.width as i32 {
-                            return false;
-                        }
-                        (nx as u32, ay, nx as u32, y)
-                    };
-                    let (na, nb) = (Side::of(plane, looks, nx, ny), Side::of(plane, looks, mx, my));
-                    let namp = if walled(mx, my) { 0.0 } else { border_amp(&na, &nb) };
-                    differs(&na, &nb) && (namp - amp).abs() < 1e-4 && (border_spacing(&na, &nb) - spacing).abs() < 1e-4
-                };
-                let (keep_start, keep_end) = (continues(-1), continues(1));
-                // Rounded corners take over the last bit of the edge.
-                let (end_x, end_y) = if vertical { (x, y + 1) } else { (x + 1, y) };
-                let trim_s = if detail != Detail::Low { corner_at(plane, looks, x, y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
-                let trim_e = if detail != Detail::Low { corner_at(plane, looks, end_x, end_y, detail).map_or(0.0, |c| c.radius) } else { 0.0 };
-                let (line, t0) = if vertical { (x, y) } else { (y, x) };
-                let (ta, tb) = (t0 as f32 + trim_s, t0 as f32 + 1.0 - trim_e);
-                let seed = hash32(line.wrapping_mul(2).wrapping_add(vertical as u32) ^ 0xa5a5_1234);
+                let edge = if vertical { Edge::V { x, y } } else { Edge::H { x, y } };
+                // Walls separate floors: no blending underneath (or through) them.
+                let walled = plane.wall(edge) != NONE;
                 let n = if vertical { vec2(1.0, 0.0) } else { vec2(0.0, 1.0) };
-                let pts: Vec<Pos2> = (0..=segs)
-                    .map(|i| {
-                        let t = ta + (tb - ta) * i as f32 / segs as f32;
-                        if vertical { pos2(x as f32, t) } else { pos2(t, y as f32) }
-                    })
-                    .collect();
-                let o: Vec<f32> = (0..=segs)
-                    .map(|i| {
-                        if amp == 0.0 {
-                            return 0.0;
-                        }
-                        let t = ta + (tb - ta) * i as f32 / segs as f32;
-                        let ts = if keep_start { 1.0 } else { smooth((t - ta) / 0.4) };
-                        let te = if keep_end { 1.0 } else { smooth((tb - t) / 0.4) };
-                        amp * fractal(seed, t / spacing) * ts.min(te)
-                    })
-                    .collect();
-                let zero = vec![0.0; o.len()];
+                let pts: Vec<Pos2> = (0..=segs).map(|k| edge_point(vertical, x, y, k, segs)).collect();
+                let len = pts.len();
 
-                // The floor on top owns the edge: the floor below reaches across the line only
-                // where the top's rough edge lies on the top's side, then the top floor is drawn
-                // up to its edge and fades out softly across it.
-                if a.rank != b.rank && detail != Detail::Low && !(field_pair(&a, &b) && !walled(x, y)) {
-                    let top = top_of(&a, &b);
+                // Soft blend: the spilling floor fades out across the line, over the other
+                // floor, which first reaches a little way into the spilling floor's side.
+                let fw = if walled || detail == Detail::Low || a.rank == b.rank { 0.0 } else { border_feather(&a, &b) };
+                if fw > 0.0 {
+                    let top = over_of(&a, &b);
                     let (low, st) = if std::ptr::eq(top, &a) { (&b, 1.0f32) } else { (&a, -1.0f32) };
-                    // Walls separate floors: no blending underneath (or through) them.
-                    let fw = if walled(x, y) { 0.0 } else { border_feather(&a, &b) };
-                    let fseed = seed ^ 0x6c8e_9cf5;
-                    // Distance of the edge from the line, towards the floor below; the blend width,
-                    // varying a little along the edge so the blend looks natural.
-                    let d: Vec<f32> = o.iter().map(|v| v * st).collect();
-                    let bw: Vec<f32> = (0..=segs)
-                        .map(|i| {
-                            let t = ta + (tb - ta) * i as f32 / segs as f32;
-                            fw * (1.0 + 0.45 * fractal(fseed, t * 1.3))
-                        })
-                        .collect();
-                    // Narrow drawn blends lie evenly across the edge (fading out from it would
-                    // leave the corners bare); wide ones are smooth fields, see `blend_fields`.
-                    let h: Vec<f32> = bw.iter().map(|w| w * 0.5).collect();
-                    let solid = vec![Color32::WHITE; o.len()];
+                    let inset = border_inset(&a, &b);
+                    let bw: Vec<f32> = pts.iter().map(|p| blend_width(fw, *p)).collect();
+                    let (inside, beyond) = blend_steps(inset);
+                    // Offsets (towards b) and shares of the spilling floor at fraction t.
+                    let off = |t: f32| -> Vec<f32> { bw.iter().map(|w| w * (t - inset) * st).collect() };
+                    let share = |t: f32, f: &dyn Fn(f32) -> f32| -> Vec<Color32> { pts.iter().map(|p| white(f(top_share(t, *p)))).collect() };
+                    // On the spilling floor's side, the other floor fades in towards the line...
                     if let Some(l @ Look { tex: Some(tex), .. }) = low.look {
-                        let reach: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).min(0.0) * st).collect();
-                        band(over.mesh(low.key(), tex), &pts, n, &zero, &reach, &solid, &solid, &|p| world_uv(&l, p));
+                        let m = ext.mesh(low.key(), tex);
+                        for w in inside.windows(2) {
+                            warped_band(m, &warp, &pts, n, &off(w[0]), &off(w[1]), &share(w[0], &|a| 1.0 - a), &share(w[1], &|a| 1.0 - a), &|p| world_uv(&l, p));
+                        }
                     }
+                    // ...and beyond it, the spilling floor fades out over the other floor.
                     if let Some(l @ Look { tex: Some(tex), .. }) = top.look {
-                        let uv = |p: Pos2| world_uv(&l, p);
                         let m = over.mesh(top.key(), tex);
-                        let inner: Vec<f32> = d.iter().zip(&h).map(|(d, h)| (d - h).max(0.0) * st).collect();
-                        band(m, &pts, n, &zero, &inner, &solid, &solid, &uv);
-                        if fw > 0.0 {
-                            // Several steps so the fade follows a smooth curve, with a mottled
-                            // look in the middle so it blends like paint rather than a gradient.
-                            const STEPS: usize = 8;
-                            let at = |k: usize| -> Vec<f32> { d.iter().zip(&h).zip(&bw).map(|((d, h), w)| (d - h + w * k as f32 / STEPS as f32) * st).collect() };
-                            let alpha = |k: usize| -> Vec<Color32> {
-                                let s = k as f32 / STEPS as f32;
-                                (0..=segs)
-                                    .map(|i| {
-                                        let t = ta + (tb - ta) * i as f32 / segs as f32;
-                                        let mottle = 0.35 * fractal(fseed ^ (k as u32).wrapping_mul(0x9e37_79b9), t * 2.2) * (std::f32::consts::PI * s).sin();
-                                        Color32::from_white_alpha(((1.0 - smooth(s) + mottle).clamp(0.0, 1.0) * 255.0) as u8)
-                                    })
-                                    .collect()
-                            };
-                            for k in 0..STEPS {
-                                band(m, &pts, n, &at(k), &at(k + 1), &alpha(k), &alpha(k + 1), &uv);
-                            }
+                        for w in beyond.windows(2) {
+                            warped_band(m, &warp, &pts, n, &off(w[0]), &off(w[1]), &share(w[0], &|a| a), &share(w[1], &|a| a), &|p| world_uv(&l, p));
                         }
                     }
                 }
 
-                // Shadow from the higher side onto the lower side, starting at the rough edge
-                // (none where the ground slopes).
-                let sloped = plane.slope(if vertical { Edge::V { x, y } } else { Edge::H { x, y } });
-                if a.height != b.height && !sloped {
+                // Shadow from the higher side onto the lower side (none where the ground slopes).
+                if a.height != b.height && !plane.slope(edge) {
                     let (high, sign) = if a.height > b.height { (&a, 1.0f32) } else { (&b, -1.0f32) };
                     if !high.look.is_some_and(|l| l.casts_no_shadow) {
                         let prof = cliff_profile(a.height - b.height);
                         for w in prof.windows(2) {
-                            let d0: Vec<f32> = o.iter().map(|v| v + sign * w[0].0).collect();
-                            let d1: Vec<f32> = o.iter().map(|v| v + sign * w[1].0).collect();
-                            band(&mut shade, &pts, n, &d0, &d1, &vec![w[0].1; o.len()], &vec![w[1].1; o.len()], &flat_uv);
+                            warped_band(&mut shade, &warp, &pts, n, &vec![sign * w[0].0; len], &vec![sign * w[1].0; len], &vec![w[0].1; len], &vec![w[1].1; len], &flat_uv);
                         }
                     }
                 }
 
                 // Optional dark outline (terrain setting "black border").
                 if a.rank != b.rank && (a.look.is_some_and(|l| l.black_border) || b.look.is_some_and(|l| l.black_border)) {
-                    let w0: Vec<f32> = o.iter().map(|v| v - 0.025).collect();
-                    let w1: Vec<f32> = o.iter().map(|v| v + 0.025).collect();
-                    let c = vec![Color32::from_black_alpha(200); o.len()];
-                    band(&mut shade, &pts, n, &w0, &w1, &c, &c, &flat_uv);
+                    let c = vec![Color32::from_black_alpha(200); len];
+                    warped_band(&mut shade, &warp, &pts, n, &vec![-0.025; len], &vec![0.025; len], &c, &c, &flat_uv);
                 }
             }
         }
     }
 
-    // Rounded corners.
-    let arc_segs = (segs / 2).max(4);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let Some(c) = corner_at(plane, looks, x, y, detail) else { continue };
-            let r = c.radius;
-            let centre = c.p + c.dir * r;
-            // From the centre, the curve faces the grid point: angles between -dir.x and -dir.y.
-            let a0 = (0.0f32).atan2(-c.dir.x);
-            let mut a1 = (-c.dir.y).atan2(0.0);
-            if (a1 - a0).abs() > std::f32::consts::PI {
-                a1 += if a1 < a0 { std::f32::consts::TAU } else { -std::f32::consts::TAU };
-            }
-            let amp = border_amp(&c.cut, &c.rest);
-            let spacing = border_spacing(&c.cut, &c.rest);
-            let seed = hash32(x.wrapping_mul(7919) ^ y.wrapping_mul(104_729) ^ 0x51ed);
-            let dirs: Vec<Vec2> = (0..=arc_segs).map(|k| {
-                let a = a0 + (a1 - a0) * k as f32 / arc_segs as f32;
-                vec2(a.cos(), a.sin())
-            }).collect();
-            let rho: Vec<f32> = (0..=arc_segs).map(|k| {
-                let s = k as f32 / arc_segs as f32;
-                r + amp * 0.6 * fractal(seed, s * 2.5 / spacing) * (std::f32::consts::PI * s).sin()
-            }).collect();
-            let arc: Vec<Pos2> = (0..=arc_segs).map(|k| centre + dirs[k] * rho[k]).collect();
-            mark(&mut used, c.cut.t);
-            mark(&mut used, c.rest.t);
-            // The rest's terrain fills the cut-off corner, fading softly into the cut square.
-            if c.cut.rank != c.rest.rank && !field_pair(&c.cut, &c.rest) {
-                if let Some(l @ Look { tex: Some(tex), .. }) = c.rest.look {
-                    let fw = border_feather(&c.cut, &c.rest);
-                    let m = over.mesh(c.rest.key(), tex);
-                    let start = m.vertices.len() as u32;
-                    m.vertices.push(Vertex { pos: c.p, uv: world_uv(&l, c.p), color: Color32::WHITE });
-                    for p in &arc {
-                        m.vertices.push(Vertex { pos: *p, uv: world_uv(&l, *p), color: Color32::WHITE });
-                    }
-                    for k in 0..arc_segs as u32 {
-                        m.indices.extend_from_slice(&[start, start + 1 + k, start + 2 + k]);
-                    }
-                    let inner: Vec<Pos2> = (0..=arc_segs).map(|k| centre + dirs[k] * (rho[k] - fw).max(0.0)).collect();
-                    let s2 = m.vertices.len() as u32;
-                    for k in 0..=arc_segs {
-                        m.vertices.push(Vertex { pos: arc[k], uv: world_uv(&l, arc[k]), color: Color32::WHITE });
-                        m.vertices.push(Vertex { pos: inner[k], uv: world_uv(&l, inner[k]), color: Color32::TRANSPARENT });
-                    }
-                    for k in 0..arc_segs as u32 {
-                        let a = s2 + k * 2;
-                        m.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
-                    }
-                }
-            }
-            // Shadow along the curve, on the lower side (none where the ground slopes).
-            let sloped = [Edge::V { x, y: y - 1 }, Edge::V { x, y }, Edge::H { x: x - 1, y }, Edge::H { x, y }].iter().any(|&e| plane.slope(e));
-            if c.cut.height != c.rest.height && !sloped {
-                let cut_high = c.cut.height > c.rest.height;
-                let high = if cut_high { &c.cut } else { &c.rest };
-                if !high.look.is_some_and(|l| l.casts_no_shadow) {
-                    // Away from the centre = towards the rest (lower when the cut square is high).
-                    let sign = if cut_high { 1.0 } else { -1.0 };
-                    let at = |k: usize, d: f32| centre + dirs[k] * (rho[k] + sign * d).max(0.0);
-                    let prof = cliff_profile(c.cut.height - c.rest.height);
-                    for w in prof.windows(2) {
-                        let (d0, d1, col0, col1) = (w[0].0, w[1].0, w[0].1, w[1].1);
-                        let s0 = shade.vertices.len() as u32;
-                        for k in 0..=arc_segs {
-                            shade.vertices.push(Vertex { pos: at(k, d0), uv: WHITE_UV, color: col0 });
-                            shade.vertices.push(Vertex { pos: at(k, d1), uv: WHITE_UV, color: col1 });
-                        }
-                        for k in 0..arc_segs as u32 {
-                            let a = s0 + k * 2;
-                            shade.indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Soft blends as smooth fields.
+    // Outer corners: where a floor spills over both its neighbours at a grid point, its blend
+    // (and a higher floor's shadow) runs round the corner instead of leaving a notch.
     if detail != Detail::Low {
-        blend_fields(plane, looks, (x0, x1, y0, y1), detail, &mut over, &mut used);
+        for y in y0.max(1)..y1 {
+            for x in x0.max(1)..x1 {
+                let at = |dx: u32, dy: u32| Side::of(plane, looks, x - 1 + dx, y - 1 + dy);
+                let sides = [[at(0, 0), at(1, 0)], [at(0, 1), at(1, 1)]];
+                for qy in 0..2usize {
+                    for qx in 0..2usize {
+                        let q = &sides[qy][qx];
+                        // Its neighbours across the two lines through the point.
+                        let hn = &sides[qy][1 - qx];
+                        let vn = &sides[1 - qy][qx];
+                        let e_h = Edge::V { x, y: y - 1 + qy as u32 };
+                        let e_v = Edge::H { x: x - 1 + qx as u32, y };
+                        if plane.wall(e_h) != NONE || plane.wall(e_v) != NONE {
+                            continue;
+                        }
+                        let p = pos2(x as f32, y as f32);
+                        let dir = vec2(if qx == 0 { 1.0 } else { -1.0 }, if qy == 0 { 1.0 } else { -1.0 });
+                        // Blend: a floor that spills over both neighbours fades out round the
+                        // corner; a floor that both spill over fades in round it.
+                        let diag = &sides[1 - qy][1 - qx];
+                        let spills = |t: &Side, o: &Side| t.rank != o.rank && std::ptr::eq(over_of(t, o), t) && border_feather(t, o) > 0.0;
+                        let fan = |o: &Side| (border_feather(q, o), border_inset(q, o));
+                        let (fh, fv) = (fan(hn), fan(vn));
+                        let fw = blend_width(fh.0.min(fv.0), p);
+                        let inset = fh.1.min(fv.1);
+                        let (inside, beyond) = blend_steps(inset);
+                        if diag.rank != q.rank && spills(q, hn) && spills(q, vn) {
+                            if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
+                                let m = over.mesh(q.key(), tex);
+                                for w in beyond.windows(2) {
+                                    let r = |t: f32| fw * (t - inset);
+                                    warped_fan(m, &warp, p, dir, r(w[0]), r(w[1]), white(top_share(w[0], p)), white(top_share(w[1], p)), &|p| world_uv(&l, p));
+                                }
+                            }
+                        }
+                        if diag.rank != q.rank && spills(hn, q) && spills(vn, q) {
+                            if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
+                                let m = ext.mesh(q.key(), tex);
+                                for w in inside.windows(2) {
+                                    let r = |t: f32| fw * (inset - t);
+                                    warped_fan(m, &warp, p, dir, r(w[1]), r(w[0]), white(1.0 - top_share(w[1], p)), white(1.0 - top_share(w[0], p)), &|p| world_uv(&l, p));
+                                }
+                            }
+                        }
+                        // Shadow.
+                        let lower = |o: &Side, e: Edge| o.height < q.height && !plane.slope(e);
+                        if lower(hn, e_h) && lower(vn, e_v) && !q.look.is_some_and(|l| l.casts_no_shadow) {
+                            let prof = cliff_profile(q.height - hn.height.max(vn.height));
+                            for w in prof.windows(2) {
+                                if w[1].0 > 0.0 {
+                                    warped_fan(&mut shade, &warp, p, dir, w[0].0.max(0.0), w[1].0, w[0].1, w[1].1, &flat_uv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Edge walls.
@@ -1085,6 +1243,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     // per texture and direction; corners of different wall textures are rare, so one mesh each.
     let mut base_v = base.into_vec();
     base_v.push(flat);
+    let ext_v = ext.into_vec();
     let mut walls_v = walls.into_vec();
     walls_v.push(wall_flat);
     walls_v.extend(wall_lift.into_vec());
@@ -1092,6 +1251,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     Block {
         used: used.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i as u16).collect(),
         base: base_v,
+        ext: ext_v,
         over: { let mut v = over.into_vec(); v.extend(lift.into_vec()); v },
         shade,
         wall_shadow,
@@ -1528,399 +1688,6 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
 
 
 
-/// Soft blends: every point near other terrains gets a share of each terrain around it, from how
-/// far inside or outside of that terrain it lies (and some 2D noise, so rough terrains wobble).
-/// The shares only depend on the point, never on the square drawing it, so the blend runs
-/// smoothly across square edges, also where three or more terrains meet. Each square draws the
-/// terrains in one fixed order with see-through amounts that add up to exactly those shares.
-fn blend_fields(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail, over: &mut Layers, used: &mut Vec<bool>) {
-    // Cells per square of the distance grid.
-    let res: i32 = if detail == Detail::High { 6 } else { 3 };
-    let r = FIELD_REACH as i32;
-    let wall_v = |x: u32, y: u32| plane.wall(Edge::V { x, y }) != NONE;
-    let wall_h = |x: u32, y: u32| plane.wall(Edge::H { x, y }) != NONE;
-    // Distance from each point to each terrain, the way round walls: a wall keeps the
-    // terrains on its two sides apart, and through a doorway a blend fades out with the way
-    // round the wall ends. Measured on a fine grid over this block and the squares around it,
-    // where each cell keeps the nearest point of the terrain, so where nothing is in the way it
-    // is the real straight distance. Every point gets one distance, whichever square draws it,
-    // so the blend runs on without seams (also between blocks: the grid reaches far enough).
-    let margin = r + 1;
-    let (rx0, ry0) = ((x0 as i32 - margin).max(0), (y0 as i32 - margin).max(0));
-    let (rx1, ry1) = ((x1 as i32 + margin).min(plane.width as i32), (y1 as i32 + margin).min(plane.height as i32));
-    let (cw, ch) = ((rx1 - rx0) * res, (ry1 - ry0) * res);
-    let cells = (cw.max(0) * ch.max(0)) as usize;
-    const FAR: f32 = 8.0;
-    // Open edge on the left of / above square (sx, sy).
-    let open_v = |sx: i32, sy: i32| sx > 0 && sx < plane.width as i32 && sy >= 0 && sy < plane.height as i32 && !wall_v(sx as u32, sy as u32);
-    let open_h = |sx: i32, sy: i32| sy > 0 && sy < plane.height as i32 && sx >= 0 && sx < plane.width as i32 && !wall_h(sx as u32, sy as u32);
-    // Can one step from square a to the touching square b? Diagonally only when both ways
-    // round the corner are open.
-    let pass = |ax: i32, ay: i32, bx: i32, by: i32| -> bool {
-        if bx < rx0 || by < ry0 || bx >= rx1 || by >= ry1 {
-            return false;
-        }
-        match (bx - ax, by - ay) {
-            (0, 0) => true,
-            (_, 0) => open_v(ax.max(bx), ay),
-            (0, _) => open_h(ax, ay.max(by)),
-            _ => open_v(ax.max(bx), ay) && open_h(bx, ay.max(by)) && open_h(ax, ay.max(by)) && open_v(ax.max(bx), by),
-        }
-    };
-    let centre = |cx: i32, cy: i32| pos2(rx0 as f32 + (cx as f32 + 0.5) / res as f32, ry0 as f32 + (cy as f32 + 0.5) / res as f32);
-    // Distance (0 inside) and nearest point of terrain t for every cell.
-    let measure = |t: u16| -> (Vec<f32>, Vec<Pos2>) {
-        let mut dist = vec![FAR; cells];
-        let mut near = vec![Pos2::ZERO; cells];
-        let mut heap = std::collections::BinaryHeap::new();
-        let is_t = |sx: i32, sy: i32| sx >= rx0 && sy >= ry0 && sx < rx1 && sy < ry1 && plane.floor_at(sx as u32, sy as u32) == t;
-        for sy in ry0..ry1 {
-            for sx in rx0..rx1 {
-                if !is_t(sx, sy) {
-                    continue;
-                }
-                // Only squares at the terrain's edge start the spread (from their rim).
-                let edge = (-1..=1).any(|dy| (-1..=1).any(|dx| plane.contains(sx + dx, sy + dy) && !is_t(sx + dx, sy + dy)));
-                for j in 0..res {
-                    for i in 0..res {
-                        let (cx, cy) = ((sx - rx0) * res + i, (sy - ry0) * res + j);
-                        dist[(cy * cw + cx) as usize] = 0.0;
-                        if edge && (i == 0 || j == 0 || i == res - 1 || j == res - 1) {
-                            heap.push(std::cmp::Reverse((0u32, cx, cy)));
-                        }
-                    }
-                }
-            }
-        }
-        while let Some(std::cmp::Reverse((bits, cx, cy))) = heap.pop() {
-            let i = (cy * cw + cx) as usize;
-            let d = f32::from_bits(bits);
-            if d > dist[i] {
-                continue;
-            }
-            let (ax, ay) = (rx0 + cx / res, ry0 + cy / res);
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                let (nx, ny) = (cx + dx, cy + dy);
-                if nx < 0 || ny < 0 || nx >= cw || ny >= ch {
-                    continue;
-                }
-                let j = (ny * cw + nx) as usize;
-                if dist[j] == 0.0 || !pass(ax, ay, rx0 + nx / res, ry0 + ny / res) {
-                    continue;
-                }
-                let c = centre(nx, ny);
-                // Nearest point: on the rim of this square of the terrain, or the one the cell
-                // next to it found.
-                let q = if d == 0.0 {
-                    let (x0, y0) = (ax as f32, ay as f32);
-                    pos2(c.x.clamp(x0, x0 + 1.0), c.y.clamp(y0, y0 + 1.0))
-                } else {
-                    near[i]
-                };
-                let nd = (c - q).length();
-                if nd < dist[j] - 1e-5 && nd < FIELD_REACH as f32 + 0.5 {
-                    dist[j] = nd;
-                    near[j] = q;
-                    heap.push(std::cmp::Reverse((nd.to_bits(), nx, ny)));
-                }
-            }
-        }
-        (dist, near)
-    };
-    let mut fields: std::collections::HashMap<u16, (Vec<f32>, Vec<Pos2>)> = std::collections::HashMap::new();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let b = Side::of(plane, looks, x, y);
-            if !b.look.is_some_and(|l| l.tex.is_some() && !l.wall) {
-                continue;
-            }
-            // The squares around (within reach) and their terrains. Walls are dealt with below,
-            // when measuring distances.
-            let (ox, oy) = (x as i32 - r, y as i32 - r);
-            let mut window: Vec<(u16, u32, u32)> = Vec::new();
-            let mut any_other = false;
-            for sy in oy..=oy + 2 * r {
-                for sx in ox..=ox + 2 * r {
-                    if !plane.contains(sx, sy) {
-                        continue;
-                    }
-                    let t = plane.floor_at(sx as u32, sy as u32);
-                    if t != NONE {
-                        any_other |= t != b.t;
-                        window.push((t, sx as u32, sy as u32));
-                    }
-                }
-            }
-            if !any_other {
-                continue;
-            }
-            // The terrains that blend with this square's (soft borders), in drawing order.
-            let mut kinds: Vec<Side> = vec![b];
-            for &(t, sx, sy) in &window {
-                if kinds.iter().any(|k| k.t == t) {
-                    continue;
-                }
-                let side = Side::of(plane, looks, sx, sy);
-                if field_pair(&b, &side) {
-                    kinds.push(side);
-                }
-            }
-            if kinds.len() < 2 {
-                continue;
-            }
-            kinds.truncate(8);
-            let n = kinds.len();
-            // Distance from a point to each terrain around, from the nearest points found by the
-            // cells close to it (on this side of any wall).
-            let mut around: Vec<u16> = window.iter().map(|w| w.0).collect();
-            around.sort_unstable();
-            around.dedup();
-            for &t in &around {
-                if !fields.contains_key(&t) {
-                    let f = measure(t);
-                    fields.insert(t, f);
-                }
-            }
-            let groups = around.len();
-            let maps: Vec<&(Vec<f32>, Vec<Pos2>)> = around.iter().map(|t| &fields[t]).collect();
-            let dist_at = |p: Pos2, out: &mut [f32]| {
-                out.iter_mut().for_each(|v| *v = FAR);
-                let (u, w) = ((p.x - rx0 as f32) * res as f32 - 0.5, (p.y - ry0 as f32) * res as f32 - 0.5);
-                let (u0, w0) = (u.floor() as i32, w.floor() as i32);
-                for cy in w0..=w0 + 1 {
-                    for cx in u0..=u0 + 1 {
-                        if cx < 0 || cy < 0 || cx >= cw || cy >= ch {
-                            continue;
-                        }
-                        let (sx, sy) = (rx0 + cx / res, ry0 + cy / res);
-                        if !pass(x as i32, y as i32, sx, sy) {
-                            continue;
-                        }
-                        let c = (cy * cw + cx) as usize;
-                        for (g, (dist, near)) in maps.iter().map(|m| (&m.0, &m.1)).enumerate() {
-                            let d = if dist[c] == 0.0 {
-                                // Inside the terrain: the distance to that square of it.
-                                let dx = (sx as f32 - p.x).max(p.x - (sx as f32 + 1.0)).max(0.0);
-                                let dy = (sy as f32 - p.y).max(p.y - (sy as f32 + 1.0)).max(0.0);
-                                (dx * dx + dy * dy).sqrt()
-                            } else if dist[c] < FAR {
-                                (p - near[c]).length()
-                            } else {
-                                FAR
-                            };
-                            if d < out[g] {
-                                out[g] = d;
-                            }
-                        }
-                    }
-                }
-            };
-            let slot_of = |t: u16| around.iter().position(|&a| a == t).unwrap();
-            let mut closest = vec![FAR; n];
-            let mut row = vec![FAR; groups];
-            for j in 0..=res {
-                for i in 0..=res {
-                    dist_at(pos2(x as f32 + i as f32 / res as f32, y as f32 + j as f32 / res as f32), &mut row);
-                    for (k, c) in closest.iter_mut().enumerate() {
-                        *c = c.min(row[slot_of(kinds[k].t)]);
-                    }
-                }
-            }
-            let n = kinds.len();
-            // Blend width and roughness of each terrain against the others.
-            let mut width = vec![0.0f32; n];
-            let mut rough = vec![0.0f32; n];
-            let mut spacing = vec![1.0f32; n];
-            // Where each terrain's fade lies: 1 = it stays whole up to its edge and fades out
-            // over its neighbours (it wins against one), 0 = it gives way, 0.5 = evenly across.
-            let (mut wins, mut loses) = (vec![false; n], vec![false; n]);
-            for i in 0..n {
-                for j in 0..n {
-                    if i != j && field_pair(&kinds[i], &kinds[j]) {
-                        match blend_winner(&kinds[i], &kinds[j]) {
-                            Some(w) if std::ptr::eq(w, &kinds[i]) => wins[i] = true,
-                            Some(_) => loses[i] = true,
-                            None => {}
-                        }
-                        width[i] = width[i].max(field_width(blend_rules(&kinds[i], &kinds[j]).look.map_or(2.0, |l| l.fuzziness)));
-                        let rules = rules_of(&kinds[i], &kinds[j]).look;
-                        let r = amplitude(rules.map_or(4.0, |l| l.straightness)) * 2.2;
-                        if r > rough[i] {
-                            rough[i] = r;
-                            spacing[i] = border_spacing(&kinds[i], &kinds[j]);
-                        }
-                    }
-                }
-                if width[i] == 0.0 {
-                    width[i] = 0.1;
-                }
-                // The fade and its noise must end within the squares looked at (or it would be
-                // cut off in a straight line).
-                let room = FIELD_REACH as f32 - 0.1 - 1.35 * rough[i] - 0.05;
-                width[i] = width[i].min(room / (1.0 + 1.35 * FIELD_NOISE)).max(0.1);
-            }
-            // How far each terrain's blend can reach out of its squares (noise included), and
-            // how deep inside them it is whole.
-            let noise_max: Vec<f32> = (0..n).map(|k| 1.35 * (rough[k] + FIELD_NOISE * width[k])).collect();
-            // Just past the narrow drawn blends (which lie evenly across the edge) the fade moves
-            // out gradually, so the look does not jump.
-            let lean = |w: f32| 0.5 * ((w - 0.45) / 0.6).clamp(0.0, 1.0);
-            let bias: Vec<f32> = (0..n).map(|k| if wins[k] { 0.5 + lean(width[k]) } else if loses[k] { 0.5 - lean(width[k]) } else { 0.5 }).collect();
-            let reach: Vec<f32> = (0..n).map(|k| bias[k] * width[k] + noise_max[k] + 0.05).collect();
-            let whole: Vec<f32> = (0..n).map(|k| (1.0 - bias[k]) * width[k] + noise_max[k] + 0.05).collect();
-            // Nothing reaches this square, and it reaches nothing that is drawn here: done.
-            let own_reach = reach[0];
-            let keep: Vec<bool> = (0..n).map(|k| k == 0 || closest[k] <= reach[k].max(own_reach)).collect();
-            if keep.iter().filter(|&&k| k).count() < 2 {
-                continue;
-            }
-            let kinds: Vec<Side> = kinds.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let width: Vec<f32> = width.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let rough: Vec<f32> = rough.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let reach: Vec<f32> = reach.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let whole: Vec<f32> = whole.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let bias: Vec<f32> = bias.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let spacing: Vec<f32> = spacing.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
-            let n = kinds.len();
-            // Finer mesh for narrow or rough blends (a wide smooth fade needs few points).
-            let fine = (0..n).any(|k| width[k] < 0.6 || rough[k] > 0.05);
-            let sub: u32 = match (detail == Detail::High, fine) {
-                (true, true) => 10,
-                (true, false) => 6,
-                (false, true) => 5,
-                (false, false) => 3,
-            };
-            let n1 = sub + 1;
-            let nv = (n1 * n1) as usize;
-            // Signed distance (negative inside) at each mesh corner to each terrain kept. It is
-            // averaged with the distances on a small ring around the corner, which rounds the
-            // corners of the patches (rough borders more) instead of leaving square steps.
-            let pts: Vec<Pos2> = (0..n1 * n1).map(|k| pos2(x as f32 + (k % n1) as f32 / sub as f32, y as f32 + (k / n1) as f32 / sub as f32)).collect();
-            let slots: Vec<usize> = around.iter().map(|&t| kinds.iter().position(|k| k.t == t).unwrap_or(n)).collect();
-            let rho: Vec<f32> = (0..n).map(|k| (0.12 + 0.6 * rough[k]).min(0.5)).collect();
-            let rmax = rho.iter().copied().fold(0.0f32, f32::max);
-            let mut raw = vec![FAR; n + 1];
-            let mut signed_at = |p: Pos2, out: &mut [f32]| -> bool {
-                dist_at(p, &mut row);
-                if row.iter().all(|&d| d >= FAR) {
-                    return false;
-                }
-                raw.iter_mut().for_each(|v| *v = FAR);
-                for g in 0..groups {
-                    raw[slots[g]] = raw[slots[g]].min(row[g]);
-                }
-                for k in 0..n {
-                    out[k] = if raw[k] > 0.0 {
-                        raw[k]
-                    } else {
-                        -(0..=n).filter(|&j| j != k).map(|j| raw[j]).fold(FAR, f32::min).min(4.0)
-                    };
-                }
-                true
-            };
-            let mut vk = vec![FAR; nv * n];
-            let (mut ring, mut acc) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (v, &p) in pts.iter().enumerate() {
-                let centre = &mut vk[v * n..(v + 1) * n];
-                signed_at(p, centre);
-                acc.iter_mut().for_each(|a| *a = 0.0);
-                let mut count = 0.0;
-                for a in 0..4 {
-                    let ang = a as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
-                    if signed_at(p + vec2(ang.cos(), ang.sin()) * rmax, &mut ring) {
-                        acc.iter_mut().zip(&ring).for_each(|(a, r)| *a += r);
-                        count += 1.0;
-                    }
-                }
-                if count > 0.0 {
-                    for k in 0..n {
-                        centre[k] += (acc[k] / count - centre[k]) * rho[k] / rmax;
-                    }
-                }
-            }
-            let seeds: Vec<u32> = kinds.iter().map(|k| hash32((k.rank as u32).wrapping_mul(0x9e37_79b9) ^ 0x2c1b_3c6d)).collect();
-            let own = 0;
-            // Share of each terrain at mesh corner v (at p), adding up to 1.
-            let shares = |v: usize, p: Pos2, m: &mut [f32]| {
-                let row = &vk[v * n..(v + 1) * n];
-                let mut total = 0.0;
-                for k in 0..n {
-                    // Signed distance: negative inside the terrain.
-                    let d = row[k];
-                    m[k] = if d > reach[k] {
-                        0.0
-                    } else {
-                        let w = width[k];
-                        if -d > whole[k] {
-                            1.0
-                        } else {
-                            let noise = rough[k] * fbm2(seeds[k], p.x * 1.3 / spacing[k], p.y * 1.3 / spacing[k]) + w * FIELD_NOISE * noise2(seeds[k] ^ 0x5bd1_e995, p.x * 0.6, p.y * 0.6);
-                            let v = ((-d + noise) / w + bias[k]).clamp(0.0, 1.0);
-                            v * v * (3.0 - 2.0 * v)
-                        }
-                    };
-                    total += m[k];
-                }
-                if total <= 1e-5 {
-                    m.iter_mut().enumerate().for_each(|(k, v)| *v = (k == own) as u8 as f32);
-                } else {
-                    m.iter_mut().for_each(|v| *v /= total);
-                }
-            };
-            let mut all = vec![0.0f32; pts.len() * n];
-            for (v, &p) in pts.iter().enumerate() {
-                shares(v, p, &mut all[v * n..(v + 1) * n]);
-            }
-            // Drawn in order (by drawing order), layer k needs this opacity so that, over the
-            // layers before it, each terrain ends up with its share.
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by_key(|&k| kinds[k].key());
-            let mut below = vec![0.0f32; pts.len()];
-            let mut remap = vec![u32::MAX; pts.len()];
-            for &k in &order {
-                let mut first = true;
-                let alpha: Vec<f32> = (0..pts.len())
-                    .map(|v| {
-                        let w = all[v * n + k];
-                        first &= below[v] < 0.004;
-                        let sum = below[v] + w;
-                        below[v] = sum;
-                        if sum > 1e-5 { w / sum } else { 0.0 }
-                    })
-                    .collect();
-                // The square's own terrain is already there underneath: only needed where
-                // terrains drawn before it cover it.
-                if (k == own && first) || alpha.iter().all(|&a| a < 0.004) {
-                    continue;
-                }
-                let kind = &kinds[k];
-                let Some(l @ Look { tex: Some(tex), .. }) = kind.look else { continue };
-                mark(used, kind.t);
-                let m = over.mesh(kind.key(), tex);
-                remap.iter_mut().for_each(|r| *r = u32::MAX);
-                let mut vert = |m: &mut Mesh, v: usize| -> u32 {
-                    if remap[v] == u32::MAX {
-                        remap[v] = m.vertices.len() as u32;
-                        let p = pts[v];
-                        m.vertices.push(Vertex { pos: p, uv: world_uv(&l, p), color: Color32::from_white_alpha((alpha[v] * 255.0).round() as u8) });
-                    }
-                    remap[v]
-                };
-                for j in 0..sub {
-                    for i in 0..sub {
-                        let q = |i: u32, j: u32| (j * n1 + i) as usize;
-                        let (a, b2, c, d) = (q(i, j), q(i + 1, j), q(i + 1, j + 1), q(i, j + 1));
-                        if alpha[a] + alpha[b2] + alpha[c] + alpha[d] < 0.004 {
-                            continue;
-                        }
-                        let (a, b2, c, d) = (vert(m, a), vert(m, b2), vert(m, c), vert(m, d));
-                        m.indices.extend_from_slice(&[a, b2, c, a, c, d]);
-                    }
-                }
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod bench {
@@ -1972,17 +1739,6 @@ mod bench {
                 }
             }
             println!("  content keys: {:?}", t.elapsed());
-            let t = std::time::Instant::now();
-            for by in 0..plane.height.div_ceil(CHUNK) {
-                for bx in 0..plane.width.div_ceil(CHUNK) {
-                    let (x0, y0) = (bx * CHUNK, by * CHUNK);
-                    let (x1, y1) = ((x0 + CHUNK).min(plane.width), (y0 + CHUNK).min(plane.height));
-                    let (mut over, mut used) = (Layers::default(), Vec::new());
-                    blend_fields(plane, &looks, (x0, x1, y0, y1), detail, &mut over, &mut used);
-                }
-            }
-            println!("  blend fields alone: {:?}", t.elapsed());
         }
     }
 }
-

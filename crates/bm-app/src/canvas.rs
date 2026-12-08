@@ -683,9 +683,9 @@ impl Canvas {
         );
         let mut v = if same { whole } else { (rec.straightness, rec.fuzziness, rec.spacing, rec.black_border, rec.casts_no_shadow) };
         use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
-        let mut edited = level_ui(ui, "Edges", "How rough its borders are", &mut v.0, EDGE_NAMES, 52.0);
+        let mut edited = level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet cleanly", &mut v.0, EDGE_NAMES, 52.0);
         edited |= spacing_ui(ui, &mut v.2, 52.0);
-        edited |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors", &mut v.1, BLEND_NAMES, 52.0);
+        edited |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays sharp). A blend never reaches past the neighbouring square", &mut v.1, BLEND_NAMES, 52.0);
         ui.horizontal(|ui| {
             edited |= ui.checkbox(&mut v.3, "Black border").changed();
             edited |= ui.checkbox(&mut v.4, "No shadow").changed();

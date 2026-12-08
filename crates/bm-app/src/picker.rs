@@ -795,9 +795,9 @@ pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]
     ui.separator();
     match &mut asset.attrs {
         Attrs::Terrain(t) => {
-            changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are", &mut t.straightness, EDGE_NAMES, 52.0);
+            changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet cleanly", &mut t.straightness, EDGE_NAMES, 52.0);
             changed |= spacing_ui(ui, &mut t.spacing, 52.0);
-            changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors", &mut t.fuzziness, BLEND_NAMES, 52.0);
+            changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays sharp). A blend never reaches past the neighbouring square", &mut t.fuzziness, BLEND_NAMES, 52.0);
             changed |= px_per_square_ui(ui, &mut t.px_per_square);
             changed |= ui.checkbox(&mut t.black_border, "Black border").changed();
             changed |= ui.checkbox(&mut t.never_shaded, "Never shaded").changed();
