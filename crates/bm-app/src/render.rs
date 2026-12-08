@@ -386,18 +386,15 @@ fn amplitude(straightness: f32) -> f32 {
 }
 
 /// Width (in squares) of the soft blend across a border, for a fuzziness of 1 (Crisp, a hard
-/// edge) to 4. Measured from Floorplan Generator's own pictures: there the softest blend is
-/// about half a square across; ours goes a little further.
+/// edge) to 4. Softest is about a square and a half across (before it is kept within the
+/// neighbouring squares, see `fade_width`).
 fn feather(fuzziness: f32) -> f32 {
-    levels(fuzziness, [0.0, 0.22, 0.5, 0.85])
+    levels(fuzziness, [0.0, 0.7, 1.05, 1.45])
 }
 
 /// Squares around a block whose floors can change its look (borders and rounded corners).
 const REACH: u32 = 2;
 
-/// Straightness from which a floor counts as straight (tiles, planks): it keeps a clean line,
-/// and two such floors meet without any blend.
-const STRAIGHT: f32 = 3.95;
 
 fn straightness(s: &Side) -> f32 {
     s.look.map_or(4.0, |l| l.straightness)
@@ -588,10 +585,10 @@ fn border_spacing(a: &Side, b: &Side) -> f32 {
     over_of(a, b).look.map_or(1.0, |l| l.spacing).clamp(0.3, 4.0)
 }
 
-/// Width of the soft blend across a border: the softer floor decides, but Crisp floors and two
-/// straight floors keep a sharp line.
+/// Width of the soft blend across a border: the softer floor decides, but Crisp floors keep a
+/// sharp line. Straight floors blend too (their line stays straight, only the fade is soft).
 fn border_feather(a: &Side, b: &Side) -> f32 {
-    if crisp(a) || crisp(b) || (straightness(a) >= STRAIGHT && straightness(b) >= STRAIGHT) {
+    if crisp(a) || crisp(b) {
         return 0.0;
     }
     feather(fuzziness(a).max(fuzziness(b)))
@@ -898,16 +895,19 @@ fn square_outline(x: u32, y: u32, segs: usize) -> Vec<Pos2> {
 }
 
 /// Adds a band between two curves offset from a line, with every point moved by the warp:
-/// point i is `base[i] + n * d0[i]` to `base[i] + n * d1[i]`, with colours c0 / c1 at each side.
+/// point i is `base[i] + n * d0[i]` to `base[i] + n * d1[i]`, with colours c0 / c1 at each side,
+/// both made fainter by `weight[i]` if given.
 #[allow(clippy::too_many_arguments)]
-fn warped_band(m: &mut Mesh, warp: &Warp, base: &[Pos2], n: Vec2, d0: &[f32], d1: &[f32], c0: &[Color32], c1: &[Color32], uv: &dyn Fn(Pos2) -> Pos2) {
+fn warped_band(m: &mut Mesh, warp: &Warp, base: &[Pos2], n: Vec2, d0: &[f32], d1: &[f32], c0: &[Color32], c1: &[Color32], uv: &dyn Fn(Pos2) -> Pos2, weight: Option<&[f32]>) {
     let start = m.vertices.len() as u32;
     for i in 0..base.len() {
         // Offsets from where the line is drawn, so the band follows its tears without folding.
         let b = warp.at(base[i]);
         let (p0, p1) = (b + n * d0[i], b + n * d1[i]);
-        m.vertices.push(Vertex { pos: p0, uv: uv(p0), color: c0[i] });
-        m.vertices.push(Vertex { pos: p1, uv: uv(p1), color: c1[i] });
+        let w = weight.map_or(1.0, |w| w[i]);
+        let fade = |c: Color32| if w >= 1.0 { c } else { c.gamma_multiply(w) };
+        m.vertices.push(Vertex { pos: p0, uv: uv(p0), color: fade(c0[i]) });
+        m.vertices.push(Vertex { pos: p1, uv: uv(p1), color: fade(c1[i]) });
     }
     for i in 0..base.len().saturating_sub(1) as u32 {
         let a = start + i * 2;
@@ -935,9 +935,6 @@ fn warped_fan(m: &mut Mesh, warp: &Warp, p: Pos2, dir: Vec2, r0: f32, r1: f32, c
     }
 }
 
-/// Steps across a soft blend, so the fade follows a smooth curve.
-const BLEND_STEPS: usize = 8;
-
 /// How much of the spilling floor shows at fraction t (0..1) across a blend (mottled in the
 /// middle, so it blends like paint rather than a gradient) at point p.
 fn top_share(t: f32, p: Pos2) -> f32 {
@@ -949,14 +946,64 @@ fn white(a: f32) -> Color32 {
     Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// The fractions across a blend where its steps lie: the line itself (at fraction `line`) is
-/// always one of them. The first list runs over the lower floor's side, the second beyond.
-fn blend_steps(line: f32) -> (Vec<f32>, Vec<f32>) {
-    let n_in = if line < 1e-3 { 0 } else { ((BLEND_STEPS as f32 * line).round() as usize).max(2) };
-    let n_out = ((BLEND_STEPS as f32 * (1.0 - line)).round() as usize).max(2);
-    let inside = if n_in == 0 { vec![] } else { (0..=n_in).map(|j| line * j as f32 / n_in as f32).collect() };
-    let beyond = (0..=n_out).map(|j| line + (1.0 - line) * j as f32 / n_out as f32).collect();
-    (inside, beyond)
+/// Steps of a blend on the spilling floor's side of the line, and beyond it.
+const STEPS_IN: usize = 4;
+const STEPS_OUT: usize = 6;
+
+/// Where the line lies across the blend at point p (as a fraction, 0 = the spilling floor's
+/// side): `inset` (see `border_inset`), wandering a little along the border so the middle of
+/// the fade is not ruler-straight. A blend that lies wholly beyond the line stays so.
+fn fade_line(inset: f32, p: Pos2) -> f32 {
+    if inset < 1e-3 {
+        return 0.0;
+    }
+    (inset + 0.12 * (inset / 0.25).min(1.0) * noise2(0x2b7f_1c43, p.x * 0.9, p.y * 0.9)).clamp(0.0, 1.0)
+}
+
+/// Width of a blend at point p, kept short enough that neither side reaches past the
+/// neighbouring square (where it would cover a third floor), with `amp` how far rough borders
+/// move the line.
+fn fade_width(fw: f32, line: f32, amp: f32, p: Pos2) -> f32 {
+    blend_width(fw, p).min((0.92 - amp).max(0.3) / line.max(1.0 - line))
+}
+
+/// Fraction across a blend of step j on the spilling floor's side (`inside`) or beyond the line.
+fn fade_t(line: f32, j: usize, inside: bool) -> f32 {
+    if inside {
+        line * j as f32 / STEPS_IN as f32
+    } else {
+        line + (1.0 - line) * j as f32 / STEPS_OUT as f32
+    }
+}
+
+/// The points of a border, carried on past an end (fading out over `RUN_ON` squares) where
+/// `on[end]`, with the weight of each point. A blend that runs on past the corner fills the bits
+/// of its side that a torn corner pushes beyond the line's end, instead of stopping there with a
+/// hard edge; it only runs on over its own floor, where it does not show otherwise.
+fn run_on(pts: &[Pos2], on: [bool; 2]) -> (Vec<Pos2>, Vec<f32>) {
+    const RUN_ON: f32 = 0.4;
+    const STEPS: usize = 4;
+    let last = pts.len() - 1;
+    let dir = (pts[last] - pts[0]).normalized();
+    let mut p = Vec::with_capacity(pts.len() + 2 * STEPS);
+    let mut w = Vec::with_capacity(pts.len() + 2 * STEPS);
+    if on[0] {
+        for k in (1..=STEPS).rev() {
+            let t = k as f32 / STEPS as f32;
+            p.push(pts[0] - dir * RUN_ON * t);
+            w.push(1.0 - smooth(t));
+        }
+    }
+    p.extend_from_slice(pts);
+    w.extend(std::iter::repeat_n(1.0, pts.len()));
+    if on[1] {
+        for k in 1..=STEPS {
+            let t = k as f32 / STEPS as f32;
+            p.push(pts[last] + dir * RUN_ON * t);
+            w.push(1.0 - smooth(t));
+        }
+    }
+    (p, w)
 }
 
 /// Width of a blend at point p: it varies a little along a border, so it looks natural.
@@ -1049,24 +1096,47 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     let top = over_of(&a, &b);
                     let (low, st) = if std::ptr::eq(top, &a) { (&b, 1.0f32) } else { (&a, -1.0f32) };
                     let inset = border_inset(&a, &b);
-                    let bw: Vec<f32> = pts.iter().map(|p| blend_width(fw, *p)).collect();
-                    let (inside, beyond) = blend_steps(inset);
-                    // Offsets (towards b) and shares of the spilling floor at fraction t.
-                    let off = |t: f32| -> Vec<f32> { bw.iter().map(|w| w * (t - inset) * st).collect() };
-                    let share = |t: f32, f: &dyn Fn(f32) -> f32| -> Vec<Color32> { pts.iter().map(|p| white(f(top_share(t, *p)))).collect() };
+                    let amp = border_amp(&a, &b);
+                    // The square past each end of the line on the given side (if on the map) and
+                    // whether its floor is `t`.
+                    let past = |end: u32, sq: (u32, u32), t: &Side| -> bool {
+                        let step = |v: u32| if end == 0 { v.wrapping_sub(1) } else { v + 1 };
+                        let (px, py) = if vertical { (sq.0, step(y)) } else { (step(x), sq.1) };
+                        px < plane.width && py < plane.height && Side::of(plane, looks, px, py).rank == t.rank
+                    };
+                    let (top_sq, low_sq) = if st > 0.0 { ((ax, ay), (x, y)) } else { ((x, y), (ax, ay)) };
+                    // The other floor fades in on the spilling floor's side, the spilling floor
+                    // fades out on the other side: each runs on where that side goes on with
+                    // its own floor.
+                    let (pts_in, w_in) = run_on(&pts, [0, 1].map(|e| past(e, top_sq, low)));
+                    let (pts_out, w_out) = run_on(&pts, [0, 1].map(|e| past(e, low_sq, top)));
+                    let band = |m: &mut Mesh, pts: &[Pos2], w: &[f32], inside: bool, l: &Look| {
+                        let len = pts.len();
+                        let line: Vec<f32> = pts.iter().map(|p| fade_line(inset, *p)).collect();
+                        let bw: Vec<f32> = pts.iter().zip(&line).map(|(p, l)| fade_width(fw, *l, amp, *p)).collect();
+                        // Offsets (towards b) and shares of the spilling floor at step j.
+                        let off = |j: usize| -> Vec<f32> { (0..len).map(|i| bw[i] * (fade_t(line[i], j, inside) - line[i]) * st).collect() };
+                        let share = |j: usize| -> Vec<Color32> {
+                            (0..len)
+                                .map(|i| {
+                                    let a = top_share(fade_t(line[i], j, inside), pts[i]);
+                                    white(if inside { 1.0 - a } else { a })
+                                })
+                                .collect()
+                        };
+                        for j in 0..if inside { STEPS_IN } else { STEPS_OUT } {
+                            warped_band(m, &warp, pts, n, &off(j), &off(j + 1), &share(j), &share(j + 1), &|p| world_uv(l, p), Some(w));
+                        }
+                    };
                     // On the spilling floor's side, the other floor fades in towards the line...
-                    if let Some(l @ Look { tex: Some(tex), .. }) = low.look {
-                        let m = ext.mesh(low.key(), tex);
-                        for w in inside.windows(2) {
-                            warped_band(m, &warp, &pts, n, &off(w[0]), &off(w[1]), &share(w[0], &|a| 1.0 - a), &share(w[1], &|a| 1.0 - a), &|p| world_uv(&l, p));
+                    if inset >= 1e-3 {
+                        if let Some(l @ Look { tex: Some(tex), .. }) = low.look {
+                            band(ext.mesh(low.key(), tex), &pts_in, &w_in, true, &l);
                         }
                     }
                     // ...and beyond it, the spilling floor fades out over the other floor.
                     if let Some(l @ Look { tex: Some(tex), .. }) = top.look {
-                        let m = over.mesh(top.key(), tex);
-                        for w in beyond.windows(2) {
-                            warped_band(m, &warp, &pts, n, &off(w[0]), &off(w[1]), &share(w[0], &|a| a), &share(w[1], &|a| a), &|p| world_uv(&l, p));
-                        }
+                        band(over.mesh(top.key(), tex), &pts_out, &w_out, false, &l);
                     }
                 }
 
@@ -1076,7 +1146,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     if !high.look.is_some_and(|l| l.casts_no_shadow) {
                         let prof = cliff_profile(a.height - b.height);
                         for w in prof.windows(2) {
-                            warped_band(&mut shade, &warp, &pts, n, &vec![sign * w[0].0; len], &vec![sign * w[1].0; len], &vec![w[0].1; len], &vec![w[1].1; len], &flat_uv);
+                            warped_band(&mut shade, &warp, &pts, n, &vec![sign * w[0].0; len], &vec![sign * w[1].0; len], &vec![w[0].1; len], &vec![w[1].1; len], &flat_uv, None);
                         }
                     }
                 }
@@ -1084,7 +1154,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 // Optional dark outline (terrain setting "black border").
                 if a.rank != b.rank && (a.look.is_some_and(|l| l.black_border) || b.look.is_some_and(|l| l.black_border)) {
                     let c = vec![Color32::from_black_alpha(200); len];
-                    warped_band(&mut shade, &warp, &pts, n, &vec![-0.025; len], &vec![0.025; len], &c, &c, &flat_uv);
+                    warped_band(&mut shade, &warp, &pts, n, &vec![-0.025; len], &vec![0.025; len], &c, &c, &flat_uv, None);
                 }
             }
         }
@@ -1116,24 +1186,24 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                         let spills = |t: &Side, o: &Side| t.rank != o.rank && std::ptr::eq(over_of(t, o), t) && border_feather(t, o) > 0.0;
                         let fan = |o: &Side| (border_feather(q, o), border_inset(q, o));
                         let (fh, fv) = (fan(hn), fan(vn));
-                        let fw = blend_width(fh.0.min(fv.0), p);
                         let inset = fh.1.min(fv.1);
-                        let (inside, beyond) = blend_steps(inset);
+                        let line = fade_line(inset, p);
+                        let fw = fade_width(fh.0.min(fv.0), line, border_amp(q, hn).max(border_amp(q, vn)), p);
                         if diag.rank != q.rank && spills(q, hn) && spills(q, vn) {
                             if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
                                 let m = over.mesh(q.key(), tex);
-                                for w in beyond.windows(2) {
-                                    let r = |t: f32| fw * (t - inset);
-                                    warped_fan(m, &warp, p, dir, r(w[0]), r(w[1]), white(top_share(w[0], p)), white(top_share(w[1], p)), &|p| world_uv(&l, p));
+                                for j in 0..STEPS_OUT {
+                                    let (t0, t1) = (fade_t(line, j, false), fade_t(line, j + 1, false));
+                                    warped_fan(m, &warp, p, dir, fw * (t0 - line), fw * (t1 - line), white(top_share(t0, p)), white(top_share(t1, p)), &|p| world_uv(&l, p));
                                 }
                             }
                         }
-                        if diag.rank != q.rank && spills(hn, q) && spills(vn, q) {
+                        if inset >= 1e-3 && diag.rank != q.rank && spills(hn, q) && spills(vn, q) {
                             if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
                                 let m = ext.mesh(q.key(), tex);
-                                for w in inside.windows(2) {
-                                    let r = |t: f32| fw * (inset - t);
-                                    warped_fan(m, &warp, p, dir, r(w[1]), r(w[0]), white(1.0 - top_share(w[1], p)), white(1.0 - top_share(w[0], p)), &|p| world_uv(&l, p));
+                                for j in 0..STEPS_IN {
+                                    let (t0, t1) = (fade_t(line, j, true), fade_t(line, j + 1, true));
+                                    warped_fan(m, &warp, p, dir, fw * (line - t1), fw * (line - t0), white(1.0 - top_share(t1, p)), white(1.0 - top_share(t0, p)), &|p| world_uv(&l, p));
                                 }
                             }
                         }
@@ -1742,3 +1812,4 @@ mod bench {
         }
     }
 }
+

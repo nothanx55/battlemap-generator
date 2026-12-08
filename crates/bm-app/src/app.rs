@@ -1444,7 +1444,7 @@ impl BattlemapApp {
             .default_open(true)
             .show_unindented(ui, |ui| {
                 use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
-                changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet cleanly", &mut t.straightness, EDGE_NAMES, 78.0);
+                changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet in a straight line", &mut t.straightness, EDGE_NAMES, 78.0);
                 changed |= spacing_ui(ui, &mut t.spacing, 78.0);
                 changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays sharp). A blend never reaches past the neighbouring square", &mut t.fuzziness, BLEND_NAMES, 78.0);
                 changed |= crate::picker::px_per_square_ui(ui, &mut t.px_per_square);
