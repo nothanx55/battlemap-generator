@@ -475,7 +475,7 @@ fn fuzziness(s: &Side) -> f32 {
 }
 
 /// Brightness change per level of height (lower ground darker, higher ground brighter).
-const HEIGHT_STEP: f32 = 0.08;
+const HEIGHT_STEP: f32 = 0.10;
 
 /// Darkening of lower ground: a black overlay (premultiplied), the same as multiplying the
 /// colours, so they stay just as saturated.
@@ -490,31 +490,44 @@ fn lift_of(e: i32) -> [f32; 4] {
     [k, k, k, 0.0]
 }
 
-/// Height tint of one square. It is constant inside the square and fades into the neighbours'
-/// tint over a short distance at the borders, so it never shows a hard, straight grid edge (the
-/// rough cliff shadow marks the edge instead).
-fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> [f32; 4], uv: &dyn Fn(Pos2) -> Pos2) {
+/// Height tint of one square: constant inside it, with the same rough outline as its floor, so
+/// a height change is a hard edge (as in Floorplan Generator). Across a sloped side the height
+/// runs smoothly from the middle of this square to the middle of the neighbour instead.
+fn height_tint(plane: &Plane, warp: &Warp, segs: usize, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> [f32; 4], uv: &dyn Fn(Pos2) -> Pos2) {
     let e = |dx: i32, dy: i32| -> i32 {
         let (nx, ny) = (x as i32 + dx, y as i32 + dy);
         if plane.contains(nx, ny) { plane.elevation_at(nx as u32, ny as u32) as i32 } else { plane.elevation_at(x, y) as i32 }
     };
-    let mut any = false;
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            any |= e(dx, dy) != 0;
-        }
-    }
-    if !any {
-        return;
-    }
-    // Sloped sides (left, right, top, bottom): the height runs smoothly across them, from the
-    // middle of this square to the middle of the neighbour, instead of stepping.
+    // Sloped sides (left, right, top, bottom).
     let slope = [
         plane.slope(Edge::V { x, y }),
         plane.slope(Edge::V { x: x + 1, y }),
         plane.slope(Edge::H { x, y }),
         plane.slope(Edge::H { x, y: y + 1 }),
     ];
+    let color = |t: [f32; 4]| Color32::from_rgba_premultiplied(t[0] as u8, t[1] as u8, t[2] as u8, t[3] as u8);
+    let e0 = e(0, 0);
+    if !slope.iter().any(|&s| s) {
+        if e0 == 0 {
+            return;
+        }
+        let c = color(tint_of(e0));
+        let start = m.vertices.len() as u32;
+        if warp.plain(x, y) {
+            for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let pos = pos2(x as f32 + fx, y as f32 + fy);
+                m.vertices.push(Vertex { pos, uv: uv(pos), color: c });
+            }
+            m.indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        } else {
+            let ring: Vec<Pos2> = square_outline(x, y, segs).iter().map(|p| warp.at(*p)).collect();
+            for q in &ring {
+                m.vertices.push(Vertex { pos: *q, uv: uv(*q), color: c });
+            }
+            triangulate(&ring, start, &mut m.indices);
+        }
+        return;
+    }
     // The tint of a height between whole levels: in between the tints of the levels around it.
     let tint_at = |h: f32| -> [f32; 4] {
         let (lo, hi) = (h.floor(), h.ceil());
@@ -523,7 +536,7 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> 
         [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * k)
     };
     // Height inside this square at (fx, fy), with its sloped sides.
-    let e0 = e(0, 0) as f32;
+    let e0 = e0 as f32;
     let height = |fx: f32, fy: f32| -> f32 {
         let mut h = e0;
         for (k, (dx, dy, d)) in [(-1, 0, fx), (1, 0, 1.0 - fx), (0, -1, fy), (0, 1, 1.0 - fy)].into_iter().enumerate() {
@@ -533,29 +546,17 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> 
         }
         h
     };
-    const F: f32 = 0.22;
-    let sloped = slope.iter().any(|&s| s);
-    let xs: &[f32] = if sloped { &[0.0, F, 0.5, 1.0 - F, 1.0] } else { &[0.0, F, 1.0 - F, 1.0] };
+    let xs: &[f32] = &[0.0, 0.25, 0.5, 0.75, 1.0];
     let n = xs.len();
     let start = m.vertices.len() as u32;
     for (j, &fy) in xs.iter().enumerate() {
         for (i, &fx) in xs.iter().enumerate() {
-            // Which neighbours this point is shared with (none across sloped sides: the height
-            // there already runs over smoothly).
-            let sx = if i == 0 && !slope[0] { -1 } else if i == n - 1 && !slope[1] { 1 } else { 0 };
-            let sy = if j == 0 && !slope[2] { -1 } else if j == n - 1 && !slope[3] { 1 } else { 0 };
-            let mut tints = vec![tint_at(height(fx, fy))];
-            if sx != 0 { tints.push(tint_of(e(sx, 0))); }
-            if sy != 0 { tints.push(tint_of(e(0, sy))); }
-            if sx != 0 && sy != 0 { tints.push(tint_of(e(sx, sy))); }
-            let mut acc = [0.0f32; 4];
-            for t in &tints {
-                for k in 0..4 {
-                    acc[k] += t[k] / tints.len() as f32;
-                }
+            let mut pos = pos2(x as f32 + fx, y as f32 + fy);
+            // Points on the square's sides move with its rough outline.
+            if i == 0 || j == 0 || i == n - 1 || j == n - 1 {
+                pos = warp.at(pos);
             }
-            let pos = pos2(x as f32 + fx, y as f32 + fy);
-            m.vertices.push(Vertex { pos, uv: uv(pos), color: Color32::from_rgba_premultiplied(acc[0] as u8, acc[1] as u8, acc[2] as u8, acc[3] as u8) });
+            m.vertices.push(Vertex { pos, uv: uv(pos), color: color(tint_at(height(fx, fy))) });
         }
     }
     let n = n as u32;
@@ -567,22 +568,23 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> 
     }
 }
 
-/// Darkness (0..1) of the shadow at distance `d` (in squares) from a height change of `diff`
-/// levels on the lower side: strongest right at the edge (no light seam before it), easing out.
-fn cliff_alpha(diff: i32, d: f32) -> f32 {
-    let k = diff.abs().clamp(1, 8) as f32;
-    let width = 0.18 + 0.075 * k;
-    let dark = (0.32 + 0.07 * k).min(0.72);
-    let t = d / width;
-    if t >= 1.0 {
-        return 0.0;
+/// Darkness (0..1) of the shade at distance `d` (in squares) from a height change of `diff`
+/// levels, on its lower side. Light comes from the top left (as in Floorplan Generator): where
+/// the lower ground lies right of or below the higher (`cast`), the higher ground casts a shadow
+/// a third of a square wide, darkest at the edge and fading evenly; on the other sides only a thin
+/// dark line marks the foot of the edge.
+fn cliff_alpha(diff: i32, d: f32, cast: bool) -> f32 {
+    if cast {
+        let dark = if diff.abs() <= 1 { 0.45 } else { 0.6 };
+        dark * (1.0 - d / CLIFF_REACH).max(0.0)
+    } else {
+        let t = (1.0 - d / 0.12).max(0.0);
+        0.42 * t * t
     }
-    let f = if t < 0.4 { 0.9 - 0.4 * smooth(t / 0.4) } else { 0.5 * (1.0 - smooth((t - 0.4) / 0.6)) };
-    dark * f
 }
 
-/// The farthest a cliff shadow reaches (for 8 levels), in squares.
-const CLIFF_REACH: f32 = 0.18 + 0.075 * 8.0;
+/// The farthest a cliff shadow reaches, in squares.
+const CLIFF_REACH: f32 = 0.34;
 
 fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
@@ -1223,10 +1225,10 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                 Some(l) => fan(&mut flat, &flat_uv, l.placeholder),
                 None => fan(&mut flat, &flat_uv, Color32::from_rgb(110, 40, 60)),
             }
-            height_tint(plane, x, y, &mut shade, tint_of, &|_| WHITE_UV);
+            height_tint(plane, &warp, segs, x, y, &mut shade, tint_of, &|_| WHITE_UV);
             if let Some(l @ Look { tex: Some(tex), .. }) = s.look {
                 if plane.elevation_at(x, y) > 0 || detail != Detail::Low {
-                    height_tint(plane, x, y, lift.mesh(s.key(), tex), lift_of, &|p| world_uv(&l, p));
+                    height_tint(plane, &warp, segs, x, y, lift.mesh(s.key(), tex), lift_of, &|p| world_uv(&l, p));
                 }
             }
         }
@@ -1256,7 +1258,9 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
 
                 // Soft blend: the spilling floor fades out across the line, over the other
                 // floor, which first reaches a little way into the spilling floor's side.
-                let fw = if walled || detail == Detail::Low || a.rank == b.rank { 0.0 } else { border_feather(&a, &b) };
+                // A height change (not a slope) is a hard edge: floors never blend across it.
+                let cliff = a.height != b.height && !plane.slope(edge);
+                let fw = if walled || cliff || detail == Detail::Low || a.rank == b.rank { 0.0 } else { border_feather(&a, &b) };
                 if fw > 0.0 {
                     let top = over_of(&a, &b);
                     let (low, st) = if std::ptr::eq(top, &a) { (&b, 1.0f32) } else { (&a, -1.0f32) };
@@ -1338,14 +1342,16 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                         // Blend: a floor that spills over both neighbours fades out round the
                         // corner; a floor that both spill over fades in round it.
                         let diag = &sides[1 - qy][1 - qx];
-                        let spills = |t: &Side, o: &Side| t.rank != o.rank && std::ptr::eq(over_of(t, o), t) && border_feather(t, o) > 0.0;
+                        // Only across lines that blend (not across a height change).
+                        let level = |e: Edge, t: &Side, o: &Side| t.height == o.height || plane.slope(e);
+                        let spills = |t: &Side, o: &Side, e: Edge| t.rank != o.rank && level(e, t, o) && std::ptr::eq(over_of(t, o), t) && border_feather(t, o) > 0.0;
                         let fan = |o: &Side| (border_feather(q, o), border_inset(q, o));
                         let (fh, fv) = (fan(hn), fan(vn));
                         let inset = fh.1.min(fv.1);
                         let line = fade_line(inset, p);
                         let fw = fade_width(fh.0.min(fv.0), line, border_amp(q, hn).max(border_amp(q, vn)), p);
                         let patchy = patchiness(fh.0.min(fv.0));
-                        if diag.rank != q.rank && spills(q, hn) && spills(q, vn) {
+                        if diag.rank != q.rank && spills(q, hn, e_h) && spills(q, vn, e_v) {
                             if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
                                 let m = over.mesh(q.key(), tex);
                                 for j in 0..STEPS_OUT {
@@ -1354,7 +1360,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                                 }
                             }
                         }
-                        if inset >= 1e-3 && diag.rank != q.rank && spills(hn, q) && spills(vn, q) {
+                        if inset >= 1e-3 && diag.rank != q.rank && spills(hn, q, e_h) && spills(vn, q, e_v) {
                             if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
                                 let m = ext.mesh(q.key(), tex);
                                 for j in 0..STEPS_IN {
@@ -1489,6 +1495,11 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
         pts: Vec<Pos2>,
         bounds: Rect,
         diff: i32,
+        /// The lower side is right of or below the higher (it gets the cast shadow).
+        cast: bool,
+        vertical: bool,
+        /// Where the line starts (its top or left end, before tearing).
+        start: f32,
     }
     let res: f32 = match detail {
         Detail::Low => 10.0,
@@ -1527,7 +1538,7 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
                         }
                         let pts: Vec<Pos2> = (0..=segs).map(|k| warp.at(edge_point(vertical, ex, ey, k, segs))).collect();
                         let bounds = Rect::from_points(&pts);
-                        cliffs.push(Cliff { pts, bounds, diff: high.height - low.height });
+                        cliffs.push(Cliff { pts, bounds, diff: high.height - low.height, cast: a.height > b.height, vertical, start: if vertical { ey as f32 } else { ex as f32 } });
                         Some(cliffs.len() - 1)
                     });
                     if let Some(i) = i {
@@ -1588,7 +1599,12 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
                     if c.bounds.distance_to_pos(p) >= CLIFF_REACH {
                         continue;
                     }
-                    a = a.max(cliff_alpha(c.diff, dist(p, &c.pts)));
+                    // The cast shadow falls down and to the right: none above / left of the
+                    // line's start (a short fade instead of a cut).
+                    let lead = if c.cast { smooth(((if c.vertical { p.y } else { p.x }) - c.start + 0.05) / 0.15) } else { 1.0 };
+                    if lead > 0.0 {
+                        a = a.max(lead * cliff_alpha(c.diff, dist(p, &c.pts), c.cast));
+                    }
                 }
                 if a > 0.0 {
                     pixels[(ty + j) * iw + tx + i] = Color32::from_black_alpha((a * 255.0).round() as u8);
