@@ -607,11 +607,17 @@ fn border_spacing(a: &Side, b: &Side) -> f32 {
     over_of(a, b).look.map_or(1.0, |l| l.spacing).clamp(0.3, 4.0)
 }
 
-/// Width of the soft blend across a border: the softer floor decides, but Crisp floors keep a
-/// sharp line. Straight floors blend too (their line stays straight, only the fade is soft).
+/// Width of the slight softening of a line next to a Crisp floor.
+const CRISP_FEATHER: f32 = 0.05;
+
+/// Width of the soft blend across a border: the softer floor decides, but Crisp floors keep an
+/// almost sharp line. Straight floors blend too (their line stays straight, only the fade is soft).
+
 fn border_feather(a: &Side, b: &Side) -> f32 {
     if crisp(a) || crisp(b) {
-        return 0.0;
+        // Even a Crisp line is softened over a few pixels, as in Floorplan Generator (about
+        // 3 of 64 pixels per square), so it does not look cut out.
+        return CRISP_FEATHER;
     }
     feather(fuzziness(a).max(fuzziness(b)))
 }
