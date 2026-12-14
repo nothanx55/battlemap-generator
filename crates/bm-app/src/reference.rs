@@ -121,6 +121,7 @@ impl RefView {
                     self.layer.draw_outlines(painter, clip, m, pi, env, origin, z);
                 } else {
                     let (frame, range) = self.layer.draw_floors(painter, clip, m, pi, env, origin, z);
+                    self.layer.draw_icons_under_grid(painter, m, pi, env, origin, z, range);
                     self.layer.draw_rest(painter, &frame, m, pi, env, origin, z, range);
                 }
             }

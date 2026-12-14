@@ -127,6 +127,10 @@ pub struct IconInstance {
     /// floor around them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub on_walls: bool,
+    /// Drawn under the grid lines (and under walls), like a part of the floor: rugs, stains,
+    /// markings on the ground.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub under_grid: bool,
 }
 
 fn full() -> f32 {
@@ -1035,10 +1039,16 @@ fn index_of(palette: &mut Vec<AssetRef>, r: AssetRef) -> u16 {
 /// (a 100 × 100 map is about 60 KB), so this is simple and reliable.
 #[derive(Default)]
 pub struct History {
-    // Each step holds the planes it changed (usually one).
-    undo: Vec<Vec<(usize, Plane)>>,
-    redo: Vec<Vec<(usize, Plane)>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     pub limit: usize,
+}
+
+/// One undo step: the planes it changed (usually one), or the whole map for changes beyond
+/// planes (terrain and icon lists, adding or deleting levels).
+enum Step {
+    Planes(Vec<(usize, Plane)>),
+    Whole(Box<Map>),
 }
 
 impl History {
@@ -1056,7 +1066,16 @@ impl History {
         if before.is_empty() {
             return;
         }
-        self.undo.push(before);
+        self.push(Step::Planes(before));
+    }
+
+    /// Call before a change to more than the planes (which images the map uses, its levels).
+    pub fn record_map(&mut self, before: &Map) {
+        self.push(Step::Whole(Box::new(before.clone())));
+    }
+
+    fn push(&mut self, step: Step) {
+        self.undo.push(step);
         if self.undo.len() > self.limit {
             self.undo.remove(0);
         }
@@ -1065,10 +1084,8 @@ impl History {
 
     /// Drops the last record if the action turned out to change nothing.
     pub fn discard_if_unchanged(&mut self, map: &Map) {
-        if let Some(step) = self.undo.last() {
-            if step.iter().all(|(i, p)| map.planes.get(*i) == Some(p)) {
-                self.undo.pop();
-            }
+        if self.undo.last().is_some_and(|s| s.matches(map)) {
+            self.undo.pop();
         }
     }
 
@@ -1094,23 +1111,74 @@ impl History {
     }
 }
 
-fn swap(from: &mut Vec<Vec<(usize, Plane)>>, to: &mut Vec<Vec<(usize, Plane)>>, map: &mut Map) -> bool {
-    let Some(step) = from.pop() else { return false };
-    let mut back = Vec::with_capacity(step.len());
-    for (i, plane) in step {
-        if let Some(slot) = map.planes.get_mut(i) {
-            back.push((i, std::mem::replace(slot, plane)));
+impl Step {
+    /// Would going back to this step change nothing?
+    fn matches(&self, map: &Map) -> bool {
+        match self {
+            Step::Planes(ps) => ps.iter().all(|(i, p)| map.planes.get(*i) == Some(p)),
+            Step::Whole(m) => {
+                m.planes == map.planes && m.terrain_palette == map.terrain_palette && m.icon_palette == map.icon_palette && m.references == map.references
+            }
         }
     }
-    if back.is_empty() {
-        return false;
+}
+
+/// Goes back (or forward) one step. Steps that would change nothing are skipped, so every
+/// undo does something visible.
+fn swap(from: &mut Vec<Step>, to: &mut Vec<Step>, map: &mut Map) -> bool {
+    while let Some(step) = from.pop() {
+        if step.matches(map) {
+            continue;
+        }
+        match step {
+            Step::Planes(ps) => {
+                let mut back = Vec::with_capacity(ps.len());
+                for (i, plane) in ps {
+                    if let Some(slot) = map.planes.get_mut(i) {
+                        back.push((i, std::mem::replace(slot, plane)));
+                    }
+                }
+                if back.is_empty() {
+                    continue;
+                }
+                to.push(Step::Planes(back));
+            }
+            Step::Whole(m) => {
+                let back = std::mem::replace(map, *m);
+                to.push(Step::Whole(Box::new(back)));
+            }
+        }
+        return true;
     }
-    to.push(back);
-    true
+    false
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn undo_skips_empty_steps_and_restores_whole_map_changes() {
+        use super::*;
+        let mut map = Map::new(4, 4, None);
+        let mut h = History::new(10);
+        // A real change, then a step that changed nothing.
+        h.record(0, &map.planes[0]);
+        map.planes[0].set_floor(1, 1, 3);
+        h.record(0, &map.planes[0]);
+        // A change to the levels: undone in one step.
+        h.record_map(&map);
+        map.planes.push(Plane::new("Up", 4, 4, 0));
+        assert!(h.undo(&mut map));
+        assert_eq!(map.planes.len(), 1);
+        // The empty step is skipped: this undo takes back the floor.
+        assert!(h.undo(&mut map));
+        assert_eq!(map.planes[0].floor_at(1, 1), NONE);
+        assert!(!h.undo(&mut map));
+        assert!(h.redo(&mut map));
+        assert_eq!(map.planes[0].floor_at(1, 1), 3);
+        assert!(h.redo(&mut map));
+        assert_eq!(map.planes.len(), 2);
+    }
+
     #[test]
     fn several_planes_undo_in_one_step() {
         use super::*;
@@ -1249,7 +1317,7 @@ mod tests {
         let mut p = Plane::new("p", 10, 10, NONE);
         p.icons.push(IconInstance {
             icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
-            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
         });
         // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
         let size = |_| (4.0, 1.0);

@@ -53,6 +53,8 @@ pub struct Settings {
     pub icon_sizes: BTreeMap<String, f32>,
     /// The user's order of library folders (see `Picker::order`).
     pub folder_order: BTreeMap<String, Vec<String>>,
+    /// Folders the room browser looks in for scheme files (besides those found on its own).
+    pub scheme_folders: Vec<PathBuf>,
     pub show_grid: bool,
     pub grid: crate::canvas::GridStyle,
     /// Copy open work with unsaved changes into the backups folder every few minutes.
@@ -114,6 +116,7 @@ impl Default for Settings {
             recent: Vec::new(),
             icon_sizes: BTreeMap::new(),
             folder_order: BTreeMap::new(),
+            scheme_folders: Vec::new(),
             show_grid: true,
             grid: Default::default(),
             autosave: true,
@@ -188,6 +191,8 @@ pub struct BattlemapApp {
     /// Autosave, backups and crash recovery.
     keep: crate::safekeeping::Safekeeping,
     backups_open: bool,
+    /// Draws the room shown in the room browser.
+    room_preview: crate::canvas::MapLayer,
     /// An informational message (not a problem).
     notice: Option<String>,
 }
@@ -312,6 +317,7 @@ impl BattlemapApp {
                 10,
             ),
             backups_open: false,
+            room_preview: Default::default(),
             notice: None,
         };
         app.keep.backups.keep = app.settings.backups_keep;
@@ -847,6 +853,29 @@ impl BattlemapApp {
         }
     }
 
+    /// Where the room browser looks for scheme files: the folders added for it, those of
+    /// schemes opened before, and the library folders (Floorplan Generator keeps its schemes in
+    /// its data folder, next to its terrain folder).
+    fn scheme_folders(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.settings.scheme_folders.clone();
+        let is_scheme = |p: &std::path::Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("doer") || e.eq_ignore_ascii_case("bmscheme"));
+        let opened = self.generator.as_ref().and_then(|g| g.path.clone());
+        for p in self.settings.recent.iter().chain(opened.iter()).filter(|p| is_scheme(p)) {
+            if let Some(d) = p.parent() {
+                out.push(d.to_path_buf());
+            }
+        }
+        for r in &self.settings.roots {
+            out.push(r.path.clone());
+            if let Some(d) = r.path.parent() {
+                out.push(d.to_path_buf());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|p| seen.insert(p.clone()));
+        out
+    }
+
     fn remember(&mut self, path: &std::path::Path) {
         self.settings.recent.retain(|p| p != path);
         self.settings.recent.insert(0, path.to_path_buf());
@@ -921,6 +950,9 @@ impl BattlemapApp {
             if ok {
                 doc.dirty = true;
                 self.canvas.selected_icon = None;
+                self.canvas.plane = self.canvas.plane.min(doc.map.planes.len().saturating_sub(1));
+                // The step may have changed which images the map uses.
+                self.canvas.palette_changed();
             }
         }
     }
@@ -994,7 +1026,7 @@ impl BattlemapApp {
                     self.menu_open = false;
                     self.backups_open = true;
                 }
-                if ui.button("Room library…").on_hover_text("Rooms kept outside any scheme: copy them between schemes").clicked() {
+                if ui.button("Rooms…").on_hover_text("Every room of every scheme: add them to the open scheme or put them on the map").clicked() {
                     self.menu_open = false;
                     self.room_lib.open = true;
                 }
@@ -1541,12 +1573,13 @@ impl BattlemapApp {
                             ui.text_edit_singleline(text);
                             if ui.button("Rename").clicked() {
                                 if let Some(t) = self.renaming_plane.take() {
+                                    doc.history.record(i, &doc.map.planes[i]);
                                     doc.map.planes[i].name = t;
                                     doc.dirty = true;
                                 }
                                 ui.close();
                             }
-                            if doc.map.planes.len() > 1 && ui.button("Delete plane (cannot be undone)").clicked() {
+                            if doc.map.planes.len() > 1 && ui.button("Delete plane").clicked() {
                                 delete = Some(i);
                                 ui.close();
                             }
@@ -1556,16 +1589,17 @@ impl BattlemapApp {
                         let base = &doc.map.planes[self.canvas.plane];
                         let n = doc.map.planes.len() + 1;
                         let plane = Plane::new(&format!("Level {n}"), base.width, base.height, NONE);
+                        doc.history.record_map(&doc.map);
                         doc.map.planes.push(plane);
                         self.canvas.plane = doc.map.planes.len() - 1;
                         self.canvas.selected_icon = None;
                         doc.dirty = true;
                     }
                     if let Some(i) = delete {
+                        doc.history.record_map(&doc.map);
                         doc.map.planes.remove(i);
                         self.canvas.plane = self.canvas.plane.min(doc.map.planes.len() - 1);
                         self.canvas.selected_icon = None;
-                        doc.history.clear();
                         doc.dirty = true;
                     }
                 });
@@ -1986,6 +2020,9 @@ impl BattlemapApp {
             if let Some(id) = out.picked_terrain {
                 self.picked(id);
             }
+            if out.drop_icon {
+                self.active_icon = None;
+            }
             if let Some(id) = out.picked_icon {
                 self.picked(id);
                 if out.picked_scale.is_some() {
@@ -2015,10 +2052,24 @@ impl BattlemapApp {
                 doc.dirty = true;
             }
             let c = &mut self.canvas;
+            // Key names belong to the open scheme; the key tools work on a copy.
+            match &self.generator {
+                Some(g) if c.keys.names != g.scheme.key_names => c.keys.names = g.scheme.key_names.clone(),
+                None if !c.keys.names.is_empty() => c.keys.names.clear(),
+                _ => {}
+            }
             if let (false, crate::canvas::Tool::Markers, Some(ms)) = (self.hide_ui, c.tool, &mut c.markers) {
-                let size = doc.map.planes.get(c.plane).map_or((0, 0), |p| (p.width, p.height));
-                if c.keys.window(&ctx, framed(), ms, &mut c.marker_number, &mut c.marker_kind, size) {
+                let plane = doc.map.planes.get(c.plane);
+                let size = plane.map_or((0, 0), |p| (p.width, p.height));
+                let in_room = |x: u32, y: u32| plane.is_some_and(|p| x < p.width && y < p.height && p.floor_at(x, y) != NONE);
+                if c.keys.window(&ctx, framed(), ms, &mut c.marker_number, &mut c.marker_kind, size, &in_room) {
                     doc.dirty = true;
+                }
+                if let Some(g) = &mut self.generator {
+                    if c.keys.names != g.scheme.key_names {
+                        g.scheme.key_names = c.keys.names.clone();
+                        g.dirty = true;
+                    }
                 }
             }
         }
@@ -2030,6 +2081,7 @@ impl BattlemapApp {
                 if let Some((kind, slot)) = self.missing.replacing.take() {
                     if let (Some(doc), Some(asset)) = (&mut self.doc, self.assets.get(id as usize)) {
                         if asset.kind == kind {
+                            doc.history.record_map(&doc.map);
                             crate::missing::replace(&mut doc.map, kind, slot, asset, self.missing.size_factor());
                             doc.dirty = true;
                             self.canvas.library_changed();
@@ -2078,8 +2130,8 @@ impl BattlemapApp {
                     self.picker.show_for_replacement(kind, format!("Choose a replacement for \"{name}\"."), hint);
                 }
                 Some(crate::missing::MissingAction::RemoveIcons(slot)) => {
+                    doc.history.record_map(&doc.map);
                     crate::missing::remove_icons(&mut doc.map, slot);
-                    doc.history.clear();
                     doc.dirty = true;
                 }
                 Some(crate::missing::MissingAction::AddFolder) => {
@@ -2176,7 +2228,35 @@ impl BattlemapApp {
             None => {}
         }
         let editing_lib = self.doc.as_ref().and_then(|d| d.library_room.clone());
-        match self.room_lib.ui(&ctx, framed(), self.generator.is_some(), editing_lib.as_deref()) {
+        let folders = self.scheme_folders();
+        let (assets, roots, index) = (&self.assets, &self.settings.roots, &self.index);
+        let (terrain_tex, icon_tex, layer) = (&mut self.terrain_tex, &mut self.icon_tex, &mut self.room_preview);
+        let mut preview = |painter: &egui::Painter, rect: egui::Rect, room: &bm_core::scheme::Room, changed: bool| {
+            if changed {
+                layer.invalidate();
+            }
+            let Some(plane) = room.map.planes.first() else { return };
+            let (w, h) = (plane.width.max(1) as f32, plane.height.max(1) as f32);
+            let z = (rect.width() / w).min(rect.height() / h);
+            let origin = rect.center() - egui::vec2(w, h) * z * 0.5;
+            let mut env = Env { assets, roots, index, terrain_tex: &mut *terrain_tex, icon_tex: &mut *icon_tex, active_terrain: None, active_icon: None };
+            let (frame, range) = layer.draw_floors(painter, rect, &room.map, 0, &mut env, origin, z);
+            layer.draw_icons_under_grid(painter, &room.map, 0, &mut env, origin, z, range);
+            layer.draw_rest(painter, &frame, &room.map, 0, &mut env, origin, z, range);
+            for m in room.markers.iter().filter(|m| m.kind != bm_core::scheme::MarkerKind::Blocked) {
+                let c = origin + egui::vec2(m.x as f32 + 0.5, m.y as f32 + 0.5) * z;
+                let col = crate::keys::key_color(m.number);
+                painter.circle(c, (z * 0.3).clamp(3.0, 8.0), col, egui::Stroke::new(1.0, Color32::BLACK));
+            }
+        };
+        match self.room_lib.ui(&ctx, framed(), self.generator.is_some(), editing_lib.as_deref(), &folders, &mut preview) {
+            Some(crate::rooms::RoomAction::AddFolder(p)) => {
+                if !self.settings.scheme_folders.contains(&p) {
+                    self.settings.scheme_folders.push(p);
+                    self.settings.save();
+                }
+            }
+            Some(crate::rooms::RoomAction::OpenScheme(p)) => self.open_map(p),
             Some(crate::rooms::RoomAction::AddToScheme(r)) => {
                 if let Some(g) = &mut self.generator {
                     g.add_room(r);

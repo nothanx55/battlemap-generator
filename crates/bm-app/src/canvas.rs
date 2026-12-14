@@ -99,7 +99,7 @@ impl Tool {
                 "P: pick the height patch under the cursor (its own edges)",
             ],
             Tool::Icon => &[
-                "Click to place · Right click: pick icon under cursor",
+                "Click to place · Right click: pick the icon under the cursor, or on empty ground put the icon away",
                 "Ctrl+right click: cut a placed icon (to place again)",
                 "Shift+right click: select a placed icon and edit it",
                 "X: rotate (Shift+X: step) · Ctrl+wheel: rotate",
@@ -145,6 +145,8 @@ pub struct Output {
     pub picked_icon: Option<u32>,
     /// Size of the icon picked or cut with the right mouse button.
     pub picked_scale: Option<f32>,
+    /// Right click on empty ground with the Icons tool: put the icon in hand away.
+    pub drop_icon: bool,
     /// An icon was placed: its type and size (to remember the size for next time).
     pub placed: Option<(u32, f32)>,
     pub changed: bool,
@@ -197,6 +199,7 @@ pub struct Canvas {
     pub ghost_opacity: f32,
     /// Icons put down show only on walls.
     pub ghost_on_walls: bool,
+    pub ghost_under_grid: bool,
     /// Walls tool: build walls or put windows in them.
     pub wall_mode: WallMode,
     pub window_align: WindowAlign,
@@ -294,6 +297,7 @@ impl Default for Canvas {
             ghost_glow: true,
             ghost_opacity: 1.0,
             ghost_on_walls: false,
+            ghost_under_grid: false,
             wall_mode: WallMode::Build,
             window_align: WindowAlign::Middle,
             window_size: 0.5,
@@ -392,6 +396,11 @@ impl Canvas {
     /// Call after the library changes, so map references are looked up again.
     pub fn library_changed(&mut self) {
         self.layer.invalidate();
+    }
+
+    /// The map's image lists may have changed (undo): look them up again, keeping what is drawn.
+    pub fn palette_changed(&mut self) {
+        self.layer.resolved_key = (usize::MAX, 0, 0);
     }
 
     /// Number of map references not found in the library.
@@ -566,6 +575,7 @@ impl Canvas {
                 _ => {}
             }
             if !self.ghost_glow { flags.push("no shadow"); }
+            if self.ghost_under_grid { flags.push("under the grid"); }
             ui.label(egui::RichText::new(format!("angle {:.0}° · size {size} · {}", self.ghost_angle, flags.join(" · "))).small());
             if self.tool == Tool::Icon {
                 ui.horizontal(|ui| {
@@ -576,6 +586,8 @@ impl Canvas {
                 .on_hover_text("Icons put down are this see-through (smoke, stains, light pools)");
                 ui.checkbox(&mut self.ghost_on_walls, "Only on walls")
                     .on_hover_text("Icons put down show only where they cover a wall (cracks, damage, stains)");
+                ui.checkbox(&mut self.ghost_under_grid, "Under the grid")
+                    .on_hover_text("Icons put down lie under the grid lines (and walls), like part of the floor: rugs, stains, markings");
             }
         }
         if matches!(self.tool, Tool::Icon | Tool::Select) {
@@ -598,6 +610,9 @@ impl Canvas {
                 ui.horizontal(|ui| {
                     ui.label("Number");
                     ui.add(egui::DragValue::new(&mut self.marker_number).range(1..=99));
+                    if let Some(name) = self.keys.name(self.marker_number) {
+                        ui.label(egui::RichText::new(name).strong().color(crate::keys::key_color(self.marker_number)));
+                    }
                 })
                 .response
                 .on_hover_text("A room's key only fits a Foundation socket with the same number");
@@ -863,6 +878,10 @@ impl Canvas {
         changed |= ui
             .checkbox(&mut ic.on_walls, "Only on walls")
             .on_hover_text("Shown only where it covers a wall, so cracks and stains never spill onto the floor")
+            .changed();
+        changed |= ui
+            .checkbox(&mut ic.under_grid, "Under the grid")
+            .on_hover_text("Lies under the grid lines (and walls), like part of the floor: rugs, stains, markings")
             .changed();
         let mut link_action = None;
         if self.markers.is_some() {
@@ -1190,7 +1209,7 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid,
                         };
                         draw_icon(&painter, env, Some(id), &ghost, origin, self.zoom, 0.6);
                     }
@@ -1745,6 +1764,10 @@ impl Canvas {
         // Right click picks what is under the cursor (except where it has its own meaning).
         let picks = !primary && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
         if picks {
+            if self.tool == Tool::Select {
+                // Picking something else lets go of the selected icon (picking it again re-selects it).
+                self.selected_icon = None;
+            }
             let (ctrl, shift) = (self.ctrl_held, self.shift_held);
             let (resolved, icon_tex) = (&self.layer.resolved_icons, &*env.icon_tex);
             // Terrain tools pick the terrain even under icons (Shift / Ctrl + right click still
@@ -1785,6 +1808,7 @@ impl Canvas {
                 self.ghost_glow = ic.glow;
                 self.ghost_opacity = ic.opacity;
                 self.ghost_on_walls = ic.on_walls;
+                self.ghost_under_grid = ic.under_grid;
                 self.ghost_layer = ic.layer;
                 if ctrl {
                     // Cut: take it off the map, ready to be placed somewhere else.
@@ -1793,6 +1817,12 @@ impl Canvas {
                     self.selected_icon = None;
                     out.changed = true;
                 }
+                return;
+            }
+            if self.tool == Tool::Icon {
+                // Nothing to pick up here: empty the hand.
+                out.drop_icon = true;
+                self.selected_icon = None;
                 return;
             }
             if self.tool == Tool::Elevation {
@@ -1907,7 +1937,7 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid,
                 });
                 out.placed = Some((id, scale));
                 out.changed = true;
@@ -2112,6 +2142,7 @@ impl Canvas {
         }
 
         let (frame, range) = self.layer.draw_floors(painter, clip, map, self.plane, env, origin, z);
+        self.layer.draw_icons_under_grid(painter, map, self.plane, env, origin, z, range);
         if self.show_grid && z >= 6.0 {
             self.draw_grid(painter, range, &to_screen);
         }
@@ -2416,8 +2447,40 @@ impl MapLayer {
 
     /// Icons below walls, walls, then the other icons.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_rest(&self, painter: &egui::Painter, frame: &Frame, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, (x0, x1, y0, y1): (u32, u32, u32, u32)) {
+    /// Icons that lie under the grid (drawn right after the floors).
+    pub fn draw_icons_under_grid(&self, painter: &egui::Painter, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, range: (u32, u32, u32, u32)) {
+        if map.planes[pi].icons.iter().any(|ic| ic.under_grid) {
+            self.draw_icons(painter, map, pi, env, origin, z, range, true);
+        }
+    }
+
+    /// Icons (except those under the grid), with the walls between those under and over walls.
+    pub fn draw_rest(&self, painter: &egui::Painter, frame: &Frame, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, range: (u32, u32, u32, u32)) {
+        self.draw_icons(painter, map, pi, env, origin, z, range, false);
+        self.renderer.draw_walls(painter, frame);
+        self.draw_icons_over_walls(painter, map, pi, env, origin, z, range);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_icons_over_walls(&self, painter: &egui::Painter, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, range: (u32, u32, u32, u32)) {
+        self.icons_pass(painter, map, pi, env, origin, z, range, &|ic| ic.above_walls && !ic.under_grid);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_icons(&self, painter: &egui::Painter, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, range: (u32, u32, u32, u32), under_grid: bool) {
+        if under_grid {
+            self.icons_pass(painter, map, pi, env, origin, z, range, &|ic| ic.under_grid);
+        } else {
+            self.icons_pass(painter, map, pi, env, origin, z, range, &|ic| !ic.above_walls && !ic.under_grid);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn icons_pass(&self, painter: &egui::Painter, map: &Map, pi: usize, env: &mut Env, origin: Pos2, z: f32, (x0, x1, y0, y1): (u32, u32, u32, u32), which: &dyn Fn(&IconInstance) -> bool) {
         let plane = &map.planes[pi];
+        if !plane.icons.iter().any(which) {
+            return;
+        }
         let visible = |ic: &IconInstance| {
             let r = 4.0 * ic.scale.max(1.0) + 8.0;
             ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32
@@ -2425,7 +2488,7 @@ impl MapLayer {
         let order = plane.draw_order();
         // Icons kept to the walls: the walls' rectangles on screen (edge walls and squares
         // painted with a wall terrain).
-        let walls: Option<Vec<Rect>> = plane.icons.iter().any(|ic| ic.on_walls && visible(ic)).then(|| {
+        let walls: Option<Vec<Rect>> = plane.icons.iter().any(|ic| ic.on_walls && which(ic) && visible(ic)).then(|| {
             let mut rects: Vec<Rect> = crate::render::wall_pieces(plane, x0, (x1 + 1).min(plane.width + 1), y0, (y1 + 1).min(plane.height + 1))
                 .into_iter()
                 .map(|(_, _, r)| r)
@@ -2445,11 +2508,7 @@ impl MapLayer {
             let w = if ic.on_walls { Some(walls.as_deref().unwrap_or(&[])) } else { None };
             draw_icon_in(painter, env, self.icon_asset(ic.icon), ic, origin, z, 1.0, w);
         };
-        for &i in order.iter().filter(|&&i| !plane.icons[i].above_walls && visible(&plane.icons[i])) {
-            draw(&plane.icons[i]);
-        }
-        self.renderer.draw_walls(painter, frame);
-        for &i in order.iter().filter(|&&i| plane.icons[i].above_walls && visible(&plane.icons[i])) {
+        for &i in order.iter().filter(|&&i| which(&plane.icons[i]) && visible(&plane.icons[i])) {
             draw(&plane.icons[i]);
         }
     }

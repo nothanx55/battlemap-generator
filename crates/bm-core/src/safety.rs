@@ -435,7 +435,7 @@ mod tests {
         p.set_window(Edge::V { x: 2, y: 1 }, Some(WallWindow::on(Edge::V { x: 2, y: 1 }, WindowAlign::Middle, 0.5)));
         p.icons.push(IconInstance {
             icon: i, x: 2.5, y: 2.5, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false, above_walls: true, glow: true,
-            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false,
+            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
         });
         m
     }
@@ -577,6 +577,7 @@ mod tests {
         room.planes[0].floor.truncate(3);
         let mut s = Scheme {
             version: 1,
+            key_names: Default::default(),
             rooms: vec![crate::scheme::Room {
                 name: "Hall".into(),
                 rarity: crate::scheme::Rarity::Common,

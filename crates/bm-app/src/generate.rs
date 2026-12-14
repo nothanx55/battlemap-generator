@@ -218,10 +218,10 @@ impl GenerateDialog {
             *action = Some(SchemeAction::Place(sel));
         }
         ui.horizontal(|ui| {
-            if ui.add_enabled(n > 0, egui::Button::new("Copy to room library")).on_hover_text("Keep a copy outside this scheme, to add to other schemes").clicked() {
+            if ui.add_enabled(n > 0, egui::Button::new("Copy to My rooms")).on_hover_text("Keep a copy of your own, outside this scheme").clicked() {
                 *action = Some(SchemeAction::CopyToLibrary(sel));
             }
-            if ui.button("Room library…").on_hover_text("Rooms from other schemes, to add to this one").clicked() {
+            if ui.button("Rooms from other schemes…").on_hover_text("Browse every room of every scheme, to add to this one").clicked() {
                 *action = Some(SchemeAction::OpenLibrary);
             }
         });

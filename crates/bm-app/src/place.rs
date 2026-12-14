@@ -123,6 +123,7 @@ impl Placing {
         let mut p = painter.clone();
         p.set_opacity(0.6);
         let (frame, range) = self.layer.draw_floors(&p, clip, &self.shown, 0, env, o, z);
+        self.layer.draw_icons_under_grid(&p, &self.shown, 0, env, o, z, range);
         self.layer.draw_rest(&p, &frame, &self.shown, 0, env, o, z, range);
         let (w, h) = self.size();
         let area = Rect::from_min_size(o, vec2(w as f32, h as f32) * z);
@@ -187,7 +188,7 @@ mod tests {
     fn icon(x: f32, y: f32) -> IconInstance {
         IconInstance {
             icon: 0, x, y, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false, above_walls: true, glow: false,
-            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false,
+            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
         }
     }
 

@@ -39,6 +39,14 @@ pub struct KeyTools {
     from: u32,
     to: u32,
     set_number: u32,
+    /// What each key number stands for (a copy of the open scheme's names; see
+    /// `Scheme::key_names`).
+    pub names: BTreeMap<u32, String>,
+    /// Show the names beside the keys on the map.
+    pub show_names: bool,
+    grid_key: u32,
+    grid_spacing: u32,
+    grid_replace: bool,
 }
 
 impl Default for KeyTools {
@@ -60,6 +68,11 @@ impl Default for KeyTools {
             from: 1,
             to: 2,
             set_number: 1,
+            names: BTreeMap::new(),
+            show_names: true,
+            grid_key: 1,
+            grid_spacing: 5,
+            grid_replace: true,
         }
     }
 }
@@ -190,8 +203,13 @@ impl KeyTools {
 
     /// Forget everything tied to one room (when another is opened).
     pub fn reset(&mut self) {
-        let mode = self.mode;
-        *self = Self { mode, ..Self::default() };
+        let (mode, show_names, names) = (self.mode, self.show_names, std::mem::take(&mut self.names));
+        *self = Self { mode, show_names, names, ..Self::default() };
+    }
+
+    /// The name given to a key number, if any.
+    pub fn name(&self, n: u32) -> Option<&str> {
+        self.names.get(&n).map(|s| s.trim()).filter(|s| !s.is_empty())
     }
 
     // ------------------------------------------------------------------ drawing
@@ -205,10 +223,11 @@ impl KeyTools {
             let alpha = |c: Color32| c.gamma_multiply(a);
             match m.kind {
                 MarkerKind::Blocked => {
-                    painter.rect_filled(r, 0.0, alpha(Color32::from_rgba_unmultiplied(200, 40, 40, 70)));
-                    if z >= 10.0 {
-                        let s = Stroke::new(1.5, alpha(Color32::from_rgba_unmultiplied(255, 90, 90, 200)));
-                        let d = r.shrink(r.width() * 0.3);
+                    // Only a cross in the middle, so what lies on the square stays visible.
+                    let d = r.shrink(r.width() * 0.3);
+                    let w = (z * 0.06).clamp(1.5, 3.5);
+                    for (s, c) in [(w + 2.0, Color32::from_black_alpha(150)), (w, Color32::from_rgb(235, 60, 60))] {
+                        let s = Stroke::new(s, alpha(c));
                         painter.line_segment([d.left_top(), d.right_bottom()], s);
                         painter.line_segment([d.right_top(), d.left_bottom()], s);
                     }
@@ -228,7 +247,35 @@ impl KeyTools {
                 }
             }
             if self.selected.contains(&(m.x, m.y)) {
-                painter.rect_stroke(r.shrink(1.0), 2.0, Stroke::new(2.0, Color32::from_rgb(90, 220, 255)), egui::StrokeKind::Inside);
+                // Selected: a bright ring around the marker, wide enough to see from afar.
+                let rad = (r.width() * 0.5).max(7.0) + 2.0;
+                painter.circle_stroke(r.center(), rad + 1.5, Stroke::new(5.0, Color32::from_black_alpha(160)));
+                painter.circle_stroke(r.center(), rad + 1.5, Stroke::new(3.0, Color32::from_rgb(90, 220, 255)));
+            }
+        }
+        // Key names above the keys, at a fixed size on screen so they stay readable when zoomed
+        // out (one label per group of touching keys with the same number, so they do not pile up).
+        if self.show_names && !self.names.is_empty() {
+            let font = egui::FontId::proportional(12.5);
+            let mut labelled: Vec<(u32, Pos2)> = Vec::new();
+            for m in ms.iter().filter(|m| m.kind != MarkerKind::Blocked && self.shown(m)) {
+                let Some(name) = self.name(m.number) else { continue };
+                let faded = self.focus.is_some_and(|f| m.number != f);
+                let c = to_screen(m.x as f32 + 0.5, m.y as f32);
+                // Skip a label that would sit on top of one already drawn for the same number.
+                if labelled.iter().any(|&(n, p)| n == m.number && (p - c).length() < 60.0) {
+                    continue;
+                }
+                labelled.push((m.number, c));
+                let rad = (z * 0.38).max(3.5);
+                let anchor = to_screen(m.x as f32 + 0.5, m.y as f32 + 0.5) - vec2(0.0, rad + 4.0);
+                let a = if faded { 0.2 } else { 1.0 };
+                let galley = painter.layout_no_wrap(name.to_string(), font.clone(), Color32::WHITE.gamma_multiply(a));
+                let size = galley.size();
+                let rect = Rect::from_center_size(anchor - vec2(0.0, size.y * 0.5 + 2.0), size + vec2(10.0, 4.0));
+                let fill = key_color(m.number);
+                painter.rect(rect, 4.0, Color32::from_black_alpha(200).gamma_multiply(a), Stroke::new(1.5, fill.gamma_multiply(a)), egui::StrokeKind::Inside);
+                painter.galley(rect.center() - size * 0.5, galley, Color32::WHITE.gamma_multiply(a));
             }
         }
         if let Some(b) = self.band {
@@ -423,7 +470,8 @@ impl KeyTools {
     // ------------------------------------------------------------------ window
 
     /// The "Keys" window. Returns true if markers changed.
-    pub fn window(&mut self, ctx: &egui::Context, frame: egui::Frame, ms: &mut Vec<Marker>, paint_number: &mut u32, paint_kind: &mut MarkerKind, (w, h): (u32, u32)) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn window(&mut self, ctx: &egui::Context, frame: egui::Frame, ms: &mut Vec<Marker>, paint_number: &mut u32, paint_kind: &mut MarkerKind, (w, h): (u32, u32), in_room: &dyn Fn(u32, u32) -> bool) -> bool {
         let mut changed = false;
         let now = ctx.input(|i| i.time);
         // number -> (normal, priority, positions sorted by row then column)
@@ -448,71 +496,132 @@ impl KeyTools {
             .resizable(false)
             .default_pos(pos2(screen.min.x + 10.0, 290.0))
             .show(ctx, |ui| {
-                ui.set_width(330.0);
-                ui.label(egui::RichText::new("Click a number to paint with it. Find jumps to each key in turn.").small().weak());
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    for (&n, (normal, prio, pos)) in &numbers {
-                        ui.horizontal(|ui| {
-                            if swatch(ui, n, *prio > 0 && *normal == 0).on_hover_text("Paint with this number").clicked() {
-                                *paint_number = n;
-                                if *paint_kind == MarkerKind::Blocked {
-                                    *paint_kind = MarkerKind::Key;
-                                }
-                                self.mode = MarkerMode::Paint;
-                            }
-                            let count = if *prio > 0 { format!("{normal} + {prio} priority") } else { format!("{normal}") };
-                            ui.add_sized(vec2(78.0, 18.0), egui::Label::new(count));
-                            let only = self.focus == Some(n);
-                            if ui.selectable_label(only, "Only").on_hover_text("Fade all other markers").clicked() {
-                                self.focus = if only { None } else { Some(n) };
-                                self.hidden.remove(&n);
-                            }
-                            let hidden = self.hidden.contains(&n);
-                            if ui.selectable_label(hidden, "Hide").clicked() {
-                                if hidden { self.hidden.remove(&n); } else { self.hidden.insert(n); }
-                            }
-                            let i = self.find_at.get(&n).copied();
-                            let mut go = |i: usize| {
-                                let (x, y) = pos[i];
-                                self.find_at.insert(n, i);
-                                self.fly_to = Some((x as f32 + 0.5, y as f32 + 0.5));
-                                self.flash = Some(((x, y), now));
-                            };
-                            if ui.small_button("<").on_hover_text("Previous one").clicked() {
-                                go(i.map_or(pos.len() - 1, |i| (i + pos.len() - 1) % pos.len()));
-                            }
-                            if ui.small_button("Find >").on_hover_text("Jump to the next one").clicked() {
-                                go(i.map_or(0, |i| (i + 1) % pos.len()));
-                            }
-                            if let Some(i) = i.filter(|&i| i < pos.len()) {
-                                ui.label(egui::RichText::new(format!("{}/{}", i + 1, pos.len())).small());
-                            }
-                        });
-                        // A few keys: list where they are.
-                        if pos.len() <= 6 {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_space(28.0);
-                                for (k, &(x, y)) in pos.iter().enumerate() {
-                                    if ui.small_button(format!("{x}, {y}")).on_hover_text("Go there").clicked() {
-                                        self.find_at.insert(n, k);
-                                        self.fly_to = Some((x as f32 + 0.5, y as f32 + 0.5));
-                                        self.flash = Some(((x, y), now));
+                ui.set_width(372.0);
+                ui.label(egui::RichText::new("Click a key to paint with it · give it a name to remember what it is for").small().weak());
+                // Every number used, named, or being painted with.
+                let mut rows: Vec<u32> = numbers.keys().copied().collect();
+                rows.extend(self.names.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, _)| *k));
+                if *paint_kind != MarkerKind::Blocked {
+                    rows.push(*paint_number);
+                }
+                rows.sort_unstable();
+                rows.dedup();
+                let painting = (*paint_kind != MarkerKind::Blocked && self.mode == MarkerMode::Paint).then_some(*paint_number);
+                let accent = Color32::from_rgb(90, 220, 255);
+                egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for &n in &rows {
+                        let (normal, prio, pos) = numbers.get(&n).map_or((0, 0, &[][..]), |(a, b, p)| (*a, *b, p.as_slice()));
+                        let current = painting == Some(n);
+                        let row = egui::Frame::new()
+                            .fill(if current { Color32::from_rgba_unmultiplied(90, 220, 255, 28) } else { Color32::from_white_alpha(6) })
+                            .stroke(if current { Stroke::new(1.5, accent) } else { Stroke::NONE })
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(6, 3));
+                        row.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if swatch(ui, n, prio > 0 && normal == 0).on_hover_text("Paint with this key").clicked() {
+                                    *paint_number = n;
+                                    if *paint_kind == MarkerKind::Blocked {
+                                        *paint_kind = MarkerKind::Key;
                                     }
+                                    self.mode = MarkerMode::Paint;
+                                }
+                                let name = self.names.entry(n).or_default();
+                                ui.add(egui::TextEdit::singleline(name).hint_text("name").desired_width(118.0))
+                                    .on_hover_text("What this key is for; shared by every room of the scheme");
+                                if self.names.get(&n).is_some_and(|v| v.is_empty()) {
+                                    self.names.remove(&n);
+                                }
+                                let count = match (normal, prio) {
+                                    (0, 0) => egui::RichText::new("none").weak(),
+                                    (a, 0) => egui::RichText::new(format!("× {a}")).strong(),
+                                    (a, p) => egui::RichText::new(format!("× {a} + {p}!")).strong(),
+                                };
+                                let c = ui.add_sized(vec2(64.0, 18.0), egui::Label::new(count));
+                                if prio > 0 {
+                                    c.on_hover_text(format!("{normal} keys and {prio} priority keys (filled first)"));
+                                }
+                                let only = self.focus == Some(n);
+                                if ui.selectable_label(only, "Only").on_hover_text("Fade all other keys").clicked() {
+                                    self.focus = if only { None } else { Some(n) };
+                                    self.hidden.remove(&n);
+                                }
+                                let hidden = self.hidden.contains(&n);
+                                if ui.selectable_label(hidden, "Hide").on_hover_text("Do not show these keys on the map").clicked() {
+                                    if hidden { self.hidden.remove(&n); } else { self.hidden.insert(n); }
+                                }
+                                if ui.add_enabled(!pos.is_empty(), egui::Button::new("Find").small()).on_hover_text("Jump to the next one").clicked() {
+                                    let i = self.find_at.get(&n).map_or(0, |i| (i + 1) % pos.len());
+                                    let (x, y) = pos[i];
+                                    self.find_at.insert(n, i);
+                                    self.fly_to = Some((x as f32 + 0.5, y as f32 + 0.5));
+                                    self.flash = Some(((x, y), now));
                                 }
                             });
-                        }
+                        });
+                        ui.add_space(2.0);
                     }
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(24.0, 20.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect.shrink2(vec2(4.0, 2.0)), 2.0, Color32::from_rgba_unmultiplied(200, 40, 40, 140));
-                        ui.add_sized(vec2(78.0, 18.0), egui::Label::new(format!("{blocked} blocked")));
-                        ui.toggle_value(&mut self.blocked_hidden, "Hide");
+                    let bf = egui::Frame::new()
+                        .fill(if *paint_kind == MarkerKind::Blocked { Color32::from_rgba_unmultiplied(235, 60, 60, 30) } else { Color32::from_white_alpha(6) })
+                        .stroke(if *paint_kind == MarkerKind::Blocked { Stroke::new(1.5, Color32::from_rgb(235, 60, 60)) } else { Stroke::NONE })
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(6, 3));
+                    bf.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 20.0), egui::Sense::click());
+                            let d = rect.shrink2(vec2(7.0, 5.0));
+                            let st = Stroke::new(2.0, Color32::from_rgb(235, 60, 60));
+                            ui.painter().line_segment([d.left_top(), d.right_bottom()], st);
+                            ui.painter().line_segment([d.right_top(), d.left_bottom()], st);
+                            if resp.on_hover_text("Paint blocked squares").clicked() {
+                                *paint_kind = MarkerKind::Blocked;
+                                self.mode = MarkerMode::Paint;
+                            }
+                            ui.add_sized(vec2(118.0, 18.0), egui::Label::new("Blocked"));
+                            ui.add_sized(vec2(64.0, 18.0), egui::Label::new(egui::RichText::new(format!("× {blocked}")).strong()));
+                            ui.add_space(36.0);
+                            ui.toggle_value(&mut self.blocked_hidden, "Hide");
+                        });
                     });
                 });
-                if numbers.is_empty() {
-                    ui.label(egui::RichText::new("No keys yet.").weak());
-                }
+                ui.checkbox(&mut self.show_names, "Show key names on the map");
 
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Key grid").strong());
+                    ui.label("key");
+                    ui.add(egui::DragValue::new(&mut self.grid_key).range(1..=99));
+                    ui.label("every");
+                    ui.add(egui::DragValue::new(&mut self.grid_spacing).range(1..=50).suffix(" sq"));
+                    let fill = ui.button("Fill").on_hover_text(
+                        "As in Floorplan Generator: divides the room into tiles of this size and puts the key in the \
+                         middle of each tile (only on squares that are part of the room). Good for Foundations.",
+                    );
+                    if fill.clicked() {
+                        self.snapshot(ms);
+                        let (k, sp) = (self.grid_key, self.grid_spacing.max(1));
+                        if self.grid_replace {
+                            ms.retain(|m| m.kind == MarkerKind::Blocked || m.number != k);
+                        }
+                        let mut ty = 0;
+                        while ty + sp <= h || (ty == 0 && sp > h) {
+                            let mut tx = 0;
+                            while tx + sp <= w || (tx == 0 && sp > w) {
+                                let (x, y) = ((tx + sp / 2).min(w - 1), (ty + sp / 2).min(h - 1));
+                                if in_room(x, y) {
+                                    ms.retain(|m| (m.x, m.y) != (x, y));
+                                    ms.push(Marker { x, y, kind: MarkerKind::Key, number: k });
+                                }
+                                tx += sp;
+                            }
+                            ty += sp;
+                        }
+                        changed = true;
+                    }
+                });
+                ui.checkbox(&mut self.grid_replace, egui::RichText::new("Remove this key's other markers first").small());
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("All keys");

@@ -86,6 +86,9 @@ pub struct Room {
 pub struct Scheme {
     pub version: u32,
     pub rooms: Vec<Room>,
+    /// What each key number stands for ("4: houses"), shared by all rooms of the scheme.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub key_names: std::collections::BTreeMap<u32, String>,
 }
 
 impl Scheme {
@@ -265,7 +268,7 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
                 above_walls: flags & illf::FLAG_OVER_WALLS != 0,
                 glow: flags & illf::FLAG_NO_SHADOW == 0,
                 layer: 0,
-                chance: chance.min(100) as u8, id: 0, link: None, opacity: 1.0, on_walls: false,
+                chance: chance.min(100) as u8, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
             });
         }
         if r.u16()? != 0xFFB3 {
@@ -274,7 +277,7 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
         map.planes[0].name = name.clone();
         rooms.push(Room { name, rarity, unique, rotate, map, markers });
     }
-    Ok(Scheme { version: 1, rooms })
+    Ok(Scheme { version: 1, rooms, key_names: Default::default() })
 }
 
 // ---------------------------------------------------------------- generator
@@ -696,7 +699,7 @@ mod tests {
         let s = r.map.terrain_index(AssetRef { path: "stone.png".into(), content: None, turn: Default::default() });
         r.map.planes[0].floor.iter_mut().for_each(|t| *t = s);
         r.markers.push(Marker { x: 1, y: 2, kind: MarkerKind::Key, number: 3 });
-        let scheme = Scheme { version: 1, rooms: vec![f, r] };
+        let scheme = Scheme { version: 1, rooms: vec![f, r], key_names: Default::default() };
         let (map, rep) = generate(&scheme, 7).unwrap();
         assert_eq!(rep.placed, 1);
         let p = &map.planes[0];
@@ -711,7 +714,7 @@ mod tests {
     fn linked_icons_follow_their_condition() {
         let ic = |id: u32, chance: u8, link: Option<IconLink>| IconInstance {
             icon: 0, x: 0.0, y: 0.0, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false,
-            above_walls: false, glow: true, layer: 0, chance, id, link, opacity: 1.0, on_walls: false,
+            above_walls: false, glow: true, layer: 0, chance, id, link, opacity: 1.0, on_walls: false, under_grid: false,
         };
         let icons = vec![
             ic(1, 50, None),
