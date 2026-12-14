@@ -1084,10 +1084,26 @@ fn warped_fan(m: &mut Mesh, warp: &Warp, p: Pos2, dir: Vec2, r0: f32, r1: f32, c
 }
 
 /// How much of the spilling floor shows at fraction t (0..1) across a blend (mottled in the
-/// middle, so it blends like paint rather than a gradient) at point p.
-fn top_share(t: f32, p: Pos2) -> f32 {
-    let mottle = 0.15 * noise2(0x6c8e_9cf5, p.x * 2.2 + t * 2.7, p.y * 2.2 - t * 1.9) * (std::f32::consts::PI * t).sin();
-    (1.0 - smooth(t) + mottle).clamp(0.0, 1.0)
+/// middle, so it blends like paint rather than a gradient) at point p. `patchy` (0..1, see
+/// `patchiness`): wide blends break up into clumps of one floor or the other with a short fade
+/// between, instead of a wide band where both show at half strength and look washed out.
+fn top_share(t: f32, p: Pos2, patchy: f32) -> f32 {
+    let n = noise2(0x6c8e_9cf5, p.x * 2.2 + t * 2.7, p.y * 2.2 - t * 1.9);
+    let bell = (std::f32::consts::PI * t).sin();
+    let soft = (1.0 - smooth(t) + 0.15 * n * bell).clamp(0.0, 1.0);
+    if patchy <= 0.0 {
+        return soft;
+    }
+    let fine = noise2(0x2f6b_a7c1, p.x * 4.6 - t * 3.1, p.y * 4.6 + t * 3.7);
+    let v = 1.0 - t + (0.34 * n + 0.1 * fine) * bell;
+    let clumps = smooth((v - 0.5) * 1.6 + 0.5);
+    soft + (clumps - soft) * patchy
+}
+
+/// How patchy a blend of width `fw` is (see `top_share`): none for narrow blends, fully for
+/// the softest.
+fn patchiness(fw: f32) -> f32 {
+    0.8 * smooth((fw - 0.6) / 0.8)
 }
 
 fn white(a: f32) -> Color32 {
@@ -1259,6 +1275,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                     // its own floor.
                     let (pts_in, w_in) = run_on(&pts, [0, 1].map(|e| past(e, top_sq, low)));
                     let (pts_out, w_out) = run_on(&pts, [0, 1].map(|e| past(e, low_sq, top)));
+                    let patchy = patchiness(fw);
                     let band = |m: &mut Mesh, pts: &[Pos2], w: &[f32], inside: bool, l: &Look| {
                         let len = pts.len();
                         let line: Vec<f32> = pts.iter().map(|p| fade_line(inset, *p)).collect();
@@ -1268,7 +1285,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                         let share = |j: usize| -> Vec<Color32> {
                             (0..len)
                                 .map(|i| {
-                                    let a = top_share(fade_t(line[i], j, inside), pts[i]);
+                                    let a = top_share(fade_t(line[i], j, inside), pts[i], patchy);
                                     white(if inside { 1.0 - a } else { a })
                                 })
                                 .collect()
@@ -1327,12 +1344,13 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                         let inset = fh.1.min(fv.1);
                         let line = fade_line(inset, p);
                         let fw = fade_width(fh.0.min(fv.0), line, border_amp(q, hn).max(border_amp(q, vn)), p);
+                        let patchy = patchiness(fh.0.min(fv.0));
                         if diag.rank != q.rank && spills(q, hn) && spills(q, vn) {
                             if let Some(l @ Look { tex: Some(tex), .. }) = q.look {
                                 let m = over.mesh(q.key(), tex);
                                 for j in 0..STEPS_OUT {
                                     let (t0, t1) = (fade_t(line, j, false), fade_t(line, j + 1, false));
-                                    warped_fan(m, &warp, p, dir, fw * (t0 - line), fw * (t1 - line), white(top_share(t0, p)), white(top_share(t1, p)), &|p| world_uv(&l, p));
+                                    warped_fan(m, &warp, p, dir, fw * (t0 - line), fw * (t1 - line), white(top_share(t0, p, patchy)), white(top_share(t1, p, patchy)), &|p| world_uv(&l, p));
                                 }
                             }
                         }
@@ -1341,7 +1359,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                                 let m = ext.mesh(q.key(), tex);
                                 for j in 0..STEPS_IN {
                                     let (t0, t1) = (fade_t(line, j, true), fade_t(line, j + 1, true));
-                                    warped_fan(m, &warp, p, dir, fw * (line - t1), fw * (line - t0), white(1.0 - top_share(t1, p)), white(1.0 - top_share(t0, p)), &|p| world_uv(&l, p));
+                                    warped_fan(m, &warp, p, dir, fw * (line - t1), fw * (line - t0), white(1.0 - top_share(t1, p, patchy)), white(1.0 - top_share(t0, p, patchy)), &|p| world_uv(&l, p));
                                 }
                             }
                         }
