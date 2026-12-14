@@ -43,6 +43,10 @@ pub struct Look {
     pub rank: u16,
     /// A patch with its own settings: its settings decide its borders.
     pub custom: bool,
+    /// Where the texture's pattern starts (as a share of one copy): ground at another height
+    /// shows another part of it, so a level does not look like the same ground carried on.
+    /// Set per square while building; zero on the map's base level.
+    pub shift: Vec2,
 }
 
 impl Look {
@@ -125,6 +129,9 @@ pub struct MapRenderer {
     blocks: HashMap<(usize, u32, u32), Block>,
     frame: u64,
     plane_size: (usize, u32, u32),
+    /// Pattern level of every square of the plane last drawn (see `pattern_levels`), with a
+    /// fingerprint of the heights and slopes it was worked out from.
+    pattern: (u64, Vec<i8>),
 }
 
 /// The visible blocks of one frame, ready to be drawn layer by layer.
@@ -185,6 +192,15 @@ impl MapRenderer {
             self.plane_size = (plane_index, plane.width, plane.height);
             self.blocks.retain(|k, _| k.0 != plane_index);
         }
+        let sig = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (plane_index, plane.width, plane.height, &plane.elevation, &plane.slopes_v, &plane.slopes_h).hash(&mut h);
+            h.finish()
+        };
+        if self.pattern.0 != sig || self.pattern.1.len() != (plane.width * plane.height) as usize {
+            self.pattern = (sig, pattern_levels(plane));
+        }
+        let pattern = std::mem::take(&mut self.pattern.1);
         let mut keys = Vec::new();
         let (bx0, bx1, by0, by1) = range;
         // Rebuilding many blocks at once (a zoom past a detail step, a big edit) is spread over
@@ -194,13 +210,13 @@ impl MapRenderer {
         for by in by0..by1 {
             for bx in bx0..bx1 {
                 let id = (plane_index, bx, by);
-                let key = content_key(plane, bx, by, detail);
+                let key = content_key(plane, &pattern, bx, by, detail);
                 let block = self.blocks.entry(id).or_default();
                 let fresh = block.key == key && block.looks_sig == looks_sig(&block.used, looks) && block.built;
                 if !fresh && block.built && start.elapsed().as_secs_f32() > REBUILD_BUDGET {
                     postponed = true;
                 } else if !fresh {
-                    *block = build_block(plane, looks, bx, by, detail);
+                    *block = build_block(plane, looks, &pattern, bx, by, detail);
                     block.key = key;
                     block.built = true;
                     block.looks_sig = looks_sig(&block.used, looks);
@@ -234,6 +250,7 @@ impl MapRenderer {
                 keys.push(id);
             }
         }
+        self.pattern.1 = pattern;
         if postponed {
             ctx.request_repaint();
         }
@@ -329,7 +346,7 @@ fn looks_sig(used: &[u16], looks: &[Option<Look>]) -> u64 {
 }
 
 /// Everything that can change a block's look, packed into one number.
-fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
+fn content_key(plane: &Plane, pattern: &[i8], bx: u32, by: u32, detail: Detail) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (plane.width, plane.height, detail).hash(&mut h);
     let m = REACH;
@@ -341,6 +358,7 @@ fn content_key(plane: &Plane, bx: u32, by: u32, detail: Detail) -> u64 {
         for x in x0..x1 {
             row.extend_from_slice(&plane.floor_at(x, y).to_le_bytes());
             row.push(plane.elevation_at(x, y) as u8);
+            row.push(pattern.get((y * plane.width + x) as usize).copied().unwrap_or(0) as u8);
         }
         row.hash(&mut h);
     }
@@ -549,9 +567,14 @@ struct Side {
 }
 
 impl Side {
-    fn of(plane: &Plane, looks: &[Option<Look>], x: u32, y: u32) -> Self {
+    /// The square at (x, y); `pattern` (from `pattern_levels`, or empty) sets where its
+    /// texture's pattern starts.
+    fn of(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], x: u32, y: u32) -> Self {
         let t = plane.floor_at(x, y);
-        let look = if t == NONE { None } else { looks.get(t as usize).copied().flatten() };
+        let mut look = if t == NONE { None } else { looks.get(t as usize).copied().flatten() };
+        if let (Some(l), Some(&level)) = (&mut look, pattern.get((y * plane.width + x) as usize)) {
+            l.shift = pattern_shift(level);
+        }
         let wall = look.is_some_and(|l| l.wall);
         let rank = look.map_or(t, |l| l.rank);
         Side { t, rank, height: plane.elevation_at(x, y) as i32 + if wall { 6 } else { 0 }, look }
@@ -665,7 +688,55 @@ fn world_uv(look: &Look, p: Pos2) -> Pos2 {
     for _ in 0..look.turn.quarters() {
         q = pos2(q.y, -q.x);
     }
-    pos2(q.x / look.repeat.0, q.y / look.repeat.1)
+    pos2(q.x / look.repeat.0 + look.shift.x, q.y / look.repeat.1 + look.shift.y)
+}
+
+/// The pattern level of every square (row by row): ground joined at one height, or across a
+/// slope, shares a level (the lowest height in it), so the texture's pattern runs on over
+/// ramps but starts afresh at every cliff.
+pub fn pattern_levels(plane: &Plane) -> Vec<i8> {
+    let (w, h) = (plane.width as usize, plane.height as usize);
+    let mut parent: Vec<u32> = (0..(w * h) as u32).collect();
+    fn root(p: &mut [u32], mut i: u32) -> u32 {
+        while p[i as usize] != i {
+            p[i as usize] = p[p[i as usize] as usize];
+            i = p[i as usize];
+        }
+        i
+    }
+    let elev = |x: usize, y: usize| plane.elevation_at(x as u32, y as u32);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as u32;
+            let join = |j: u32, p: &mut Vec<u32>| {
+                let (a, b) = (root(p, i), root(p, j));
+                if a != b {
+                    p[a.max(b) as usize] = a.min(b);
+                }
+            };
+            if x + 1 < w && (elev(x, y) == elev(x + 1, y) || plane.slope(Edge::V { x: x as u32 + 1, y: y as u32 })) {
+                join(i + 1, &mut parent);
+            }
+            if y + 1 < h && (elev(x, y) == elev(x, y + 1) || plane.slope(Edge::H { x: x as u32, y: y as u32 + 1 })) {
+                join(i + w as u32, &mut parent);
+            }
+        }
+    }
+    let mut low = vec![i8::MAX; w * h];
+    for i in 0..w * h {
+        let r = root(&mut parent, i as u32) as usize;
+        low[r] = low[r].min(plane.elevation[i]);
+    }
+    (0..w * h).map(|i| low[root(&mut parent, i as u32) as usize]).collect()
+}
+
+/// Where the pattern of ground at pattern level `level` starts (see `Look::shift`).
+fn pattern_shift(level: i8) -> Vec2 {
+    if level == 0 {
+        return Vec2::ZERO;
+    }
+    let k = hash32(0x5bd1_e995 ^ (level as i32 as u32));
+    vec2((k & 0xffff) as f32 / 65536.0, (k >> 16) as f32 / 65536.0)
 }
 
 fn flat_uv(_: Pos2) -> Pos2 {
@@ -747,8 +818,8 @@ impl Warp {
                         continue;
                     }
                     let edge = if vertical { Edge::V { x: ux, y: uy } } else { Edge::H { x: ux, y: uy } };
-                    let a = if vertical { Side::of(plane, looks, ux - 1, uy) } else { Side::of(plane, looks, ux, uy - 1) };
-                    let b = Side::of(plane, looks, ux, uy);
+                    let a = if vertical { Side::of(plane, looks, &[], ux - 1, uy) } else { Side::of(plane, looks, &[], ux, uy - 1) };
+                    let b = Side::of(plane, looks, &[], ux, uy);
                     if plane.wall(edge) != NONE {
                         border[k] = true;
                         wall[k] = true;
@@ -1039,7 +1110,7 @@ fn blend_width(fw: f32, p: Pos2) -> f32 {
     fw * (1.0 + 0.35 * noise2(0x51ed_270b, p.x * 1.3, p.y * 1.3))
 }
 
-fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: Detail) -> Block {
+fn build_block(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], bx: u32, by: u32, detail: Detail) -> Block {
     let (x0, y0) = (bx * CHUNK, by * CHUNK);
     let (x1, y1) = ((x0 + CHUNK).min(plane.width), (y0 + CHUNK).min(plane.height));
     let mut used = vec![false; 0];
@@ -1057,7 +1128,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     // The squares, with their rough edges.
     for y in y0..y1 {
         for x in x0..x1 {
-            let s = Side::of(plane, looks, x, y);
+            let s = Side::of(plane, looks, pattern, x, y);
             if s.t == NONE {
                 continue;
             }
@@ -1103,8 +1174,8 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                 if (vertical && x == 0) || (!vertical && y == 0) {
                     continue;
                 }
-                let a = Side::of(plane, looks, ax, ay);
-                let b = Side::of(plane, looks, x, y);
+                let a = Side::of(plane, looks, pattern, ax, ay);
+                let b = Side::of(plane, looks, pattern, x, y);
                 mark(&mut used, a.t);
                 mark(&mut used, b.t);
                 if !differs(&a, &b) {
@@ -1130,7 +1201,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     let past = |end: u32, sq: (u32, u32), t: &Side| -> bool {
                         let step = |v: u32| if end == 0 { v.wrapping_sub(1) } else { v + 1 };
                         let (px, py) = if vertical { (sq.0, step(y)) } else { (step(x), sq.1) };
-                        px < plane.width && py < plane.height && Side::of(plane, looks, px, py).rank == t.rank
+                        px < plane.width && py < plane.height && Side::of(plane, looks, pattern, px, py).rank == t.rank
                     };
                     let (top_sq, low_sq) = if st > 0.0 { ((ax, ay), (x, y)) } else { ((x, y), (ax, ay)) };
                     // The other floor fades in on the spilling floor's side, the spilling floor
@@ -1182,7 +1253,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
     if detail != Detail::Low {
         for y in y0.max(1)..y1 {
             for x in x0.max(1)..x1 {
-                let at = |dx: u32, dy: u32| Side::of(plane, looks, x - 1 + dx, y - 1 + dy);
+                let at = |dx: u32, dy: u32| Side::of(plane, looks, pattern, x - 1 + dx, y - 1 + dy);
                 let sides = [[at(0, 0), at(1, 0)], [at(0, 1), at(1, 1)]];
                 for qy in 0..2usize {
                     for qx in 0..2usize {
@@ -1230,7 +1301,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         }
     }
 
-    let cliff_shade = cliff_shadow(plane, looks, &warp, segs, (x0, x1, y0, y1), detail);
+    let cliff_shade = cliff_shadow(plane, looks, pattern, &warp, segs, (x0, x1, y0, y1), detail);
 
     // Edge walls.
     let mut walls = Layers::default();
@@ -1345,7 +1416,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
 /// change gets a small picture of its shadow (darkness by distance to the nearest edge of higher
 /// ground, so inner and outer corners join up by themselves), drawn inside the square's own
 /// rough outline only, so no shadow ever falls on the higher ground.
-fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], warp: &Warp, segs: usize, (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail) -> Option<(ColorImage, Mesh)> {
+fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Warp, segs: usize, (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail) -> Option<(ColorImage, Mesh)> {
     struct Cliff {
         pts: Vec<Pos2>,
         bounds: Rect,
@@ -1376,8 +1447,8 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], warp: &Warp, segs: usize,
                     }
                     let (ex, ey) = (ex as u32, ey as u32);
                     let i = *found.entry((vertical, ex, ey)).or_insert_with(|| {
-                        let a = Side::of(plane, looks, ax as u32, ay as u32);
-                        let b = Side::of(plane, looks, ex, ey);
+                        let a = Side::of(plane, looks, pattern, ax as u32, ay as u32);
+                        let b = Side::of(plane, looks, pattern, ex, ey);
                         let edge = if vertical { Edge::V { x: ex, y: ey } } else { Edge::H { x: ex, y: ey } };
                         if a.height == b.height || plane.slope(edge) {
                             return None;
@@ -1409,7 +1480,7 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], warp: &Warp, segs: usize,
     let mut shaded: Vec<(u32, u32, Vec<usize>)> = Vec::new();
     for y in y0..y1 {
         for x in x0..x1 {
-            let s = Side::of(plane, looks, x, y);
+            let s = Side::of(plane, looks, pattern, x, y);
             if s.t == NONE {
                 continue;
             }
@@ -1931,6 +2002,7 @@ mod bench {
                     turn_on_vertical_walls: false,
                     rank: t as u16,
                     custom: false,
+                    shift: Vec2::ZERO,
                 })
             })
             .collect();
@@ -1940,7 +2012,7 @@ mod bench {
             let (mut verts, mut blocks) = (0usize, 0);
             for by in 0..plane.height.div_ceil(CHUNK) {
                 for bx in 0..plane.width.div_ceil(CHUNK) {
-                    let b = build_block(plane, looks.as_slice(), bx, by, detail);
+                    let b = build_block(plane, looks.as_slice(), &pattern_levels(plane), bx, by, detail);
                     verts += b.base.iter().chain(&b.over).map(|m| m.vertices.len()).sum::<usize>() + b.shade.vertices.len();
                     blocks += 1;
                 }
@@ -1949,7 +2021,7 @@ mod bench {
             let t = std::time::Instant::now();
             for by in 0..plane.height.div_ceil(CHUNK) {
                 for bx in 0..plane.width.div_ceil(CHUNK) {
-                    std::hint::black_box(content_key(plane, bx, by, detail));
+                    std::hint::black_box(content_key(plane, &[], bx, by, detail));
                 }
             }
             println!("  content keys: {:?}", t.elapsed());
@@ -1957,3 +2029,21 @@ mod bench {
     }
 }
 
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+
+    #[test]
+    fn levels_split_at_cliffs_and_join_over_slopes() {
+        // 4 x 1: heights 0 | 1 | 2 | 2, with a slope between the 1 and the 2.
+        let mut p = Plane::new("t", 4, 1, 0);
+        p.set_elevation(1, 0, 1);
+        p.set_elevation(2, 0, 2);
+        p.set_elevation(3, 0, 2);
+        p.set_slope(Edge::V { x: 2, y: 0 }, true);
+        assert_eq!(pattern_levels(&p), vec![0, 1, 1, 1]);
+        assert_eq!(pattern_shift(0), Vec2::ZERO);
+        assert_ne!(pattern_shift(1), Vec2::ZERO);
+    }
+}

@@ -2225,6 +2225,7 @@ impl MapLayer {
             turn_on_vertical_walls: attrs.turn_on_vertical_walls,
             rank: t,
             custom: false,
+            shift: Vec2::ZERO,
         }
     }
 
