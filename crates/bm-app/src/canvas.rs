@@ -348,9 +348,16 @@ fn tex_info(cache: &mut TextureCache, assets: &[Asset], roots: &[LibraryRoot], i
 
 /// How many squares one copy of a texture covers (64 pixels per square).
 /// Squares covered by one copy of a picture, at `pps` pixels per square (at least one).
+/// Squares covered by one copy of a picture of `original` pixels at `pps` pixels per square:
+/// whole squares, or for a small picture an even share of one (½, ⅓, ...), so the pattern
+/// always lines up with the grid.
 fn repeat(original: [u32; 2], pps: u16) -> (f32, f32) {
     let pps = pps.max(1) as f32;
-    ((original[0] as f32 / pps).round().max(1.0), (original[1] as f32 / pps).round().max(1.0))
+    let fit = |px: u32| {
+        let r = px.max(1) as f32 / pps;
+        if r >= 0.75 { r.round().max(1.0) } else { 1.0 / (1.0 / r).round().max(1.0) }
+    };
+    (fit(original[0]), fit(original[1]))
 }
 
 const LOADING: Color32 = Color32::from_gray(55);

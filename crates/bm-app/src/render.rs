@@ -114,6 +114,10 @@ struct Block {
     /// outline with positions in that picture as texture coordinates.
     wall_shade: Option<(ColorImage, Mesh)>,
     wall_shade_tex: Option<TextureHandle>,
+    /// Shadows below height changes: their picture and the lower squares' outlines with
+    /// positions in it as texture coordinates.
+    cliff_shade: Option<(ColorImage, Mesh)>,
+    cliff_shade_tex: Option<TextureHandle>,
 }
 
 #[derive(Default)]
@@ -216,6 +220,11 @@ impl MapRenderer {
                         block.wall_shade_tex = Some(ctx.load_texture(format!("wall-shade-{bx}-{by}"), img.clone(), TextureOptions::LINEAR));
                     }
                 }
+                if block.cliff_shade_tex.is_none() {
+                    if let Some((img, _)) = &block.cliff_shade {
+                        block.cliff_shade_tex = Some(ctx.load_texture(format!("cliff-shade-{bx}-{by}"), img.clone(), TextureOptions::LINEAR));
+                    }
+                }
                 if block.wall_shadow_tex.is_none() {
                     if let Some((_, img)) = &block.wall_shadow {
                         block.wall_shadow_tex = Some(ctx.load_texture(format!("wall-shadow-{bx}-{by}"), img.clone(), TextureOptions::LINEAR));
@@ -245,7 +254,14 @@ impl MapRenderer {
                     0 => b.base.iter().for_each(|m| emit(painter, m, f, &b.swap)),
                     1 => b.ext.iter().for_each(|m| emit(painter, m, f, &b.swap)),
                     2 => b.over.iter().for_each(|m| emit(painter, m, f, &b.swap)),
-                    _ => emit(painter, &b.shade, f, &b.swap),
+                    _ => {
+                        emit(painter, &b.shade, f, &b.swap);
+                        if let (Some((_, m)), Some(tex)) = (&b.cliff_shade, &b.cliff_shade_tex) {
+                            let mut m = m.clone();
+                            m.texture_id = tex.id();
+                            emit(painter, &m, f, &[]);
+                        }
+                    }
                 }
             }
         }
@@ -497,16 +513,22 @@ fn height_tint(plane: &Plane, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> 
     }
 }
 
-/// Cross-section of the shadow at a height change, from the edge towards the lower side:
-/// (distance, colour) stops. It starts with a faint light rim on the high side and fades in over a
-/// short distance, so the edge reads as a soft cliff instead of a drawn line.
-fn cliff_profile(diff: i32) -> Vec<(f32, Color32)> {
-    let d = diff.abs().clamp(1, 8) as f32;
-    let width = 0.18 + 0.075 * d;
-    let dark = (0.32 + 0.07 * d).min(0.72);
-    let a = |k: f32| Color32::from_black_alpha((dark * k * 255.0) as u8);
-    vec![(-0.07, Color32::TRANSPARENT), (-0.012, Color32::from_white_alpha(14)), (-0.011, a(0.0)), (0.035, a(0.9)), (width * 0.4, a(0.5)), (width, a(0.0))]
+/// Darkness (0..1) of the shadow at distance `d` (in squares) from a height change of `diff`
+/// levels on the lower side: strongest right at the edge (no light seam before it), easing out.
+fn cliff_alpha(diff: i32, d: f32) -> f32 {
+    let k = diff.abs().clamp(1, 8) as f32;
+    let width = 0.18 + 0.075 * k;
+    let dark = (0.32 + 0.07 * k).min(0.72);
+    let t = d / width;
+    if t >= 1.0 {
+        return 0.0;
+    }
+    let f = if t < 0.4 { 0.9 - 0.4 * smooth(t / 0.4) } else { 0.5 * (1.0 - smooth((t - 0.4) / 0.6)) };
+    dark * f
 }
+
+/// The farthest a cliff shadow reaches (for 8 levels), in squares.
+const CLIFF_REACH: f32 = 0.18 + 0.075 * 8.0;
 
 fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
@@ -1140,17 +1162,6 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                     }
                 }
 
-                // Shadow from the higher side onto the lower side (none where the ground slopes).
-                if a.height != b.height && !plane.slope(edge) {
-                    let (high, sign) = if a.height > b.height { (&a, 1.0f32) } else { (&b, -1.0f32) };
-                    if !high.look.is_some_and(|l| l.casts_no_shadow) {
-                        let prof = cliff_profile(a.height - b.height);
-                        for w in prof.windows(2) {
-                            warped_band(&mut shade, &warp, &pts, n, &vec![sign * w[0].0; len], &vec![sign * w[1].0; len], &vec![w[0].1; len], &vec![w[1].1; len], &flat_uv, None);
-                        }
-                    }
-                }
-
                 // Optional dark outline (terrain setting "black border").
                 if a.rank != b.rank && (a.look.is_some_and(|l| l.black_border) || b.look.is_some_and(|l| l.black_border)) {
                     let c = vec![Color32::from_black_alpha(200); len];
@@ -1207,21 +1218,13 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
                                 }
                             }
                         }
-                        // Shadow.
-                        let lower = |o: &Side, e: Edge| o.height < q.height && !plane.slope(e);
-                        if lower(hn, e_h) && lower(vn, e_v) && !q.look.is_some_and(|l| l.casts_no_shadow) {
-                            let prof = cliff_profile(q.height - hn.height.max(vn.height));
-                            for w in prof.windows(2) {
-                                if w[1].0 > 0.0 {
-                                    warped_fan(&mut shade, &warp, p, dir, w[0].0.max(0.0), w[1].0, w[0].1, w[1].1, &flat_uv);
-                                }
-                            }
-                        }
                     }
                 }
             }
         }
     }
+
+    let cliff_shade = cliff_shadow(plane, looks, &warp, segs, (x0, x1, y0, y1), detail);
 
     // Edge walls.
     let mut walls = Layers::default();
@@ -1327,8 +1330,143 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], bx: u32, by: u32, detail: 
         wall_shadow,
         walls: walls_v,
         wall_shade,
+        cliff_shade,
         ..Default::default()
     }
+}
+
+/// Shadows cast by higher ground onto the squares below it. Each lower square near a height
+/// change gets a small picture of its shadow (darkness by distance to the nearest edge of higher
+/// ground, so inner and outer corners join up by themselves), drawn inside the square's own
+/// rough outline only, so no shadow ever falls on the higher ground.
+fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], warp: &Warp, segs: usize, (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail) -> Option<(ColorImage, Mesh)> {
+    struct Cliff {
+        pts: Vec<Pos2>,
+        bounds: Rect,
+        diff: i32,
+    }
+    let res: f32 = match detail {
+        Detail::Low => 10.0,
+        Detail::Medium => 20.0,
+        Detail::High => 32.0,
+    };
+    // A square's picture reaches this far past it (its outline moves with the rough edges).
+    const MARGIN: f32 = 0.4;
+    let tile = ((1.0 + 2.0 * MARGIN) * res).ceil() as usize;
+    let (pw, ph) = (plane.width, plane.height);
+    let mut cliffs: Vec<Cliff> = Vec::new();
+    let mut found: HashMap<(bool, u32, u32), Option<usize>> = HashMap::new();
+    // The height changes near square (x, y) whose lower side is at height h.
+    let mut near = |x: u32, y: u32, h: i32| -> Vec<usize> {
+        let mut out = Vec::new();
+        for vertical in [true, false] {
+            let (ex0, ex1, ey0, ey1) = if vertical { (x as i64 - 1, x as i64 + 2, y as i64 - 1, y as i64 + 1) } else { (x as i64 - 1, x as i64 + 1, y as i64 - 1, y as i64 + 2) };
+            for ey in ey0..=ey1 {
+                for ex in ex0..=ex1 {
+                    // The squares on either side of the line.
+                    let (ax, ay) = if vertical { (ex - 1, ey) } else { (ex, ey - 1) };
+                    if ax < 0 || ay < 0 || ex < 0 || ey < 0 || ex >= pw as i64 || ey >= ph as i64 || ax >= pw as i64 || ay >= ph as i64 {
+                        continue;
+                    }
+                    let (ex, ey) = (ex as u32, ey as u32);
+                    let i = *found.entry((vertical, ex, ey)).or_insert_with(|| {
+                        let a = Side::of(plane, looks, ax as u32, ay as u32);
+                        let b = Side::of(plane, looks, ex, ey);
+                        let edge = if vertical { Edge::V { x: ex, y: ey } } else { Edge::H { x: ex, y: ey } };
+                        if a.height == b.height || plane.slope(edge) {
+                            return None;
+                        }
+                        let (high, low) = if a.height > b.height { (&a, &b) } else { (&b, &a) };
+                        if high.look.is_some_and(|l| l.casts_no_shadow) || low.t == NONE {
+                            return None;
+                        }
+                        let pts: Vec<Pos2> = (0..=segs).map(|k| warp.at(edge_point(vertical, ex, ey, k, segs))).collect();
+                        let bounds = Rect::from_points(&pts);
+                        cliffs.push(Cliff { pts, bounds, diff: high.height - low.height });
+                        Some(cliffs.len() - 1)
+                    });
+                    if let Some(i) = i {
+                        // Only lines with their lower side at this square's height cast onto it.
+                        let (a, b) = (plane.elevation_at(ax as u32, ay as u32) as i32, plane.elevation_at(ex, ey) as i32);
+                        let wall = |x: u32, y: u32| looks.get(plane.floor_at(x, y) as usize).copied().flatten().is_some_and(|l| l.wall);
+                        let (a, b) = (a + if wall(ax as u32, ay as u32) { 6 } else { 0 }, b + if wall(ex, ey) { 6 } else { 0 });
+                        if a.min(b) == h {
+                            out.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    // The squares that get a shadow, with the lines casting it.
+    let mut shaded: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let s = Side::of(plane, looks, x, y);
+            if s.t == NONE {
+                continue;
+            }
+            let list = near(x, y, s.height);
+            if !list.is_empty() {
+                shaded.push((x, y, list));
+            }
+        }
+    }
+    if shaded.is_empty() {
+        return None;
+    }
+    let cols = (shaded.len() as f32).sqrt().ceil() as usize;
+    let rows = shaded.len().div_ceil(cols);
+    let (iw, ih) = (cols * tile, rows * tile);
+    let mut pixels = vec![Color32::TRANSPARENT; iw * ih];
+    let mut mesh = Mesh::default();
+    let dist = |p: Pos2, pts: &[Pos2]| -> f32 {
+        let mut best = f32::INFINITY;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.length_sq().max(1e-12)).clamp(0.0, 1.0);
+            best = best.min((a + ab * t - p).length_sq());
+        }
+        best.sqrt()
+    };
+    for (n, (x, y, list)) in shaded.iter().enumerate() {
+        let (tx, ty) = ((n % cols) * tile, (n / cols) * tile);
+        let origin = pos2(*x as f32 - MARGIN, *y as f32 - MARGIN);
+        for j in 0..tile {
+            for i in 0..tile {
+                let p = origin + vec2((i as f32 + 0.5) / res, (j as f32 + 0.5) / res);
+                let mut a = 0.0f32;
+                for &c in list {
+                    let c = &cliffs[c];
+                    if c.bounds.distance_to_pos(p) >= CLIFF_REACH {
+                        continue;
+                    }
+                    a = a.max(cliff_alpha(c.diff, dist(p, &c.pts)));
+                }
+                if a > 0.0 {
+                    pixels[(ty + j) * iw + tx + i] = Color32::from_black_alpha((a * 255.0).round() as u8);
+                }
+            }
+        }
+        // The square's outline, as its floor is drawn.
+        let uv = |p: Pos2| pos2((tx as f32 + (p.x - origin.x) * res) / iw as f32, (ty as f32 + (p.y - origin.y) * res) / ih as f32);
+        let start = mesh.vertices.len() as u32;
+        if warp.plain(*x, *y) {
+            for p in [pos2(*x as f32, *y as f32), pos2(*x as f32 + 1.0, *y as f32), pos2(*x as f32 + 1.0, *y as f32 + 1.0), pos2(*x as f32, *y as f32 + 1.0)] {
+                mesh.vertices.push(Vertex { pos: p, uv: uv(p), color: Color32::WHITE });
+            }
+            mesh.indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        } else {
+            let ring: Vec<Pos2> = square_outline(*x, *y, segs).iter().map(|p| warp.at(*p)).collect();
+            for q in &ring {
+                mesh.vertices.push(Vertex { pos: *q, uv: uv(*q), color: Color32::WHITE });
+            }
+            triangulate(&ring, start, &mut mesh.indices);
+        }
+    }
+    Some((ColorImage::new([iw, ih], pixels), mesh))
 }
 
 
