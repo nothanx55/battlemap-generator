@@ -96,6 +96,7 @@ impl Tool {
                 "Right click: the opposite · 1-5: brush size",
                 "Ctrl +/-: raise / lower under cursor",
                 "L over a height edge: slope on / off (hold L and move along it)",
+                "P: pick the height patch under the cursor (its own edges)",
             ],
             Tool::Icon => &[
                 "Click to place · Right click: pick icon under cursor",
@@ -209,6 +210,8 @@ pub struct Canvas {
     pub wall_level: Option<i8>,
     /// The terrain patch picked with P: level and one of its squares.
     pub selected_patch: Option<(usize, u32, u32)>,
+    /// Height patch picked with P in the Elevation tool (level, a square of it).
+    pub selected_height: Option<(usize, u32, u32)>,
     /// Area marked with the Select tool: level, first square, width and height (in squares).
     pub area: Option<(usize, u32, u32, u32, u32)>,
     /// Name for a room made from the area.
@@ -298,6 +301,7 @@ impl Default for Canvas {
             window_fresh: true,
             wall_level: None,
             selected_patch: None,
+            selected_height: None,
             area: None,
             area_name: "New room".into(),
             slope_drag: None,
@@ -544,7 +548,7 @@ impl Canvas {
                 ui.selectable_value(&mut self.elevation_mode, ElevationMode::Set, "Set to")
                     .on_hover_text("Paint an exact height. Right-click picks up the height under the cursor.");
                 ui.selectable_value(&mut self.elevation_mode, ElevationMode::Slope, "Slopes")
-                    .on_hover_text("Click or drag along height edges: the ground slopes there instead of dropping. Right button: back to an edge. (S over an edge does the same with any tool.)");
+                    .on_hover_text("Click or drag along height edges: the ground slopes there instead of dropping. Right button: back to an edge. (L over an edge does the same with any tool.)");
             });
             if self.elevation_mode == ElevationMode::Set {
                 ui.add(egui::Slider::new(&mut self.set_level, MIN_ELEVATION..=MAX_ELEVATION).text("height"));
@@ -605,6 +609,51 @@ impl Canvas {
     /// The library picture used for terrain `t` of the current map, if found.
     pub fn terrain_asset(&self, t: u16) -> Option<u32> {
         self.layer.resolved_terrain.get(t as usize).copied().flatten()
+    }
+
+    /// Settings of the picked height patch (P in the Elevation tool): its own cliff edges.
+    /// Returns whether the map changed.
+    pub fn height_patch_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History) -> bool {
+        let Some((pi, x, y)) = self.selected_height else { return false };
+        let Some(plane) = map.planes.get_mut(pi).filter(|p| x < p.width && y < p.height) else {
+            self.selected_height = None;
+            return false;
+        };
+        let before = plane.clone();
+        let size = plane.height_squares(x, y).len();
+        let existing = plane.cliff_at(x, y);
+        let mut own = existing.is_some();
+        let mut rec = existing.map(|k| plane.cliffs[k].clone()).unwrap_or(bm_core::map::CliffLook { x, y, straightness: 2.0, spacing: 1.0 });
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.heading("Height patch");
+            if ui.small_button("Let go").on_hover_text("P over it again does the same").clicked() {
+                self.selected_height = None;
+            }
+        });
+        let h = plane.elevation_at(x, y);
+        ui.label(egui::RichText::new(format!("height {}{h} · {size} squares", if h > 0 { "+" } else { "" })).small());
+        changed |= ui
+            .checkbox(&mut own, "Own edges")
+            .on_hover_text("On: the edges of this height patch have the roughness set here, whatever terrain is on them. Off: the terrains decide, as elsewhere")
+            .changed();
+        if own {
+            use crate::picker::{level_ui, spacing_ui, EDGE_NAMES};
+            changed |= level_ui(ui, "Edges", "How rough the edges of this height patch are (where it meets lower or higher ground). Where two height patches with their own edges meet, the higher one decides", &mut rec.straightness, EDGE_NAMES, 52.0);
+            changed |= spacing_ui(ui, &mut rec.spacing, 52.0);
+        }
+        if changed {
+            // Keep one record per height patch, anchored at the picked square.
+            if let Some(k) = existing {
+                plane.cliffs.remove(k);
+            }
+            plane.cliffs.retain(|c| !(c.x == x && c.y == y));
+            if own {
+                plane.cliffs.push(bm_core::map::CliffLook { x, y, ..rec });
+            }
+            history.record(pi, &before);
+        }
+        changed
     }
 
     /// Settings of the picked terrain patch (P). Returns whether the map changed.
@@ -694,7 +743,7 @@ impl Canvas {
         use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
         let mut edited = level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet in a straight line", &mut v.0, EDGE_NAMES, 52.0);
         edited |= spacing_ui(ui, &mut v.2, 52.0);
-        edited |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays sharp). A blend never reaches past the neighbouring square", &mut v.1, BLEND_NAMES, 52.0);
+        edited |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays almost sharp). A blend never reaches past the neighbouring square", &mut v.1, BLEND_NAMES, 52.0);
         ui.horizontal(|ui| {
             edited |= ui.checkbox(&mut v.3, "Black border").changed();
             edited |= ui.checkbox(&mut v.4, "No shadow").changed();
@@ -974,6 +1023,25 @@ impl Canvas {
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(255, 210, 90, 22));
             painter.rect_stroke(r, 0.0, Stroke::new(3.0, Color32::from_black_alpha(70)), egui::StrokeKind::Middle);
             painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::from_rgb(255, 210, 90)), egui::StrokeKind::Middle);
+        }
+
+        // Outline of the picked height patch (Elevation tool).
+        if let Some((sp, sx, sy)) = self.selected_height.filter(|&(sp, ..)| sp == self.plane && !self.exporting && self.tool == Tool::Elevation) {
+            let squares: HashSet<(u32, u32)> = map.planes[sp].height_squares(sx, sy).into_iter().collect();
+            for (width, color) in [(3.0, Color32::from_black_alpha(45)), (1.5, Color32::from_rgba_unmultiplied(255, 190, 90, 110))] {
+                for &(x, y) in &squares {
+                    let (xf, yf) = (x as f32, y as f32);
+                    let inside = |dx: i32, dy: i32| {
+                        let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                        nx >= 0 && ny >= 0 && squares.contains(&(nx as u32, ny as u32))
+                    };
+                    let stroke = Stroke::new(width, color);
+                    if !inside(-1, 0) { painter.line_segment([to_screen(xf, yf), to_screen(xf, yf + 1.0)], stroke); }
+                    if !inside(1, 0) { painter.line_segment([to_screen(xf + 1.0, yf), to_screen(xf + 1.0, yf + 1.0)], stroke); }
+                    if !inside(0, -1) { painter.line_segment([to_screen(xf, yf), to_screen(xf + 1.0, yf)], stroke); }
+                    if !inside(0, 1) { painter.line_segment([to_screen(xf, yf + 1.0), to_screen(xf + 1.0, yf + 1.0)], stroke); }
+                }
+            }
         }
 
         // Outline of the picked terrain patch.
@@ -1409,7 +1477,15 @@ impl Canvas {
             if !k.slope_held {
                 self.slope_drag = None;
             }
-            if k.patch {
+            if k.patch && self.tool == Tool::Elevation {
+                // Pick the height patch under the cursor (or let go of it).
+                let at = hover.filter(|h| map.planes[pi].contains(h.x.floor() as i32, h.y.floor() as i32)).map(|h| (h.x as u32, h.y as u32));
+                let same = match (at, self.selected_height) {
+                    (Some((x, y)), Some((sp, sx, sy))) if sp == pi => map.planes[pi].height_squares(sx, sy).contains(&(x, y)),
+                    _ => false,
+                };
+                self.selected_height = if same { None } else { at.map(|(x, y)| (pi, x, y)) };
+            } else if k.patch {
                 // Pick the patch under the cursor (or let go of it).
                 let at = hover.filter(|h| map.planes[pi].contains(h.x.floor() as i32, h.y.floor() as i32)).map(|h| (h.x as u32, h.y as u32));
                 let same = match (at, self.selected_patch) {

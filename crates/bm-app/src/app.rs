@@ -1112,7 +1112,7 @@ impl BattlemapApp {
                         ("I", "icons"),
                         ("K", "room markers (scheme rooms)"),
                         ("D", "delete the wall under the cursor"),
-                        ("P", "pick the terrain patch under the cursor (own name and look)"),
+                        ("P", "pick the terrain patch under the cursor (own name and look); in Elevation: the height patch (own edges)"),
                         ("L", "slope on / off over a height edge (hold and move along it)"),
                         ("1-5,  [ ]", "brush size"),
                         ("+ / -", "raise / lower the ground under the cursor"),
@@ -1392,6 +1392,12 @@ impl BattlemapApp {
                         }
                     }
                 }
+                if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_height.is_some() && tool == Tool::Elevation) {
+                    ui.separator();
+                    if self.canvas.height_patch_ui(ui, &mut doc.map, &mut doc.history) {
+                        doc.dirty = true;
+                    }
+                }
                 if let (Some(doc), true) = (&mut self.doc, self.canvas.selected_patch.is_some()) {
                     ui.separator();
                     let assets = &self.assets;
@@ -1448,7 +1454,7 @@ impl BattlemapApp {
                 use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
                 changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet in a straight line", &mut t.straightness, EDGE_NAMES, 78.0);
                 changed |= spacing_ui(ui, &mut t.spacing, 78.0);
-                changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays sharp). A blend never reaches past the neighbouring square", &mut t.fuzziness, BLEND_NAMES, 78.0);
+                changed |= level_ui(ui, "Blend", "How softly it fades into neighbouring floors. Where two floors meet, the softer one decides, unless either is Crisp (then the line stays almost sharp). A blend never reaches past the neighbouring square", &mut t.fuzziness, BLEND_NAMES, 78.0);
                 changed |= crate::picker::px_per_square_ui(ui, &mut t.px_per_square);
                 ui.horizontal_wrapped(|ui| {
                     changed |= ui.checkbox(&mut t.black_border, "Black border").changed();

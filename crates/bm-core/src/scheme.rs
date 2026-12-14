@@ -383,6 +383,12 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
             np.patches.push(crate::map::PatchLook { x: nx, y: ny, ..pl.clone() });
         }
     }
+    for c in &p.cliffs {
+        if c.x < w && c.y < h {
+            let (nx, ny) = place_square(w, h, q, mirror, c.x, c.y);
+            np.cliffs.push(crate::map::CliffLook { x: nx, y: ny, ..c.clone() });
+        }
+    }
     for ic in &p.icons {
         let mut ic = ic.clone();
         (ic.x, ic.y) = pt(ic.x, ic.y);
@@ -472,6 +478,14 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
         let p = &mut map.planes[pi];
         p.patches.retain(|o| !(o.x == tx as u32 && o.y == ty as u32));
         p.patches.push(crate::map::PatchLook { x: tx as u32, y: ty as u32, t, ..pl.clone() });
+    }
+    for c in &rp.cliffs {
+        let (tx, ty) = (c.x as i32 + ox, c.y as i32 + oy);
+        if map.planes[pi].contains(tx, ty) {
+            let p = &mut map.planes[pi];
+            p.cliffs.retain(|o| !(o.x == tx as u32 && o.y == ty as u32));
+            p.cliffs.push(crate::map::CliffLook { x: tx as u32, y: ty as u32, ..c.clone() });
+        }
     }
     let shown = decide_icons(&rp.icons, rng);
     let (mw, mh) = (map.planes[pi].width as f32, map.planes[pi].height as f32);

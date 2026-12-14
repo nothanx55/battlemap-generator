@@ -203,6 +203,22 @@ pub struct Plane {
     /// one per square, or empty when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solid: Vec<bool>,
+    /// Height patches whose edges have their own roughness (see `CliffLook`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cliffs: Vec<CliffLook>,
+}
+
+/// The edges of one height patch (all squares at the same height joined to square x, y): how
+/// rough and how finely torn they are, whatever the terrain on them. Where two height patches
+/// meet, the higher one's setting decides.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CliffLook {
+    pub x: u32,
+    pub y: u32,
+    /// 1 (wobbly) ..= 4 (straight), as a terrain's edges.
+    pub straightness: f32,
+    #[serde(default = "one")]
+    pub spacing: f32,
 }
 
 /// One patch of terrain (all squares of the same terrain joined to square x, y) with a name
@@ -316,7 +332,49 @@ impl Plane {
             slopes_h: Vec::new(),
             patches: Vec::new(),
             solid: Vec::new(),
+            cliffs: Vec::new(),
         }
+    }
+
+    /// The height patch of square (x, y): all squares at its height joined to it.
+    pub fn height_squares(&self, x: u32, y: u32) -> Vec<(u32, u32)> {
+        if x >= self.width || y >= self.height {
+            return Vec::new();
+        }
+        let e = self.elevation_at(x, y);
+        let mut seen = vec![false; self.elevation.len()];
+        let mut stack = vec![(x, y)];
+        let mut out = Vec::new();
+        while let Some((cx, cy)) = stack.pop() {
+            let i = self.idx(cx, cy);
+            if seen[i] || self.elevation[i] != e {
+                continue;
+            }
+            seen[i] = true;
+            out.push((cx, cy));
+            if cx > 0 {
+                stack.push((cx - 1, cy));
+            }
+            if cx + 1 < self.width {
+                stack.push((cx + 1, cy));
+            }
+            if cy > 0 {
+                stack.push((cx, cy - 1));
+            }
+            if cy + 1 < self.height {
+                stack.push((cx, cy + 1));
+            }
+        }
+        out
+    }
+
+    /// The record (index in `cliffs`) of the height patch of square (x, y), if it has one.
+    pub fn cliff_at(&self, x: u32, y: u32) -> Option<usize> {
+        if self.cliffs.is_empty() {
+            return None;
+        }
+        let sq = self.height_squares(x, y);
+        self.cliffs.iter().rposition(|c| sq.contains(&(c.x, c.y)))
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
@@ -737,6 +795,12 @@ impl Plane {
             .iter()
             .filter(|p| p.x >= x0 && p.y >= y0 && p.x < x0 + w && p.y < y0 + h)
             .map(|p| PatchLook { x: p.x - x0, y: p.y - y0, ..p.clone() })
+            .collect();
+        out.cliffs = self
+            .cliffs
+            .iter()
+            .filter(|c| c.x >= x0 && c.y >= y0 && c.x < x0 + w && c.y < y0 + h)
+            .map(|c| CliffLook { x: c.x - x0, y: c.y - y0, ..c.clone() })
             .collect();
         out.icons = self
             .icons
@@ -1191,6 +1255,23 @@ mod tests {
         let size = |_| (4.0, 1.0);
         assert_eq!(p.icon_at(5.0, 6.5, size), Some(0));
         assert_eq!(p.icon_at(6.5, 5.0, size), None);
+    }
+
+    #[test]
+    fn height_patches_keep_their_own_edges() {
+        let mut p = Plane::new("t", 5, 3, 0);
+        for x in 1..3 {
+            p.set_elevation(x, 1, 2);
+        }
+        p.cliffs.push(CliffLook { x: 2, y: 1, straightness: 4.0, spacing: 1.0 });
+        assert_eq!(p.height_squares(1, 1).len(), 2);
+        assert_eq!(p.cliff_at(1, 1), Some(0));
+        assert_eq!(p.cliff_at(0, 0), None);
+        // Saved and loaded again.
+        let back: Plane = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.cliffs, p.cliffs);
+        // Cut out with the rest of the level.
+        assert_eq!(p.crop(1, 0, 3, 3).cliffs[0].x, 1);
     }
 
     #[test]

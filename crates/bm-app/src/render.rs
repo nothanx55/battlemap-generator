@@ -131,7 +131,36 @@ pub struct MapRenderer {
     plane_size: (usize, u32, u32),
     /// Pattern level of every square of the plane last drawn (see `pattern_levels`), with a
     /// fingerprint of the heights and slopes it was worked out from.
-    pattern: (u64, Vec<i8>),
+    pattern: (u64, Ground),
+}
+
+/// What the renderer works out for a whole level before building its blocks.
+#[derive(Default)]
+pub struct Ground {
+    /// Pattern level of every square (see `pattern_levels`).
+    pattern: Vec<i8>,
+    /// Edge roughness and spacing of every square's height patch, if it has its own (see
+    /// `CliffLook`); empty when no height patch has.
+    cliff: Vec<Option<(f32, f32)>>,
+}
+
+impl Ground {
+    pub fn of(plane: &Plane) -> Self {
+        let mut cliff = Vec::new();
+        if !plane.cliffs.is_empty() {
+            cliff = vec![None; (plane.width * plane.height) as usize];
+            for c in &plane.cliffs {
+                for (x, y) in plane.height_squares(c.x, c.y) {
+                    cliff[(y * plane.width + x) as usize] = Some((c.straightness.clamp(1.0, 4.0), c.spacing.clamp(0.3, 4.0)));
+                }
+            }
+        }
+        Ground { pattern: pattern_levels(plane), cliff }
+    }
+
+    fn cliff_at(&self, plane: &Plane, x: u32, y: u32) -> Option<(f32, f32)> {
+        self.cliff.get((y * plane.width + x) as usize).copied().flatten()
+    }
 }
 
 /// The visible blocks of one frame, ready to be drawn layer by layer.
@@ -195,12 +224,15 @@ impl MapRenderer {
         let sig = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (plane_index, plane.width, plane.height, &plane.elevation, &plane.slopes_v, &plane.slopes_h).hash(&mut h);
+            for c in &plane.cliffs {
+                (c.x, c.y, c.straightness.to_bits(), c.spacing.to_bits()).hash(&mut h);
+            }
             h.finish()
         };
-        if self.pattern.0 != sig || self.pattern.1.len() != (plane.width * plane.height) as usize {
-            self.pattern = (sig, pattern_levels(plane));
+        if self.pattern.0 != sig || self.pattern.1.pattern.len() != (plane.width * plane.height) as usize {
+            self.pattern = (sig, Ground::of(plane));
         }
-        let pattern = std::mem::take(&mut self.pattern.1);
+        let ground = std::mem::take(&mut self.pattern.1);
         let mut keys = Vec::new();
         let (bx0, bx1, by0, by1) = range;
         // Rebuilding many blocks at once (a zoom past a detail step, a big edit) is spread over
@@ -210,13 +242,13 @@ impl MapRenderer {
         for by in by0..by1 {
             for bx in bx0..bx1 {
                 let id = (plane_index, bx, by);
-                let key = content_key(plane, &pattern, bx, by, detail);
+                let key = content_key(plane, &ground, bx, by, detail);
                 let block = self.blocks.entry(id).or_default();
                 let fresh = block.key == key && block.looks_sig == looks_sig(&block.used, looks) && block.built;
                 if !fresh && block.built && start.elapsed().as_secs_f32() > REBUILD_BUDGET {
                     postponed = true;
                 } else if !fresh {
-                    *block = build_block(plane, looks, &pattern, bx, by, detail);
+                    *block = build_block(plane, looks, &ground, bx, by, detail);
                     block.key = key;
                     block.built = true;
                     block.looks_sig = looks_sig(&block.used, looks);
@@ -250,7 +282,7 @@ impl MapRenderer {
                 keys.push(id);
             }
         }
-        self.pattern.1 = pattern;
+        self.pattern.1 = ground;
         if postponed {
             ctx.request_repaint();
         }
@@ -346,7 +378,7 @@ fn looks_sig(used: &[u16], looks: &[Option<Look>]) -> u64 {
 }
 
 /// Everything that can change a block's look, packed into one number.
-fn content_key(plane: &Plane, pattern: &[i8], bx: u32, by: u32, detail: Detail) -> u64 {
+fn content_key(plane: &Plane, ground: &Ground, bx: u32, by: u32, detail: Detail) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (plane.width, plane.height, detail).hash(&mut h);
     let m = REACH;
@@ -358,7 +390,11 @@ fn content_key(plane: &Plane, pattern: &[i8], bx: u32, by: u32, detail: Detail) 
         for x in x0..x1 {
             row.extend_from_slice(&plane.floor_at(x, y).to_le_bytes());
             row.push(plane.elevation_at(x, y) as u8);
-            row.push(pattern.get((y * plane.width + x) as usize).copied().unwrap_or(0) as u8);
+            row.push(ground.pattern.get((y * plane.width + x) as usize).copied().unwrap_or(0) as u8);
+            if let Some((st, sp)) = ground.cliff_at(plane, x, y) {
+                row.extend_from_slice(&st.to_bits().to_le_bytes());
+                row.extend_from_slice(&sp.to_bits().to_le_bytes());
+            }
         }
         row.hash(&mut h);
     }
@@ -789,7 +825,7 @@ struct Warp {
 
 impl Warp {
     /// For the squares `x0..x1` x `y0..y1` (plus a square around them).
-    fn new(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail) -> Self {
+    fn new(plane: &Plane, looks: &[Option<Look>], ground: &Ground, (x0, x1, y0, y1): (u32, u32, u32, u32), detail: Detail) -> Self {
         let (rx0, ry0) = (x0.saturating_sub(1) as i32, y0.saturating_sub(1) as i32);
         let (rx1, ry1) = ((x1 + 1).min(plane.width) as i32, (y1 + 1).min(plane.height) as i32);
         let (ox, oy) = (rx0 * 2, ry0 * 2);
@@ -825,8 +861,21 @@ impl Warp {
                         wall[k] = true;
                     } else if differs(&a, &b) {
                         border[k] = true;
-                        amp[k] = if detail == Detail::Low { 0.0 } else { border_amp(&a, &b) };
-                        spacing[k] = border_spacing(&a, &b);
+                        // A height change takes its height patch's own edges, if set (the higher
+                        // patch's first); otherwise the floors decide.
+                        let (ha, hb) = if vertical { ((ux - 1, uy), (ux, uy)) } else { ((ux, uy - 1), (ux, uy)) };
+                        let own = if a.height != b.height && !plane.slope(edge) {
+                            let (hi, lo) = if a.height > b.height { (ha, hb) } else { (hb, ha) };
+                            ground.cliff_at(plane, hi.0, hi.1).or_else(|| ground.cliff_at(plane, lo.0, lo.1))
+                        } else {
+                            None
+                        };
+                        let (st_amp, sp) = match own {
+                            Some((st, sp)) => (amplitude(st), sp),
+                            None => (border_amp(&a, &b), border_spacing(&a, &b)),
+                        };
+                        amp[k] = if detail == Detail::Low { 0.0 } else { st_amp };
+                        spacing[k] = sp;
                     }
                 }
             }
@@ -1110,7 +1159,8 @@ fn blend_width(fw: f32, p: Pos2) -> f32 {
     fw * (1.0 + 0.35 * noise2(0x51ed_270b, p.x * 1.3, p.y * 1.3))
 }
 
-fn build_block(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], bx: u32, by: u32, detail: Detail) -> Block {
+fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, by: u32, detail: Detail) -> Block {
+    let pattern = &ground.pattern[..];
     let (x0, y0) = (bx * CHUNK, by * CHUNK);
     let (x1, y1) = ((x0 + CHUNK).min(plane.width), (y0 + CHUNK).min(plane.height));
     let mut used = vec![false; 0];
@@ -1122,7 +1172,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], bx: u32, b
     let mut over = Layers::default();
     let mut shade = Mesh::default();
     let mut lift = Layers::default();
-    let warp = Warp::new(plane, looks, (x0, x1, y0, y1), detail);
+    let warp = Warp::new(plane, looks, ground, (x0, x1, y0, y1), detail);
     let segs = detail.segments();
 
     // The squares, with their rough edges.
@@ -2012,7 +2062,7 @@ mod bench {
             let (mut verts, mut blocks) = (0usize, 0);
             for by in 0..plane.height.div_ceil(CHUNK) {
                 for bx in 0..plane.width.div_ceil(CHUNK) {
-                    let b = build_block(plane, looks.as_slice(), &pattern_levels(plane), bx, by, detail);
+                    let b = build_block(plane, looks.as_slice(), &Ground::of(plane), bx, by, detail);
                     verts += b.base.iter().chain(&b.over).map(|m| m.vertices.len()).sum::<usize>() + b.shade.vertices.len();
                     blocks += 1;
                 }
@@ -2021,7 +2071,7 @@ mod bench {
             let t = std::time::Instant::now();
             for by in 0..plane.height.div_ceil(CHUNK) {
                 for bx in 0..plane.width.div_ceil(CHUNK) {
-                    std::hint::black_box(content_key(plane, &[], bx, by, detail));
+                    std::hint::black_box(content_key(plane, &Ground::default(), bx, by, detail));
                 }
             }
             println!("  content keys: {:?}", t.elapsed());
