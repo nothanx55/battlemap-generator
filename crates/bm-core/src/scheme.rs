@@ -376,6 +376,13 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
             }
         }
     }
+    // Patches with their own name or look: anchored to one of their squares.
+    for pl in &p.patches {
+        if pl.x < w && pl.y < h {
+            let (nx, ny) = place_square(w, h, q, mirror, pl.x, pl.y);
+            np.patches.push(crate::map::PatchLook { x: nx, y: ny, ..pl.clone() });
+        }
+    }
     for ic in &p.icons {
         let mut ic = ic.clone();
         (ic.x, ic.y) = pt(ic.x, ic.y);
@@ -454,6 +461,17 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, width: w.width, ..WallWindow::on(to, w.align, w.size) }));
             }
         }
+    }
+    // Patches with their own name or look come along (replacing one anchored at the same square).
+    for pl in &rp.patches {
+        let (tx, ty) = (pl.x as i32 + ox, pl.y as i32 + oy);
+        if pl.t == NONE || (pl.t as usize) >= room.terrain_palette.len() || !map.planes[pi].contains(tx, ty) {
+            continue;
+        }
+        let t = tindex(map, pl.t);
+        let p = &mut map.planes[pi];
+        p.patches.retain(|o| !(o.x == tx as u32 && o.y == ty as u32));
+        p.patches.push(crate::map::PatchLook { x: tx as u32, y: ty as u32, t, ..pl.clone() });
     }
     let shown = decide_icons(&rp.icons, rng);
     let (mw, mh) = (map.planes[pi].width as f32, map.planes[pi].height as f32);
@@ -632,6 +650,25 @@ mod tests {
 
     fn room(name: &str, w: u32, h: u32, rarity: Rarity) -> Room {
         Room { name: name.into(), rarity, unique: false, rotate: false, map: Map::new(w, h, None), markers: vec![] }
+    }
+
+    #[test]
+    fn placed_rooms_keep_heights_and_patch_looks() {
+        let mut r = Map::new(3, 2, Some(AssetRef { path: "stone.png".into(), content: None, turn: Default::default() }));
+        r.planes[0].set_elevation(2, 0, 2);
+        r.planes[0].patches.push(crate::map::PatchLook { x: 2, y: 0, t: 0, name: "dais".into(), own: true, straightness: 1.0, fuzziness: 1.0, spacing: 1.0, black_border: false, casts_no_shadow: false });
+        // Turned a quarter: square (2, 0) of the 3 x 2 room lands on (1, 2).
+        let turned = transform_map(&r, 1, false);
+        assert_eq!(turned.planes[0].elevation_at(1, 2), 2);
+        assert_eq!((turned.planes[0].patches[0].x, turned.planes[0].patches[0].y), (1, 2));
+        let mut map = Map::new(10, 10, Some(AssetRef { path: "grass.png".into(), content: None, turn: Default::default() }));
+        stamp(&mut map, 0, &turned, 4, 5, &mut Rng::new(1));
+        let p = &map.planes[0];
+        assert_eq!(p.elevation_at(5, 7), 2);
+        assert_eq!(p.elevation_at(4, 5), 0);
+        let pl = p.patches.iter().find(|pl| pl.name == "dais").expect("patch carried over");
+        assert_eq!((pl.x, pl.y), (5, 7));
+        assert_eq!(map.terrain_palette[pl.t as usize].path, "stone.png");
     }
 
     #[test]
