@@ -40,14 +40,14 @@ pub enum Tool {
 impl Tool {
     /// Tool, name, shortcut key.
     pub const ALL: [(Tool, &'static str, &'static str); 9] = [
-        (Tool::Select, "Select", "V"),
-        (Tool::Floor, "Paint", "B"),
-        (Tool::Fill, "Bucket fill", "F"),
-        (Tool::Rect, "Rectangle", "R"),
-        (Tool::Wall, "Walls", "E"),
-        (Tool::Replace, "Replace", "Q"),
-        (Tool::Elevation, "Elevation", "H"),
-        (Tool::Icon, "Put icon", "I"),
+        (Tool::Select, "Select", "S"),
+        (Tool::Floor, "Terrain", "T"),
+        (Tool::Fill, "Fill", "F"),
+        (Tool::Rect, "Box", "B"),
+        (Tool::Wall, "Walls", "W"),
+        (Tool::Replace, "Replace", "R"),
+        (Tool::Elevation, "Elevation", "E"),
+        (Tool::Icon, "Icons", "I"),
         (Tool::Markers, "Room markers", "K"),
     ];
 
@@ -60,6 +60,7 @@ impl Tool {
         match self {
             Tool::Select => &[
                 "Click an icon to select it, drag to move it",
+                "Right click: pick an icon, a wall or the terrain",
                 "Drag on an empty spot: mark an area (to make a room)",
                 "X: rotate · Ctrl+wheel: rotate · Alt+wheel: resize",
                 "M / Shift+M: mirror · < >: under / over walls",
@@ -67,14 +68,15 @@ impl Tool {
                 "Delete: remove",
             ],
             Tool::Floor | Tool::Rect | Tool::Fill => &[
-                "Right click: pick terrain (and its height) or icon",
-                "1-5 or [ ]: brush size · T: choose terrain",
+                "Right click: pick terrain (and its height), also under icons",
+                "Shift+right click: select an icon there · Ctrl+right click: cut it",
+                "1-5 or [ ]: brush size · Shift+T: choose terrain",
                 "Ctrl +/-: raise / lower ground under cursor",
                 "X: turn terrain · M / Shift+M: mirror / flip it",
             ],
             Tool::Replace => &[
                 "Swaps one texture for another in one click:",
-                "1. Choose the new terrain (T, or right click something on the map)",
+                "1. Choose the new terrain (Shift+T, or right click something on the map)",
                 "2. Point at a wall, a floor patch or a solid block: what changes is outlined",
                 "3. Click: all of it joined together and looking the same changes",
                 "Shift+click: every one of that look on the whole map",
@@ -86,14 +88,14 @@ impl Tool {
                 "Windows: click walls to put windows in; right click removes one",
                 "D: delete the wall (Solid: the solid square) under the cursor",
                 "Right click: pick the wall under the cursor",
-                "T: choose wall terrain",
+                "Shift+T: choose wall terrain",
                 "X: turn its picture · M / Shift+M: mirror / flip it",
             ],
             Tool::Elevation => &[
                 "Raises or lowers ground whatever its terrain",
                 "Right click: the opposite · 1-5: brush size",
                 "Ctrl +/-: raise / lower under cursor",
-                "S over a height edge: slope on / off (hold S and move along it)",
+                "L over a height edge: slope on / off (hold L and move along it)",
             ],
             Tool::Icon => &[
                 "Click to place · Right click: pick icon under cursor",
@@ -103,7 +105,7 @@ impl Tool {
                 "Alt+wheel: resize · M / Shift+M: mirror",
                 "< >: under / over walls · U / O: under / over all icons",
                 "Shift+S: shadow · G: snap",
-                "Delete: remove icon under cursor · I again or Ctrl+I: choose icon",
+                "Delete: remove icon under cursor · Shift+I or I again: choose icon",
             ],
             Tool::Markers => &[
                 "Click or drag: put the chosen marker on squares",
@@ -666,7 +668,7 @@ impl Canvas {
                 });
             }
             _ => {
-                ui.label(egui::RichText::new("To replace this patch: choose another terrain (T)").small().weak());
+                ui.label(egui::RichText::new("To replace this patch: choose another terrain (Shift+T)").small().weak());
             }
         }
         // Each patch has its own look; or every patch of this terrain shares the whole-map look.
@@ -1071,7 +1073,7 @@ impl Canvas {
                     };
                     if !what.is_empty() {
                         let label = match (env.active_terrain, self.shift_held) {
-                            (None, _) => format!("{what}: choose the new terrain first (T)"),
+                            (None, _) => format!("{what}: choose the new terrain first (Shift+T)"),
                             (Some(_), false) => format!("Click: replace {what} · Shift: all of this look on the map"),
                             (Some(_), true) if self.ctrl_held || map.planes.len() <= 1 => format!("Click: replace {what} (all on this level)"),
                             (Some(_), true) => {
@@ -1347,15 +1349,13 @@ impl Canvas {
                 let plain = !ctrl && !m.alt && !m.shift;
                 let mut tool = None;
                 for (k, t) in [
-                    (Key::V, Tool::Select),
-                    (Key::B, Tool::Floor),
+                    (Key::S, Tool::Select),
                     (Key::F, Tool::Fill),
-                    (Key::R, Tool::Rect),
-                    (Key::E, Tool::Wall),
+                    (Key::B, Tool::Rect),
                     (Key::W, Tool::Wall),
-                    (Key::H, Tool::Elevation),
+                    (Key::E, Tool::Elevation),
                     (Key::K, Tool::Markers),
-                    (Key::Q, Tool::Replace),
+                    (Key::R, Tool::Replace),
                 ] {
                     if plain && i.key_pressed(k) {
                         tool = Some(t);
@@ -1389,11 +1389,11 @@ impl Canvas {
                     up: (ctrl || plain) && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                     down: (ctrl || plain) && i.key_pressed(Key::Minus),
                     patch: plain && i.key_pressed(Key::P),
-                    slope: plain && i.key_pressed(Key::S),
-                    slope_held: i.key_down(Key::S) && !m.shift && !ctrl,
+                    slope: plain && i.key_pressed(Key::L),
+                    slope_held: i.key_down(Key::L) && !m.shift && !ctrl,
                 }
             });
-            // S over a height edge: slope on / off; holding S and moving does the same along it.
+            // L over a height edge: slope on / off; holding L and moving does the same along it.
             let edge = hover.and_then(|h| map.planes[pi].nearest_edge(h.x, h.y, 0.35));
             if k.slope {
                 if let Some(e) = edge {
@@ -1671,10 +1671,26 @@ impl Canvas {
         if picks {
             let (ctrl, shift) = (self.ctrl_held, self.shift_held);
             let (resolved, icon_tex) = (&self.layer.resolved_icons, &*env.icon_tex);
-            let hit = if self.tool == Tool::Wall {
+            // Terrain tools pick the terrain even under icons (Shift / Ctrl + right click still
+            // reach an icon there); the Icons tool also catches an icon just beside the cursor.
+            let terrain_tool = matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Replace);
+            let hit = if self.tool == Tool::Wall || (terrain_tool && !shift && !ctrl) {
                 None
             } else {
-                map.planes[pi].icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()))
+                let plane = &map.planes[pi];
+                plane.icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten())).or_else(|| {
+                    if self.tool != Tool::Icon {
+                        return None;
+                    }
+                    plane
+                        .icons
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ic)| (i, (ic.x - p.x).hypot(ic.y - p.y)))
+                        .filter(|&(_, d)| d < 0.45)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(i, _)| i)
+                })
             };
             if let Some(i) = hit {
                 if shift {
@@ -1718,7 +1734,7 @@ impl Canvas {
                 }
                 return;
             }
-            if (self.tool == Tool::Wall && self.wall_mode != WallMode::Solid) || self.tool == Tool::Replace {
+            if (self.tool == Tool::Wall && self.wall_mode != WallMode::Solid) || self.tool == Tool::Replace || self.tool == Tool::Select {
                 // The edge wall nearest the cursor, or else the floor (e.g. a solid wall square).
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.3) {
                     let t = map.planes[pi].wall(e);
@@ -1728,6 +1744,11 @@ impl Canvas {
                         }
                         out.picked_terrain = find(map, t);
                         self.terrain_turn = map.terrain_palette.get(t as usize).map_or_else(Turn::default, |r| r.turn);
+                        if self.tool == Tool::Select {
+                            // A wall picked while selecting: carry on with the Walls tool.
+                            self.tool = Tool::Wall;
+                            self.wall_mode = WallMode::Build;
+                        }
                         return;
                     }
                 }

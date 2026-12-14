@@ -1097,21 +1097,23 @@ impl BattlemapApp {
             .show(ctx, |ui| {
                 let groups: [(&str, &[(&str, &str)]); 4] = [
                     ("Choosing", &[
-                        ("T", "choose terrain"),
-                        ("I", "put icon tool; press again to choose an icon"),
-                        ("Ctrl+I", "choose icon"),
-                        ("Right click", "pick the terrain (with its height) or icon under the cursor"),
+                        ("Shift+T", "choose terrain (or T again in the Terrain tool)"),
+                        ("Shift+I", "choose icon (or I again in the Icons tool)"),
+                        ("Right click", "pick what is under the cursor: terrain tools pick terrain (also under icons), the Icons tool picks icons, Select also picks walls"),
                         ("Ctrl + right click", "cut a placed icon, ready to place it again"),
                         ("Shift + right click", "select a placed icon to edit or move it"),
                     ]),
                     ("Tools", &[
-                        ("B / F / R", "paint / bucket fill / rectangle"),
-                        ("E", "walls"),
+                        ("S", "select and move icons"),
+                        ("T / F / B", "terrain brush / fill / box (rectangle)"),
+                        ("W", "walls"),
+                        ("R", "replace a texture"),
+                        ("E", "elevation"),
+                        ("I", "icons"),
+                        ("K", "room markers (scheme rooms)"),
                         ("D", "delete the wall under the cursor"),
-                        ("H", "elevation brush"),
                         ("P", "pick the terrain patch under the cursor (own name and look)"),
-                        ("S", "slope on / off over a height edge (hold and move along it)"),
-                        ("V", "select and move icons"),
+                        ("L", "slope on / off over a height edge (hold and move along it)"),
                         ("1-5,  [ ]", "brush size"),
                         ("+ / -", "raise / lower the ground under the cursor"),
                     ]),
@@ -1327,7 +1329,7 @@ impl BattlemapApp {
                             }
                         }
                         ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, EDGE), egui::StrokeKind::Inside);
-                        let key = if kind == bm_core::assets::AssetKind::Icon { "Ctrl+I" } else { "T" };
+                        let key = if kind == bm_core::assets::AssetKind::Icon { "Shift+I" } else { "Shift+T" };
                         if resp.on_hover_text(format!("Choose ({key})")).clicked() {
                             self.picker.show(kind);
                         }
@@ -1491,10 +1493,10 @@ impl BattlemapApp {
                     }
                 }
                 ui.add_space(4.0);
-                if wide(ui, "Choose terrain   T".into(), false).clicked() {
+                if wide(ui, "Choose terrain   Shift+T".into(), false).clicked() {
                     self.picker.show(bm_core::assets::AssetKind::Terrain);
                 }
-                if wide(ui, "Choose icon   Ctrl+I".into(), false).on_hover_text("Or press I twice").clicked() {
+                if wide(ui, "Choose icon   Shift+I".into(), false).on_hover_text("Or press I twice (Ctrl+I works too)").clicked() {
                     self.picker.show(bm_core::assets::AssetKind::Icon);
                 }
                 ui.add_space(4.0);
@@ -1697,15 +1699,17 @@ impl BattlemapApp {
     fn global_keys(&mut self, ctx: &egui::Context) {
         let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
         let typing = ctx.egui_wants_keyboard_input();
-        let (esc, f1, f11, t, i, ctrl_i) = ctx.input_mut(|inp| {
+        let (esc, f1, f11, t, shift_t, i, ctrl_i) = ctx.input_mut(|inp| {
             let plain = !inp.modifiers.ctrl && !inp.modifiers.command && !inp.modifiers.alt && !inp.modifiers.shift;
+            let shift = inp.modifiers.shift && !inp.modifiers.ctrl && !inp.modifiers.command && !inp.modifiers.alt;
             (
                 inp.consume_key(Modifiers::NONE, Key::Escape),
                 inp.consume_key(Modifiers::NONE, Key::F1),
                 inp.consume_key(Modifiers::NONE, Key::F11),
                 plain && !typing && inp.key_pressed(Key::T),
+                shift && !typing && inp.key_pressed(Key::T),
                 plain && !typing && inp.key_pressed(Key::I),
-                inp.consume_key(Modifiers::COMMAND, Key::I),
+                inp.consume_key(Modifiers::COMMAND, Key::I) || (shift && !typing && inp.key_pressed(Key::I)),
             )
         });
         if esc {
@@ -1741,12 +1745,20 @@ impl BattlemapApp {
             self.hide_ui = !self.hide_ui;
         }
         if self.picker.open.is_none() && !self.menu_open {
-            if t {
+            if shift_t {
                 self.picker.show(bm_core::assets::AssetKind::Terrain);
+            } else if t {
+                // T: the Terrain tool. Pressed again (or with no terrain chosen yet): choose one.
+                if self.canvas.tool == Tool::Floor || self.active_terrain.is_none() {
+                    self.picker.show(bm_core::assets::AssetKind::Terrain);
+                }
+                if self.doc.is_some() {
+                    self.canvas.tool = Tool::Floor;
+                }
             } else if ctrl_i {
                 self.picker.show(bm_core::assets::AssetKind::Icon);
             } else if i {
-                // I: the Put icon tool. Pressed again (or with no icon chosen yet): choose an icon.
+                // I: the Icons tool. Pressed again (or with no icon chosen yet): choose an icon.
                 if self.canvas.tool == Tool::Icon || self.active_icon.is_none() {
                     self.picker.show(bm_core::assets::AssetKind::Icon);
                 }
@@ -1775,7 +1787,7 @@ impl BattlemapApp {
                     Some(a) => format!("Filled with: {}", a.name),
                     None => "Empty. Choose a terrain first to fill the map with it.".into(),
                 });
-                if ui.button("Choose terrain…  (T)").clicked() {
+                if ui.button("Choose terrain…  (Shift+T)").clicked() {
                     self.picker.show(bm_core::assets::AssetKind::Terrain);
                 }
                 create = ui.button("Create").clicked();
