@@ -57,6 +57,8 @@ impl Plane {
         fix_optional(&mut self.wall_heights_h, nh, 0, "wall heights", &mut notes);
         fix_optional(&mut self.slopes_v, nv, false, "slopes", &mut notes);
         fix_optional(&mut self.slopes_h, nh, false, "slopes", &mut notes);
+        fix_optional(&mut self.gives_way_v, nv, false, "wall joints", &mut notes);
+        fix_optional(&mut self.gives_way_h, nh, false, "wall joints", &mut notes);
         fix_optional(&mut self.solid, n, false, "solid squares", &mut notes);
 
         let mut bad = 0;

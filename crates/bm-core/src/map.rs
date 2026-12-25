@@ -197,6 +197,12 @@ pub struct Plane {
     pub slopes_v: Vec<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slopes_h: Vec<bool>,
+    /// Wall sections that give way at their joints: where they meet other walls, they stop
+    /// at the other wall's edge and let it run through. Laid out as `walls_v` / `walls_h`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives_way_v: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives_way_h: Vec<bool>,
     /// Wall sections that hold a window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<WallWindow>,
@@ -334,6 +340,8 @@ impl Plane {
             windows: Vec::new(),
             slopes_v: Vec::new(),
             slopes_h: Vec::new(),
+            gives_way_v: Vec::new(),
+            gives_way_h: Vec::new(),
             patches: Vec::new(),
             solid: Vec::new(),
             cliffs: Vec::new(),
@@ -707,6 +715,29 @@ impl Plane {
         true
     }
 
+    /// Does the wall on edge `e` give way to the walls it meets (see `gives_way_v`)?
+    pub fn gives_way(&self, e: Edge) -> bool {
+        match self.wall_slot(e) {
+            Some((true, i)) => self.gives_way_v.get(i).copied().unwrap_or(false),
+            Some((false, i)) => self.gives_way_h.get(i).copied().unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Makes the wall on edge `e` give way at its joints (or not). Returns whether anything changed.
+    pub fn set_gives_way(&mut self, e: Edge, on: bool) -> bool {
+        let Some((v, i)) = self.wall_slot(e) else { return false };
+        let (list, n) = if v { (&mut self.gives_way_v, self.walls_v.len()) } else { (&mut self.gives_way_h, self.walls_h.len()) };
+        if list.get(i).copied().unwrap_or(false) == on {
+            return false;
+        }
+        if list.len() != n {
+            list.resize(n, false);
+        }
+        list[i] = on;
+        true
+    }
+
     /// The window in the wall on edge `e`, if any.
     pub fn window(&self, e: Edge) -> Option<&WallWindow> {
         self.windows.iter().find(|w| w.edge() == e)
@@ -735,9 +766,10 @@ impl Plane {
 
     pub fn set_wall(&mut self, e: Edge, t: u16) -> bool {
         if t == NONE {
-            // The wall's height and window go with it.
+            // The wall's height, window and joint setting go with it.
             self.set_wall_height(e, 0);
             self.set_window(e, None);
+            self.set_gives_way(e, false);
         }
         let slot = match e {
             Edge::V { x, y } if x <= self.width && y < self.height => &mut self.walls_v[(y * (self.width + 1) + x) as usize],
@@ -772,6 +804,7 @@ impl Plane {
             if t != NONE {
                 out.set_wall(to, t);
                 out.set_wall_height(to, self.wall_height(from));
+                out.set_gives_way(to, self.gives_way(from));
                 if let Some(win) = self.window(from) {
                     let (x, y) = match to {
                         Edge::V { x, y } | Edge::H { x, y } => (x, y),

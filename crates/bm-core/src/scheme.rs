@@ -353,6 +353,7 @@ pub fn transform_map(src: &Map, quarter: u32, mirror: bool) -> Map {
         }
         np.set_wall(ne, v);
         np.set_wall_height(ne, p.wall_height(e));
+        np.set_gives_way(ne, p.gives_way(e));
         if let Some(w) = p.window(e) {
             // The window's end of the wall may now be the other end.
             let align = match (w.align, reversed) {
@@ -447,6 +448,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
+                map.planes[pi].set_gives_way(to, rp.gives_way(from));
                 map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, width: w.width, ..WallWindow::on(to, w.align, w.size) }));
             }
         }
@@ -467,6 +469,7 @@ pub fn stamp(map: &mut Map, pi: usize, room: &Map, ox: i32, oy: i32, rng: &mut R
                 let i = tindex(map, v);
                 map.planes[pi].set_wall(to, i);
                 map.planes[pi].set_wall_height(to, rp.wall_height(from));
+                map.planes[pi].set_gives_way(to, rp.gives_way(from));
                 map.planes[pi].set_window(to, rp.window(from).map(|w| WallWindow { fresh_pattern: w.fresh_pattern, width: w.width, ..WallWindow::on(to, w.align, w.size) }));
             }
         }

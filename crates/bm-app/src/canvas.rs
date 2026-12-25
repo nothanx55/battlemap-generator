@@ -19,6 +19,8 @@ pub enum WallMode {
     /// Whole squares as solid walls.
     Solid,
     Window,
+    /// Click walls to make them give way where they meet others (or back).
+    Joints,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,7 @@ impl Tool {
             Tool::Wall => &[
                 "Line walls: drag along square edges · Solid walls: paint whole squares",
                 "Windows: click walls to put windows in; right click removes one",
+                "Joints: click a wall section so it gives way where walls meet",
                 "D: delete the wall (Solid: the solid square) under the cursor",
                 "Right click: pick the wall under the cursor",
                 "Shift+T: choose wall terrain",
@@ -476,16 +479,20 @@ impl Canvas {
             });
         }
         if self.tool == Tool::Wall {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.wall_mode, WallMode::Build, "Line walls")
                     .on_hover_text("Drag along square edges to build thin walls");
                 ui.selectable_value(&mut self.wall_mode, WallMode::Solid, "Solid walls")
                     .on_hover_text("Paint whole squares as solid walls of the chosen terrain (any terrain); D turns the square under the cursor back into floor");
                 ui.selectable_value(&mut self.wall_mode, WallMode::Window, "Windows")
                     .on_hover_text("Click or drag over walls to put windows in them; right click removes one");
+                ui.selectable_value(&mut self.wall_mode, WallMode::Joints, "Joints")
+                    .on_hover_text("Where walls meet: click a wall section to make it give way, so it stops at the edge of the walls it meets and they run through the joint. Click again (or right click) to undo.");
             });
             ui.label(egui::RichText::new("To swap a wall's texture for another everywhere it runs: the Replace tool (Q).").small().weak());
-            if self.wall_mode != WallMode::Window {
+            if self.wall_mode == WallMode::Joints {
+                ui.label(egui::RichText::new("Orange sections give way: they stop at the edge of the walls they meet. Click or drag to mark; click again or right click to unmark.").small());
+            } else if self.wall_mode != WallMode::Window {
                 ui.horizontal(|ui| {
                     let mut on = self.wall_level.is_some();
                     if ui
@@ -1183,6 +1190,29 @@ impl Canvas {
                     painter.rect_stroke(cell(cx, cy), 0.0, outline, egui::StrokeKind::Inside);
                 }
                 Tool::Wall => {
+                    if self.wall_mode == WallMode::Joints {
+                        // The sections that give way, marked along their middle.
+                        let mark = Stroke::new(3.0, Color32::from_rgb(255, 150, 40));
+                        let ends = |e: Edge| {
+                            let (a, b) = edge_points(e);
+                            let (a, b) = (pos2(a.0, a.1), pos2(b.0, b.1));
+                            let d = (b - a) * 0.2;
+                            [to_screen((a + d).x, (a + d).y), to_screen((b - d).x, (b - d).y)]
+                        };
+                        let w = plane.width;
+                        for (i, _) in plane.gives_way_v.iter().enumerate().filter(|(_, g)| **g) {
+                            let e = Edge::V { x: i as u32 % (w + 1), y: i as u32 / (w + 1) };
+                            if plane.wall(e) != NONE {
+                                painter.line_segment(ends(e), mark);
+                            }
+                        }
+                        for (i, _) in plane.gives_way_h.iter().enumerate().filter(|(_, g)| **g) {
+                            let e = Edge::H { x: i as u32 % w.max(1), y: i as u32 / w.max(1) };
+                            if plane.wall(e) != NONE {
+                                painter.line_segment(ends(e), mark);
+                            }
+                        }
+                    }
                     if self.stroke.is_none() {
                         if let Some(e) = plane.nearest_edge(h.x, h.y, 0.5) {
                             let (a, b) = edge_points(e);
@@ -1832,6 +1862,14 @@ impl Canvas {
                 return;
             }
             let find = |map: &Map, t: u16| map.terrain_palette.get(t as usize).and_then(|r| env.index.find(AssetKind::Terrain, r));
+            if self.tool == Tool::Wall && self.wall_mode == WallMode::Joints {
+                if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5) {
+                    history.record(pi, &map.planes[pi]);
+                    out.changed |= map.planes[pi].set_gives_way(e, false);
+                    history.discard_if_unchanged(map);
+                }
+                return;
+            }
             if self.tool == Tool::Wall && self.wall_mode == WallMode::Window {
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5) {
                     history.record(pi, &map.planes[pi]);
@@ -1916,6 +1954,11 @@ impl Canvas {
                 if self.wall_mode == WallMode::Build {
                     let Some(t) = terrain_paint(map) else { return };
                     s.paint = t;
+                }
+                if self.wall_mode == WallMode::Joints {
+                    // The first wall clicked decides: mark (or unmark) every section dragged over.
+                    let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5).filter(|&e| map.planes[pi].wall(e) != NONE) else { return };
+                    s.paint = !map.planes[pi].gives_way(e) as u16;
                 }
                 history.record(pi, &map.planes[pi]);
                 if let Some(e) = map.planes[pi].nearest_edge(p.x, p.y, 0.5) {
@@ -2027,6 +2070,9 @@ impl Canvas {
     /// Walls tool on edge `e`: builds a wall of terrain `paint` (at the chosen height, or as
     /// high as the floor beside it), or in Window mode puts a window in the wall there.
     fn put_wall(&self, plane: &mut Plane, e: Edge, paint: u16) -> bool {
+        if self.wall_mode == WallMode::Joints {
+            return plane.wall(e) != NONE && plane.set_gives_way(e, paint != 0);
+        }
         if self.wall_mode == WallMode::Window {
             if plane.wall(e) == NONE {
                 return false;
@@ -2258,7 +2304,7 @@ fn patch_key(map: &Map, pi: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (pi, map.terrain_palette.len(), p.width, p.height).hash(&mut h);
     (&p.floor, &p.elevation, &p.walls_v, &p.walls_h, &p.wall_heights_v, &p.wall_heights_h, &p.solid, map.version).hash(&mut h);
-    (&p.slopes_v, &p.slopes_h).hash(&mut h);
+    (&p.slopes_v, &p.slopes_h, &p.gives_way_v, &p.gives_way_h).hash(&mut h);
     for w in &p.windows {
         (w.vertical, w.x, w.y, w.align as u8, w.size.to_bits(), w.width.to_bits(), w.fresh_pattern).hash(&mut h);
     }

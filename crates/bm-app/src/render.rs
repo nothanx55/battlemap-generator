@@ -405,7 +405,7 @@ fn content_key(plane: &Plane, ground: &Ground, bx: u32, by: u32, detail: Detail)
             row.extend_from_slice(&plane.wall(Edge::H { x, y }).to_le_bytes());
             for e in [Edge::V { x, y }, Edge::H { x, y }] {
                 row.push(plane.wall_height(e) as u8);
-                row.push(plane.slope(e) as u8);
+                row.push(plane.slope(e) as u8 + 2 * plane.gives_way(e) as u8);
                 if let Some(w) = plane.window(e) {
                     row.push(w.align as u8 + 1 + 8 * w.fresh_pattern as u8);
                     row.extend_from_slice(&w.size.to_bits().to_le_bytes());
@@ -1635,25 +1635,64 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
 pub fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bool, u16, Rect)> {
     let h = WALL_HALF;
     let wall = |e: Edge| -> bool { plane.wall(e) != NONE };
+    // How far a wall piece reaches past grid point (px, py) at one of its ends (negative: it
+    // stops short of it). `own` is the piece's edge.
+    //
+    // By default horizontal walls run through corners and vertical ones stop against them,
+    // except that a horizontal wall ending at a vertical one running straight through stops
+    // against it (a T-junction stays one unbroken wall). A wall set to give way stops at the
+    // edge of the others there, and the rule is worked out among the others alone.
+    let end = |px: u32, py: u32, own: Edge| -> f32 {
+        let arm = |e: Option<Edge>| e.filter(|&e| wall(e));
+        let left = arm((px > 0).then(|| Edge::H { x: px - 1, y: py }));
+        let right = arm(Some(Edge::H { x: px, y: py }));
+        let up = arm((py > 0).then(|| Edge::V { x: px, y: py - 1 }));
+        let down = arm(Some(Edge::V { x: px, y: py }));
+        let arms = [left, right, up, down];
+        let strong = |e: &Option<Edge>| e.is_some_and(|e| !plane.gives_way(e));
+        let any_strong = arms.iter().any(|a| strong(a) && *a != Some(own));
+        if plane.gives_way(own) && any_strong {
+            return -h;
+        }
+        // The walls that count here.
+        let counts = |a: &Option<Edge>| if arms.iter().any(strong) { strong(a) } else { a.is_some() };
+        let [left, right, up, down] = arms.map(|a| counts(&a));
+        match own {
+            Edge::H { x, .. } => {
+                let ahead = if x == px { left } else { right };
+                if ahead {
+                    0.0
+                } else if up && down {
+                    -h
+                } else {
+                    h
+                }
+            }
+            Edge::V { y, .. } => {
+                let ahead = if y == py { up } else { down };
+                if ahead {
+                    0.0
+                } else if left || right {
+                    -h
+                } else {
+                    h
+                }
+            }
+        }
+    };
     let mut pieces: Vec<(bool, u16, Rect)> = Vec::new();
     for y in ya..yb {
         for x in xa..xb {
-            // Horizontal: runs through corners (extends over them).
-            let t = plane.wall(Edge::H { x, y });
+            let e = Edge::H { x, y };
+            let t = plane.wall(e);
             if t != NONE && x < plane.width {
-                // A vertical wall running straight through the end point (T-junction): stop
-                // against it, so it stays one unbroken wall.
-                let through = |px: u32| y > 0 && wall(Edge::V { x: px, y: y - 1 }) && y < plane.height && wall(Edge::V { x: px, y });
-                let left = if x > 0 && wall(Edge::H { x: x - 1, y }) { 0.0 } else if through(x) { -h } else { h };
-                let right = if wall(Edge::H { x: x + 1, y }) { 0.0 } else if through(x + 1) { -h } else { h };
+                let (left, right) = (end(x, y, e), end(x + 1, y, e));
                 pieces.push((false, t, Rect::from_min_max(pos2(x as f32 - left, y as f32 - h), pos2(x as f32 + 1.0 + right, y as f32 + h))));
             }
-            // Vertical: stops against horizontal walls at corners.
-            let t = plane.wall(Edge::V { x, y });
+            let e = Edge::V { x, y };
+            let t = plane.wall(e);
             if t != NONE && y < plane.height {
-                let touches_h = |px: u32, py: u32| wall(Edge::H { x: px, y: py }) || (px > 0 && wall(Edge::H { x: px - 1, y: py }));
-                let top = if y > 0 && wall(Edge::V { x, y: y - 1 }) { 0.0 } else if touches_h(x, y) { -h } else { h };
-                let bottom = if wall(Edge::V { x, y: y + 1 }) { 0.0 } else if touches_h(x, y + 1) { -h } else { h };
+                let (top, bottom) = (end(x, y, e), end(x, y + 1, e));
                 pieces.push((true, t, Rect::from_min_max(pos2(x as f32 - h, y as f32 - top), pos2(x as f32 + h, y as f32 + 1.0 + bottom))));
             }
         }
@@ -2129,5 +2168,40 @@ mod pattern_tests {
         assert_eq!(pattern_levels(&p), vec![0, 1, 1, 1]);
         assert_eq!(pattern_shift(0), Vec2::ZERO);
         assert_ne!(pattern_shift(1), Vec2::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod wall_joint_tests {
+    use super::*;
+
+    /// A T: two horizontal walls meeting at x = 2, a vertical one going down from there.
+    fn piece(p: &Plane, vertical: bool, x: u32) -> Rect {
+        wall_pieces(p, 0, 5, 0, 3).into_iter().find(|(v, _, r)| *v == vertical && r.center().x.floor() as u32 == x).unwrap().2
+    }
+
+    #[test]
+    fn a_wall_set_to_give_way_stops_at_the_others_edge() {
+        let mut p = Plane::new("t", 4, 2, 0);
+        p.set_wall(Edge::H { x: 1, y: 1 }, 1);
+        p.set_wall(Edge::H { x: 2, y: 1 }, 2);
+        p.set_wall(Edge::V { x: 2, y: 1 }, 2);
+        let h = WALL_HALF;
+        // By default the horizontal walls meet at the joint and the vertical one stops below them.
+        assert_eq!(piece(&p, false, 1).max.x, 2.0);
+        assert_eq!(piece(&p, false, 2).min.x, 2.0);
+        assert_eq!(piece(&p, true, 2).min.y, 1.0 + h);
+        // The left wall gives way: it stops at the joint's edge and the right wall covers it.
+        p.set_gives_way(Edge::H { x: 1, y: 1 }, true);
+        assert_eq!(piece(&p, false, 1).max.x, 2.0 - h);
+        assert_eq!(piece(&p, false, 2).min.x, 2.0 - h);
+        assert_eq!(piece(&p, true, 2).min.y, 1.0 + h);
+        // Both horizontal walls give way: the vertical one runs up through the joint.
+        p.set_gives_way(Edge::H { x: 2, y: 1 }, true);
+        assert_eq!(piece(&p, false, 2).min.x, 2.0 + h);
+        assert_eq!(piece(&p, true, 2).min.y, 1.0 - h);
+        // Taking the wall away clears its setting.
+        p.set_wall(Edge::H { x: 2, y: 1 }, NONE);
+        assert!(!p.gives_way(Edge::H { x: 2, y: 1 }));
     }
 }
