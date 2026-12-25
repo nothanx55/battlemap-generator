@@ -9,11 +9,12 @@ the app will load assets from the user's own folders.
 
 ## Tools
 
-`tools/district_export/` turns the district battlemap pages (plots and blueprints) into wall-only
-Floorplan Generator maps (`.illf`, one plane per level) and Battlemap Generator maps (`.bmap`):
+`tools/district_export/` turns the campaign's battlemap pages (plots, blueprints, adventure sites)
+into Battlemap Generator maps (`.bmap`): walls on square edges by building material, one level per
+plane, elevation, and preview pictures:
 
 ```sh
-python tools/district_export/export_district.py SRC_DIR PAGE OUT_DIR --template blank.illf
+python tools/district_export/export_district.py SRC_DIR PAGE OUT_DIR
 ```
 
-See `tools/district_export/README.md` for the options and the parts of the `.illf` format that are still uncertain.
+See `tools/district_export/README.md` for the pages, the options and the texture names.
