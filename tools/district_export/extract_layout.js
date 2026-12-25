@@ -2,7 +2,7 @@
 /* Reads a district battlemap page's own JS data (plots, blueprints, town walls) and prints its
  * wall layout as JSON in map coordinates (1 unit = 1 square = 1 m, origin top left).
  *
- *   node extract_layout.js SRC_DIR PAGE            (PAGE: gs, or the data file name: d2, d3, d4, ras)
+ *   node extract_layout.js SRC_DIR PAGE    (PAGE: gs, or the data file name: d2, d3, d4, ras, ca, rv, sp)
  *
  * Two page builds are understood:
  *   "gs"       SRC_DIR holds render.js (frame()), plans*.js (const B) and main.js (const P, BP).
@@ -82,16 +82,23 @@ const FM=(f,W,H)=>({S:[1,0,0,1,0,0],N:[-1,0,0,-1,W,H],E:[0,-1,1,0,0,W],W:[0,1,-1
 const CELLAR = /cellar|vault|crypt|undercroft|below|under ?ground|pit\b|well bottom|tunnel|culvert|cistern|dungeon|sewer|catacomb|−\s*\d+\s*m|-\s*\d+\s*m\)/i;
 /* Plane key for each floor of one plot: the first floor is the ground floor unless its name says
  * it is underground; later floors are upper floors (in order) or cellars (in order). */
-function planeKeys(names) {
+function planeKeys(names, underground) {
   let up = 0, down = 0;
   return names.map((n, i) => {
+    if (i === 0 && underground) return 'ground';  // on a map that is itself underground
     if (CELLAR.test(n || '')) return 'cellar' + ++down;
     if (i === 0) return 'ground';
     return 'upper' + ++up;
   });
 }
 
-const out = { page: PAGE, source: path.resolve(SRC), width: 100, height: 100, walls: [], gaps: [], fills: [], thick: [], plots: [], notes: [] };
+const result = { page: PAGE, source: path.resolve(SRC), maps: [] };
+let out = null;  // the map being filled in
+function newMap(key, name, width, height) {
+  out = { key, name, width, height, walls: [], gaps: [], fills: [], thick: [], plots: [], notes: [], elev: null, ter: null };
+  result.maps.push(out);
+  return out;
+}
 const wall = (level, a, b, kind, src) => out.walls.push({ level, x1: a[0], y1: a[1], x2: b[0], y2: b[1], kind, src });
 const gap = (level, a, b, kind, src) => out.gaps.push({ level, x1: a[0], y1: a[1], x2: b[0], y2: b[1], kind, src });
 const fillRect = (level, a, b, kind, src) => out.fills.push({ level, kind, rect: [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])], src });
@@ -102,6 +109,7 @@ function rectWalls(level, T, x, y, w, h, kind, src) {
 
 /* ---------- Great Square build ---------- */
 function greatSquare() {
+  newMap(PAGE, 'Great Square', 100, 100);
   const plans = fs.readdirSync(SRC).filter(f => /^plans\d*\.js$/.test(f)).sort((a, b) => parseInt(a.slice(5)) - parseInt(b.slice(5)));
   const render = read('render.js'), main = read('main.js');
   const frame = declaration(render, 'function frame');
@@ -148,16 +156,55 @@ function greatSquare() {
   }
 }
 
-/* ---------- district build (Lower Town, wall ring, Heltau Gate, Rășinari) ---------- */
+/* ---------- district and adventure-site builds ----------
+ * One map:   DIST (Lower Town, wall ring, Heltau Gate, Rășinari).
+ * Several:   MAPS (Curtea de Argeș), SITE.maps (Râmnicu Vâlcea), SPMAPS + ADV.P (Solomonar's Peak).
+ * A map may carry `elev` (rows of characters, char code − 51 = level −3..+3) and, for the
+ * mountain maps, `ter` (rows of terrain codes). */
+// Data files per page, in the order the page's build.py joins them. Default: PAGE.js.
+const DATA_FILES = { rv: ['rv_elev.js', 'rv.js'], sp: ['maps.js', 'sp.js'] };
+const SP_TERRAIN = { '.': 'meadow', j: 'pine', ',': 'scree', r: 'rock', s: 'snow', i: 'ice', h: 'hail', w: 'water', p: 'path', t: 'path', b: 'rock', c: 'cave', x: 'crag', v: 'void' };
+
 function district() {
   let shell = has('shell.html') ? read('shell.html') : '';
   let helpers = '';
   const gf = shell && declaration(shell, 'function getFloors'), fm = shell && declaration(shell, 'const FM=');
-  if (gf && fm) helpers = gf + '\n' + fm; else { helpers = FALLBACK_SHELL; out.notes.push('getFloors/FM not found in shell.html: built-in copy used'); }
-  const code = read('templates.js') + '\n;\n' + (has('common.js') ? read('common.js') : '') + '\n;\n' + read(PAGE + '.js') +
-    '\n;' + helpers + '\nthis.T=T;this.D=DIST;this.getFloors=getFloors;this.FM=FM;';
-  const ctx = run(code), D = ctx.D, T = ctx.T;
-  out.base = 'street';
+  const notes = [];
+  if (gf && fm) helpers = gf + '\n' + fm; else { helpers = FALLBACK_SHELL; notes.push('getFloors/FM not found in shell.html: built-in copy used'); }
+  const files = (DATA_FILES[PAGE] || [PAGE + '.js']).filter(f => has(f) || (() => { throw new Error('missing ' + f); })());
+  const code = read('templates.js') + '\n;\n' + (has('common.js') ? read('common.js') : '') + '\n;\n' + files.map(read).join('\n;\n') +
+    '\n;' + helpers + '\nthis.T=T;this.getFloors=getFloors;this.FM=FM;' +
+    ['DIST', 'MAPS', 'SITE', 'SPMAPS', 'ADV'].map(n => `this.${n}=typeof ${n}!=='undefined'?${n}:null;`).join('');
+  const ctx = run(code);
+  let maps;
+  if (ctx.MAPS) maps = ctx.MAPS;
+  else if (ctx.SITE && Array.isArray(ctx.SITE.maps)) maps = ctx.SITE.maps;
+  else if (ctx.SPMAPS && ctx.ADV) maps = [...ctx.SPMAPS].map((m, i) => Object.assign({}, (ctx.ADV.maps || [])[i] || {}, m, { P: ctx.ADV.P.filter(p => (p.m || 0) === i && (p.kind || 'bldg') === 'bldg'), bg: 'meadow' }));
+  else if (ctx.DIST) maps = [ctx.DIST];
+  else throw new Error('no DIST, MAPS, SITE.maps or SPMAPS in the data');
+  maps.forEach((D, i) => {
+    let key = PAGE;
+    if (maps.length > 1) {
+      const word = (D.key || String(D.name || '').replace(/[^A-Za-z ]+/g, ' ').trim().split(/\s+/)[0] || 'map' + (i + 1)).toLowerCase();
+      key = PAGE + '_' + word;
+    }
+    const W = D.w || D.size || 100, H = D.h || D.size || 100;
+    newMap(key, D.name || PAGE, W, H);
+    out.notes.push(...notes);
+    oneMap(ctx, D);
+  });
+}
+
+function oneMap(ctx, D) {
+  const T = ctx.T;
+  out.base = D.bg || 'street';
+  const underground = CELLAR.test(D.name || '') || D.bg === 'rock';
+  if (underground) out.groundName = String(D.short || D.name).replace(/\s*(map|:.*)$/i, '') || 'Underground';
+  if (D.elev) out.elev = D.elev;
+  if (D.ter) {
+    out.ter = D.ter;
+    out.terKinds = SP_TERRAIN;
+  }
   (D.terrain || []).forEach(t => out.fills.push({ level: 'ground', kind: t.c || 'street', poly: t.p, src: 'terrain' }));
   (D.water || []).forEach(t => out.fills.push({ level: 'ground', kind: 'water', poly: t.p, src: 'water' }));
   (D.walls || []).forEach((w, i) => {
@@ -165,7 +212,7 @@ function district() {
     if (t >= 1) out.thick.push({ level: 'ground', pts: w.p, t, kind: 'town', src });
     else for (let k = 0; k + 1 < w.p.length; k++) wall('ground', w.p[k], w.p[k + 1], w.d ? 'fence' : 'town', src);
   });
-  for (const p of D.P) {
+  for (const p of D.P || []) {
     const tpl = p.plan || T[p.t];
     const entry = { n: p.n ?? p.id ?? null, name: p.name, rect: p.r || null, point: p.r ? null : p.pt || null, plan: !!tpl, levels: [] };
     out.plots.push(entry);
@@ -177,14 +224,17 @@ function district() {
     if (rw !== r[2] || rh !== r[3]) out.notes.push(`plot ${tag}: blueprint is ${rw}×${rh} but its map rectangle is ${r[2]}×${r[3]}`);
     const M = (x, y) => [m[0] * x + m[2] * y + m[4] + r[0], m[1] * x + m[3] * y + m[5] + r[1]];
     const floors = ctx.getFloors(tpl, p);
-    const keys = planeKeys(floors.map(f => f.n));
+    const keys = planeKeys(floors.map(f => f.n), underground);
+    const OPEN = { y: 'yard', w: 'water', c: 'cave' };  // room kinds drawn without walls of their own
     floors.forEach((f, fi) => {
       const L = keys[fi], src = `plot ${tag} ${f.n}`;
       entry.levels.push({ name: f.n, plane: L });
-      f.rooms.forEach(q => fillRect(L, M(q[1], q[2]), M(q[1] + q[3], q[2] + q[4]), q[6] === 'y' ? 'yard' : q[6] === 'w' ? 'water' : 'interior', src));
-      f.rooms.forEach(q => { if (q[6] !== 'y' && q[6] !== 'w') rectWalls(L, M, q[1], q[2], q[3], q[4], 'inner', `${src}: ${q[5] || 'room'}`); });
+      f.rooms.forEach(q => fillRect(L, M(q[1], q[2]), M(q[1] + q[3], q[2] + q[4]), OPEN[q[6]] || 'interior', src));
+      f.rooms.forEach(q => { if (!OPEN[q[6]]) rectWalls(L, M, q[1], q[2], q[3], q[4], 'inner', `${src}: ${q[5] || 'room'}`); });
       (f.o || []).forEach(q => rectWalls(L, M, q[0], q[1], q[2], q[3], 'outer', src));
       (f.yw || []).forEach(q => rectWalls(L, M, q[0], q[1], q[2], q[3], 'yard', src));
+      // Outline polygons (closed), e.g. irregular churches and cave mouths.
+      (f.ow || []).forEach(l => { for (let k = 0; k < l.length; k++) wall(L, M(...l[k]), M(...l[(k + 1) % l.length]), 'outer', src); });
       (f.doors || []).forEach(d => {
         const [x, y, dir, k] = d, len = d[4] || (k === 'G' ? 3 : 1);
         if (k === 'S') return; // secret doors stay wall
@@ -195,4 +245,4 @@ function district() {
 }
 
 if (PAGE === 'gs' || (has('render.js') && has('main.js'))) greatSquare(); else district();
-process.stdout.write(JSON.stringify(out));
+process.stdout.write(JSON.stringify(result));

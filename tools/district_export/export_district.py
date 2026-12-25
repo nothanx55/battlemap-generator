@@ -5,8 +5,11 @@ a Floorplan Generator map (.illf) and a Battlemap Generator map (.bmap).
     python tools/district_export/export_district.py SRC_DIR PAGE OUT_DIR [options]
 
   SRC_DIR   folder holding the page's JS data (see extract_layout.js)
-  PAGE      gs (Great Square build) or the district data file name: d2, d3, d4, ras
-  OUT_DIR   where PAGE.illf, PAGE.bmap, the per-level files, previews and a report go
+  PAGE      gs (Great Square build) or the page's data file name: d2, d3, d4, ras, ca, rv, sp
+  OUT_DIR   where the .illf, .bmap, per-level files, previews and a report go. A page with one
+            map writes PAGE.*; a page with several writes PAGE_<map>.* (e.g. ca_surface, ca_under).
+
+Elevation (rv, sp) and solid crag squares (sp) go into the .bmap; the .illf has walls and floors.
 
 Only walls are exported: building outer walls, interior room walls, yard walls and the town
 walls / palisades. Doors, windows, furniture and labels are left out. Every wall is put on a
@@ -24,6 +27,7 @@ Options:
                     use another built-in texture for a kind (see FLOORS / WALLS below), e.g.
                     --texture wall.inner=mapstonewall3. Repeatable.
   --no-preview      skip the round-trip preview pictures.
+  --void-solid      make the mountain maps' cloud/void squares solid too (default: sky floor).
 """
 import argparse, json, math, os, struct, subprocess, sys
 
@@ -42,6 +46,10 @@ FLOORS = {
     'street': 'mapcobble', 'paper': 'mapearth', 'interior': 'mapwoodfloor', 'vault': 'mapstone',
     'yard': 'mapearth', 'garden': 'mapgrass2', 'water': 'mapwater', 'field': 'mapgrass',
     'forest': 'mapgrassdark', 'slope': 'mapdeadgrass2', 'outside': 'mapdarkgrey',
+    'grass': 'mapgrass', 'rock': 'mapgranite', 'ash': 'mapash', 'ruin': 'mapbwdebris', 'cave': 'mapcave',
+    # mountain terrain codes (Solomonar's Peak `ter` rows)
+    'meadow': 'mapgrass2', 'pine': 'mapgrassdark', 'scree': 'mapstone2', 'snow': 'mapsnow', 'ice': 'mapfrozen',
+    'hail': 'mapmudsnow', 'path': 'mapearth', 'crag': 'mapcliff', 'void': 'mapsky',
 }
 WALLS = {
     'outer': 'mapstonewall3', 'outline': 'mapstonewall3', 'inner': 'mapwoodwall',
@@ -70,9 +78,9 @@ def plane_order(keys):
     return sorted(keys, key=rank)
 
 
-def plane_name(k):
+def plane_name(k, ground='Ground floor'):
     if k == 'ground':
-        return 'Ground floor'
+        return ground
     if k.startswith('upper'):
         n = int(k[5:])
         return 'Upper floor' + ('' if n == 1 else ' %d' % n)
@@ -184,8 +192,9 @@ def thick_cells(pts, t):
 
 
 class Plane:
-    def __init__(self, key, base):
-        self.key, self.name = key, plane_name(key)
+    def __init__(self, key, base, ground_name='Ground floor'):
+        self.key, self.name = key, plane_name(key, ground_name)
+        self.elev = [[0] * H for _ in range(W)]             # -3..+3, .bmap only
         self.floor = [[base] * H for _ in range(W)]         # [x][y]
         self.painted = [[key == 'ground'] * H for _ in range(W)]
         self.solid = [[False] * H for _ in range(W)]
@@ -216,7 +225,9 @@ class Plane:
 
 
 def paint(p, f, floors, stats):
-    tex = floors.get(f['kind'], floors['interior'])
+    if f['kind'] not in floors:
+        stats['log'].append('unknown floor kind %r (%s): painted as %s' % (f['kind'], f['src'], 'interior' if f['src'].startswith('plot') else 'street'))
+    tex = floors.get(f['kind'], floors['interior' if f['src'].startswith('plot') else 'street'])
     if 'rect' in f:
         x, y, w, h = f['rect']
         if any(off(v) for v in (x, y, x + w, y + h)):
@@ -230,22 +241,55 @@ def paint(p, f, floors, stats):
         p.solid[i][j] = False
 
 
-def build(layout, solid_doors, floors, walls):
+def build(layout, solid_doors, floors, walls, void_solid=False):
     stats = {k: 0 for k in ('wall_snapped', 'wall_dropped', 'wall_diagonal', 'gap_snapped', 'gap_dropped',
-                            'gap_diagonal', 'fill_snapped', 'thick_offgrid', 'outside')}
+                            'gap_diagonal', 'fill_snapped', 'thick_offgrid', 'outside', 'crag', 'void', 'thick_as_thin')}
     stats['log'] = []
     keys = {'ground'} | {w['level'] for w in layout['walls']} | {f['level'] for f in layout['fills']}
     planes = {}
     for k in plane_order(keys):
-        planes[k] = Plane(k, floors[layout.get('base', 'street')] if k == 'ground' else floors['outside'])
+        base = layout.get('base', 'street')
+        if base not in floors:
+            stats['log'].append('unknown base floor %r: street used' % base)
+            base = 'street'
+        planes[k] = Plane(k, floors[base] if k == 'ground' else floors['outside'], layout.get('groundName') or 'Ground floor')
+    g = planes['ground']
+    if layout.get('elev'):
+        # rows of characters, char code - 51 = level (-3..+3)
+        for j, row in enumerate(layout['elev'][:H]):
+            for i, c in enumerate(row[:W]):
+                g.elev[i][j] = max(-3, min(3, ord(c) - 51))
+    if layout.get('ter'):
+        # Mountain terrain: every square has a code. Crag is solid rock; void (the drop into the
+        # clouds) is sky floor, solid only with --void-solid.
+        kinds = layout.get('terKinds', {})
+        for j, row in enumerate(layout['ter'][:H]):
+            for i, c in enumerate(row[:W]):
+                k = kinds.get(c, 'meadow')
+                g.floor[i][j] = floors[k]
+                g.painted[i][j] = True
+                if k == 'crag' or (k == 'void' and void_solid):
+                    g.solid[i][j] = True
+                if k in ('crag', 'void'):
+                    stats[k] += 1
     background = [f for f in layout['fills'] if not f['src'].startswith('plot')]
     plots = [f for f in layout['fills'] if f['src'].startswith('plot')]
+    thin = []
     # Order as the pages draw it: ground cover and water, then town walls, then the plots on top.
     for f in background:
         paint(planes[f['level']], f, floors, stats)
     for t in layout['thick']:
         p = planes[t['level']]
-        for (ax, ay), (bx, by) in zip(t['pts'], t['pts'][1:]):
+        segs = list(zip(t['pts'], t['pts'][1:]))
+        straight = all(abs(ay - by) < EPS or abs(ax - bx) < EPS for (ax, ay), (bx, by) in segs)
+        if straight and t['t'] < 1.5 and all(off((ay if abs(ay - by) < EPS else ax) - t['t'] / 2) for (ax, ay), (bx, by) in segs):
+            # A 1 m wall drawn centred on a grid line straddles two half squares: it becomes a
+            # thin wall on that grid line instead of a lopsided row of solid squares.
+            stats['thick_as_thin'] += 1
+            stats['log'].append('1 m wall on a grid line made a thin wall (%s)' % t['src'])
+            thin.append(t)
+            continue
+        for (ax, ay), (bx, by) in segs:
             line = ay if abs(ay - by) < EPS else ax if abs(ax - bx) < EPS else None
             if line is None or off(line - t['t'] / 2):
                 stats['thick_offgrid'] += 1
@@ -255,6 +299,10 @@ def build(layout, solid_doors, floors, walls):
             p.solid[i][j] = p.painted[i][j] = True
     for f in plots:
         paint(planes[f['level']], f, floors, stats)
+    for t in thin:
+        for (ax, ay), (bx, by) in zip(t['pts'], t['pts'][1:]):
+            for e in segment_edges({'x1': ax, 'y1': ay, 'x2': bx, 'y2': by, 'src': t['src']}, stats, 'wall'):
+                planes[t['level']].set_wall(e, t['kind'], walls[t['kind']])
     for s in layout['walls']:
         p = planes[s['level']]
         for e in segment_edges(s, stats, 'wall'):
@@ -378,7 +426,7 @@ def write_bmap(path, planes):
     for p in planes:
         floor = [ref(p.floor[x][y]) if p.painted[x][y] else 0xFFFF
                  for y in range(H) for x in range(W)]
-        d = {'name': p.name, 'width': W, 'height': H, 'floor': floor, 'elevation': [0] * (W * H),
+        d = {'name': p.name, 'width': W, 'height': H, 'floor': floor, 'elevation': [p.elev[x][y] for y in range(H) for x in range(W)],
              'walls_v': [ref(p.wv[x][y]) for y in range(H) for x in range(W + 1)],
              'walls_h': [ref(p.wh[x][y]) for y in range(H + 1) for x in range(W)],
              'icons': []}
@@ -396,7 +444,10 @@ COLOURS = {'mapcobble': (150, 140, 125), 'mapearth': (120, 95, 65), 'mapwoodfloo
            'mapstone': (130, 130, 135), 'mapgrass2': (95, 140, 70), 'mapwater': (60, 110, 170),
            'mapgrass': (110, 150, 80), 'mapgrassdark': (60, 95, 50), 'mapdeadgrass2': (150, 140, 90),
            'mapdarkgrey': (55, 55, 55), 'mapstonewall3': (20, 20, 20), 'mapwoodwall': (200, 40, 40),
-           'mapstonewall4': (40, 40, 200)}
+           'mapstonewall4': (40, 40, 200), 'mapgranite': (105, 100, 95), 'mapash': (90, 85, 80),
+           'mapbwdebris': (140, 120, 100), 'mapcave': (70, 75, 85), 'mapstone2': (160, 155, 145),
+           'mapsnow': (235, 238, 245), 'mapfrozen': (180, 210, 230), 'mapmudsnow': (200, 200, 195),
+           'mapcliff': (60, 55, 50), 'mapsky': (175, 195, 220)}
 
 
 def previews(path, out_prefix, nplanes, ps=10):
@@ -404,7 +455,8 @@ def previews(path, out_prefix, nplanes, ps=10):
     placeholder textures standing in for Floorplan Generator's built-in ones."""
     from PIL import Image
     import preview
-    tex = os.path.join(os.path.dirname(out_prefix) or '.', '_placeholder_textures')
+    import shutil, tempfile
+    tex = tempfile.mkdtemp(prefix='illf_placeholder_textures_')
     os.makedirs(os.path.join(tex, 'data'), exist_ok=True)
     for sub in ('terrain', 'icons'):
         os.makedirs(os.path.join(tex, sub), exist_ok=True)
@@ -424,6 +476,7 @@ def previews(path, out_prefix, nplanes, ps=10):
             files.append(png)
     finally:
         illf.read = real
+        shutil.rmtree(tex, ignore_errors=True)
     return files
 
 
@@ -439,6 +492,7 @@ def main():
     ap.add_argument('--solid-doors', action='store_true')
     ap.add_argument('--no-split', action='store_true')
     ap.add_argument('--no-preview', action='store_true')
+    ap.add_argument('--void-solid', action='store_true')
     ap.add_argument('--texture', action='append', default=[], metavar='floor.KIND=NAME')
     a = ap.parse_args()
     floors, walls = dict(FLOORS), dict(WALLS)
@@ -452,11 +506,21 @@ def main():
             sys.exit('%s is not a Floorplan Generator built-in texture' % v)
         table[kind] = v
     os.makedirs(a.out, exist_ok=True)
-    layout = json.loads(subprocess.run(['node', os.path.join(HERE, 'extract_layout.js'), a.src, a.page],
+    result = json.loads(subprocess.run(['node', os.path.join(HERE, 'extract_layout.js'), a.src, a.page],
                                        check=True, capture_output=True, text=True).stdout)
-    planes, stats = build(layout, a.solid_doors, floors, walls)
     tpl = parse_template(a.template) if a.template else DEFAULT_TEMPLATE
-    base = os.path.join(a.out, a.page)
+    failed = 0
+    for layout in result['maps']:
+        failed += export_map(a, result, layout, tpl, floors, walls)
+    if failed:
+        sys.exit(1)
+
+
+def export_map(a, result, layout, tpl, floors, walls):
+    global W, H
+    W, H = layout['width'], layout['height']
+    planes, stats = build(layout, a.solid_doors, floors, walls, a.void_solid)
+    base = os.path.join(a.out, layout['key'])
     written = []
     write_illf(base + '.illf', planes, tpl)
     written.append(base + '.illf')
@@ -472,25 +536,32 @@ def main():
     pngs = [] if a.no_preview else previews(base + '.illf', base + '_preview', len(planes))
 
     edges = sum(len(p.wkind) for p in planes)
-    lines = ['%s: %s' % (a.page, layout['source']),
+    elev = layout.get('elev')
+    levels = sorted({v for p in planes for col in p.elev for v in col})
+    lines = ['%s (%s): %s' % (layout['key'], layout['name'], result['source']),
+             'size: %d x %d squares' % (W, H),
              'template: %s' % (a.template or 'NONE (placeholder header: see README)'),
              'doors: %s' % ('walls kept closed' if a.solid_doors else 'left open as gaps'),
              'levels: ' + ', '.join('%s (%d wall edges, %d solid squares)' % (p.name, len(p.wkind), sum(map(sum, p.solid))) for p in planes),
              'wall segments: %d, snapped to the grid: %d, diagonal (made into steps): %d, too short after snapping: %d'
              % (len(layout['walls']), stats['wall_snapped'], stats['wall_diagonal'], stats['wall_dropped']),
              'door/arch gaps: %d, snapped: %d, too short after snapping: %d' % (len(layout['gaps']), stats['gap_snapped'], stats['gap_dropped']),
-             'floor rectangles snapped: %d; thick wall pieces off the grid or diagonal: %d; wall edges outside the map: %d'
-             % (stats['fill_snapped'], stats['thick_offgrid'], stats['outside']),
+             'floor rectangles snapped: %d; thick wall pieces off the grid or diagonal: %d; 1 m walls on a grid line made thin: %d; wall edges outside the map: %d'
+             % (stats['fill_snapped'], stats['thick_offgrid'], stats['thick_as_thin'], stats['outside']),
+             'elevation: %s' % (('levels %s written to the .bmap only (Floorplan Generator ties height to terrain-table entries, which this writer does not make)' % levels) if elev else 'none'),
              'round trip through research/illf.py: %s' % ('OK, every square and edge matches' if bad == 0 else '%d MISMATCHES' % bad),
              'total wall edges: %d' % edges]
+    if layout.get('ter'):
+        lines.insert(9, 'mountain terrain: %d crag squares (solid rock), %d cloud/void squares (%s)'
+                     % (stats['crag'], stats['void'], 'solid' if a.void_solid else 'sky floor, not solid'))
     lines += ['note: ' + n for n in layout['notes']]
     lines += ['plots: ' + '; '.join('%s %s%s' % (p['n'] if p.get('n') is not None else '·', p['name'], '' if p['plan'] else ' [no blueprint]') for p in layout['plots'])]
     lines += ['', 'details:'] + stats['log']
     open(base + '_report.txt', 'w').write('\n'.join(lines) + '\n')
-    print('\n'.join(lines[:9] + ['note: ' + n for n in layout['notes']]))
+    print('\n'.join(lines[:12] + ['note: ' + n for n in layout['notes']]))
     print('wrote', ', '.join(written + pngs + [base + '_report.txt']))
-    if bad:
-        sys.exit(1)
+    print()
+    return 1 if bad else 0
 
 
 if __name__ == '__main__':

@@ -25,6 +25,10 @@ python tools/district_export/export_district.py SRC_DIR PAGE OUT_DIR [--template
   - for the Great Square build: `render.js`, `plans*.js`, `main.js`;
   - for the other districts: `templates.js`, `common.js`, `PAGE.js` (and `shell.html`).
 - `PAGE` is `gs` for the Great Square, or the data file name for the others (`d2`, `d3`, `d4`, `ras`).
+- Adventure sites with several maps write one set of files per map, named `PAGE_<map>`:
+  - `ca` (Curtea de Argeș): `ca_surface` (100 × 100) and `ca_under` (60 × 36). The data is `ca.js`, with `MAPS`.
+  - `rv` (Râmnicu Vâlcea): `rv_town` and `rv_court`. The data is `rv_elev.js` + `rv.js`, with `SITE.maps`.
+  - `sp` (Solomonar's Peak): `sp_lower` and `sp_upper`. The data is `maps.js` + `sp.js`, with `SPMAPS` and `ADV.P`.
 
 The data is evaluated as the page evaluates it, so after the maps are edited, run the same
 command again. Nothing about the layouts is hard-coded.
@@ -38,6 +42,7 @@ Options:
 | `--texture floor.KIND=NAME` / `wall.KIND=NAME` | Uses another built-in texture. Repeatable. |
 | `--no-split` | Skips the one-plane-per-file copies. |
 | `--no-preview` | Skips the preview pictures. |
+| `--void-solid` | Makes Solomonar's Peak cloud squares solid as well. |
 
 ## How the layout becomes walls
 
@@ -51,6 +56,13 @@ Options:
   - Thinner walls, palisades and fences become thin walls.
   - Diagonal pieces become a staircase of square edges. Each one is listed in the report.
 - **Off the grid.** Any coordinate off the grid is rounded to the nearest square edge (halves round up), and each one is listed in the report.
+- **1 m walls on a grid line.** A 1 m town or court wall drawn centred on a grid line straddles two half squares, so it becomes a thin wall on that line. The report counts these.
+- **Elevation** (Râmnicu Vâlcea, Solomonar's Peak). Each square's level (−3..+3, taken from the map's `elev` rows: character code − 51) goes into the `.bmap` `elevation` layer. Battlemap Generator then draws the cliffs and steps by itself. The `.illf` has no elevation, because Floorplan Generator stores height on terrain-table entries (one per texture and height), which this writer does not make. Paint heights there with +/− if you need them.
+- **Mountain terrain** (Solomonar's Peak `ter` rows). Every square gets a floor from its code: meadow, dwarf pine, scree, rock, snow, ice, hail, water, path and cave.
+  - Crag squares (`x`) are solid rock in the `.bmap`.
+  - Cloud squares (`v`, where the mountain falls away) are `mapsky` floor at their low level, not solid, because a drop is not a wall. Use `--void-solid` to make them solid.
+  - In the `.illf`, crag squares are `mapcliff` floor. Whether Floorplan Generator treats that built-in as a wall block is not known.
+  - Cliffs are elevation steps, not walls; only the huts and cells get walls.
 - **Floors.** These only make the map readable: street, yard, interior, water and so on. Upper floors and cellars are dark grey outside the rooms in `.illf`, and empty in `.bmap`.
 
 Textures are Floorplan Generator built-ins, so the `.illf` needs no terrain table and works in every install.
@@ -64,6 +76,8 @@ Textures are Floorplan Generator built-ins, so the `.illf` needs no terrain tabl
 | | | | floor.water | mapwater |
 | | | | floor.field / garden / forest / slope | mapgrass / mapgrass2 / mapgrassdark / mapdeadgrass2 |
 | | | | floor.outside (upper floors and cellars) | mapdarkgrey |
+| | | | floor.grass / rock / ash / ruin / cave | mapgrass / mapgranite / mapash / mapbwdebris / mapcave |
+| | | | mountain: meadow / pine / scree / snow / ice / hail / path / crag / void | mapgrass2 / mapgrassdark / mapstone2 / mapsnow / mapfrozen / mapmudsnow / mapearth / mapcliff / mapsky |
 
 To use your own textures, open the map in Floorplan Generator and use **R** (replace terrain, see `docs/ifg-reference.md`) to swap a built-in for your texture across the whole map. Each kind has its own built-in, so outer walls, inner walls and yard or town walls can be swapped separately. In Battlemap Generator the textures show as missing until Floorplan Generator's `data` folder is added to the library, or until you replace them there.
 
