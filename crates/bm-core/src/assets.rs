@@ -39,6 +39,23 @@ pub struct TerrainAttrs {
     /// everything in it half as big, so nothing is squashed).
     #[serde(default = "one")]
     pub fence_size: f32,
+    /// Borders with particular other terrains that look different from the usual (where the
+    /// two terrains' own settings decide).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<PairRule>,
+}
+
+/// How a terrain meets one particular other terrain (or each terrain of a saved mix), in place
+/// of what the two terrains' own settings would give.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PairRule {
+    /// The other terrain (its settings key: library folder + "|" + path in it), or "mix:" and
+    /// the name of a saved mix.
+    pub other: String,
+    /// As in `TerrainAttrs`.
+    pub straightness: f32,
+    pub spacing: f32,
+    pub fuzziness: f32,
 }
 
 fn one() -> f32 {
@@ -63,6 +80,7 @@ impl Default for TerrainAttrs {
             px_per_square: 64,
             turn_on_vertical_walls: false,
             fence_size: 1.0,
+            rules: Vec::new(),
         }
     }
 }

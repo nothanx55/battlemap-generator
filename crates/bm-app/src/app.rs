@@ -1835,6 +1835,100 @@ impl BattlemapApp {
             self.settings.overrides.insert(key, self.assets[id as usize].attrs.clone());
             self.settings.save();
         }
+        if !fence {
+            self.rules_ui(ui, id);
+        }
+    }
+
+    /// Borders with particular other terrains (or the terrains of a saved mix) that look their
+    /// own way. With a random mix in use, they are set for every terrain of the mix.
+    fn rules_ui(&mut self, ui: &mut egui::Ui, id: u32) {
+        use bm_core::assets::{AssetKind, PairRule};
+        use crate::picker::{level_ui, spacing_ui, BLEND_NAMES, EDGE_NAMES};
+        let members: Vec<u32> = if self.terrain_mix.len() > 1 { self.terrain_mix.clone() } else { vec![id] };
+        let Attrs::Terrain(base) = self.assets[id as usize].attrs.clone() else { return };
+        let mut rules = base.rules.clone();
+        let names: Vec<String> = rules
+            .iter()
+            .map(|r| match r.other.strip_prefix("mix:") {
+                Some(m) => format!("Mix: {m}"),
+                None => self.asset_by_key(&r.other).map_or_else(|| "(not in the library)".to_string(), |o| self.assets[o as usize].name.clone()),
+            })
+            .collect();
+        // What a rule can be made for: the terrains on this map, and the saved mixes.
+        let mut choices: Vec<(String, String)> = Vec::new();
+        if let Some(doc) = &self.doc {
+            for r in &doc.map.terrain_palette {
+                if let Some(o) = self.index.find(AssetKind::Terrain, r) {
+                    let a = &self.assets[o as usize];
+                    let key = override_key(&self.settings.roots, a);
+                    if !members.contains(&o) && !bm_core::fence::is_strip_path(&a.rel_path) && !choices.iter().any(|c| c.0 == key) {
+                        choices.push((key, a.name.clone()));
+                    }
+                }
+            }
+        }
+        choices.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        for m in self.settings.mixes.keys() {
+            choices.push((format!("mix:{m}"), format!("Mix: {m}")));
+        }
+        choices.retain(|c| !rules.iter().any(|r| r.other == c.0));
+        let mut changed = false;
+        let mut remove = None;
+        egui::CollapsingHeader::new(egui::RichText::new(format!("Rules with other terrains ({})", rules.len())).color(BAR_TEXT))
+            .id_salt("pair_rules")
+            .show_unindented(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(if members.len() > 1 {
+                        "How every terrain of the mix meets these, in place of the usual. Everything else stays as set above."
+                    } else {
+                        "How this terrain meets these, in place of the usual. Everything else stays as set above."
+                    })
+                    .small()
+                    .weak(),
+                );
+                for (k, r) in rules.iter_mut().enumerate() {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("With {}", names[k])).strong());
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(k);
+                        }
+                    });
+                    ui.push_id(("rule", k), |ui| {
+                        changed |= level_ui(ui, "Edges", "How rough the border between the two is", &mut r.straightness, EDGE_NAMES, 78.0);
+                        changed |= spacing_ui(ui, &mut r.spacing, 78.0);
+                        changed |= level_ui(ui, "Blend", "How softly the two fade into each other", &mut r.fuzziness, BLEND_NAMES, 78.0);
+                    });
+                }
+                if !choices.is_empty() {
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("add_rule").selected_text("Add a rule for…").width(200.0).show_ui(ui, |ui| {
+                        for (key, name) in &choices {
+                            if ui.selectable_label(false, name).clicked() {
+                                rules.push(PairRule { other: key.clone(), straightness: base.straightness, spacing: base.spacing, fuzziness: base.fuzziness });
+                                changed = true;
+                            }
+                        }
+                    });
+                } else if rules.is_empty() {
+                    ui.label(egui::RichText::new("Paint other terrains on the map (or save a mix) to make rules for them.").small().weak());
+                }
+            });
+        if let Some(k) = remove {
+            rules.remove(k);
+            changed = true;
+        }
+        if changed {
+            for m in members {
+                if let Some(Attrs::Terrain(t)) = self.assets.get_mut(m as usize).map(|a| &mut a.attrs) {
+                    t.rules = rules.clone();
+                }
+                let key = override_key(&self.settings.roots, &self.assets[m as usize]);
+                self.settings.overrides.insert(key, self.assets[m as usize].attrs.clone());
+            }
+            self.settings.save();
+        }
     }
 
     /// Right column of tool buttons.
@@ -2358,6 +2452,7 @@ impl BattlemapApp {
                 active_terrain: self.active_terrain,
                 active_icon: self.active_icon,
                 active_mix: &self.terrain_mix,
+                mixes: &self.settings.mixes,
             };
             let out = self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
             doc.dirty |= out.changed;
@@ -2614,7 +2709,7 @@ impl BattlemapApp {
             let (w, h) = (plane.width.max(1) as f32, plane.height.max(1) as f32);
             let z = (rect.width() / w).min(rect.height() / h);
             let origin = rect.center() - egui::vec2(w, h) * z * 0.5;
-            let mut env = Env { assets, roots, index, terrain_tex: &mut *terrain_tex, icon_tex: &mut *icon_tex, active_terrain: None, active_icon: None, active_mix: &[] };
+            let mut env = Env { assets, roots, index, terrain_tex: &mut *terrain_tex, icon_tex: &mut *icon_tex, active_terrain: None, active_icon: None, active_mix: &[], mixes: &self.settings.mixes };
             let (frame, range) = layer.draw_floors(painter, rect, &room.map, 0, &mut env, origin, z);
             layer.draw_icons_under_grid(painter, &room.map, 0, &mut env, origin, z, range);
             layer.draw_rest(painter, &frame, &room.map, 0, &mut env, origin, z, range);
@@ -2719,6 +2814,7 @@ impl BattlemapApp {
                 active_terrain: self.active_terrain,
                 active_icon: self.active_icon,
                 active_mix: &self.terrain_mix,
+                mixes: &self.settings.mixes,
             };
             self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
         });

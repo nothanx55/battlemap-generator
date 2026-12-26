@@ -140,6 +140,8 @@ pub struct Env<'a> {
     pub active_icon: Option<u32>,
     /// Terrains painted mixed at random, one per square (empty: just `active_terrain`).
     pub active_mix: &'a [u32],
+    /// Saved mixes (name -> terrain settings keys), for border rules made with a whole mix.
+    pub mixes: &'a std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
@@ -2539,7 +2541,36 @@ impl MapLayer {
             custom: false,
             shift: Vec2::ZERO,
             fence: id.and_then(|id| self.fence_look(id, env, screen_px_per_square, tex.is_some())),
+            rules: self.rules_of(&attrs, env),
         }
+    }
+
+    /// A terrain's border rules, with the other terrains as their places in the map's list.
+    fn rules_of(&self, attrs: &bm_core::assets::TerrainAttrs, env: &Env) -> [(u16, f32, f32, f32); crate::render::MAX_RULES] {
+        let mut out = [crate::render::NO_RULE; crate::render::MAX_RULES];
+        if attrs.rules.is_empty() {
+            return out;
+        }
+        // The settings key of every terrain in the map's list.
+        let keys: Vec<Option<String>> = self
+            .resolved_terrain
+            .iter()
+            .map(|id| id.and_then(|id| env.assets.get(id as usize)).map(|a| settings_key(env.roots, a)))
+            .collect();
+        let mut n = 0;
+        for r in &attrs.rules {
+            let others: Vec<&String> = match r.other.strip_prefix("mix:") {
+                Some(name) => env.mixes.get(name).map(|v| v.iter().collect()).unwrap_or_default(),
+                None => vec![&r.other],
+            };
+            for (t, k) in keys.iter().enumerate() {
+                if n < out.len() && k.as_ref().is_some_and(|k| others.contains(&k)) && !out[..n].iter().any(|o| o.0 == t as u16) {
+                    out[n] = (t as u16, r.straightness, r.spacing, r.fuzziness);
+                    n += 1;
+                }
+            }
+        }
+        out
     }
 
     /// Was this terrain a wall (its squares solid) in maps from before solid squares were marked?
@@ -2915,4 +2946,9 @@ mod repeat_tests {
         assert_eq!(repeat([1000, 1000], 64), (16.0, 16.0));
         assert_eq!(repeat([250, 250], 512), (0.5, 0.5));
     }
+}
+
+/// The key a library file's settings are kept under (its library folder and path in it).
+pub fn settings_key(roots: &[LibraryRoot], a: &Asset) -> String {
+    format!("{}|{}", roots[a.root].path.display(), a.rel_path)
 }

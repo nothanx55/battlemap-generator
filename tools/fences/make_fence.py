@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 
 PX = 140  # pixels per square of these packs
-CLEAN, OUT = sys.argv[1], sys.argv[2]
+CLEAN, OUT = (sys.argv[1], sys.argv[2]) if __name__ == "__main__" else ("", "")
 
 def load(name):
     return np.array(Image.open(os.path.join(CLEAN, name)).convert("RGBA")).astype(np.float64)
@@ -141,20 +141,21 @@ def compose_missing(folder):
         save(out, path(m))
         print("   made", name(m))
 
-# Wicker fence
-wick = os.path.join(OUT, "Wicker fence")
-save(strip_h(load("174021-VTSAS Stick Fence 14 4x1.png"), 120, 2 * PX, 80, 20, 120), os.path.join(wick, "fence_strip_2sq.png"))
-save(strip_v(load("174028-VTSAS Stick Fence 20 1x4.png"), 110, 2 * PX, 80, 20, 120), os.path.join(wick, "fence_strip_v_2sq.png"))
-done = set()
-print("Wicker fence")
-joints([f"1740{n}-VTSAS Stick Fence {k} 2x2.png" for n, k in ((27, 2), (29, 3), (30, 4), (31, 5), (32, 6), (33, 7), (34, 8), (35, 9), (17, 10), (18, 11))], wick, done)
-ends(load("174021-VTSAS Stick Fence 14 4x1.png"), wick, done, False)
-ends(load("174028-VTSAS Stick Fence 20 1x4.png"), wick, done, True)
+if __name__ == "__main__":
+    # Wicker fence
+    wick = os.path.join(OUT, "Wicker fence")
+    save(strip_h(load("174021-VTSAS Stick Fence 14 4x1.png"), 120, 2 * PX, 80, 20, 120), os.path.join(wick, "fence_strip_2sq.png"))
+    save(strip_v(load("174028-VTSAS Stick Fence 20 1x4.png"), 110, 2 * PX, 80, 20, 120), os.path.join(wick, "fence_strip_v_2sq.png"))
+    done = set()
+    print("Wicker fence")
+    joints([f"1740{n}-VTSAS Stick Fence {k} 2x2.png" for n, k in ((27, 2), (29, 3), (30, 4), (31, 5), (32, 6), (33, 7), (34, 8), (35, 9), (17, 10), (18, 11))], wick, done)
+    ends(load("174021-VTSAS Stick Fence 14 4x1.png"), wick, done, False)
+    ends(load("174028-VTSAS Stick Fence 20 1x4.png"), wick, done, True)
 
-# Roofed wooden fence
-roof = os.path.join(OUT, "Roofed wooden fence")
-save(strip_h(load("68348-Wood Wall 5 5x3.png"), 40, 4 * PX, 80, 120, 300), os.path.join(roof, "fence_strip_4sq.png"))
-save(strip_v(load("68349-Wood Wall 6 3x5.png"), 40, 4 * PX, 80, 120, 300), os.path.join(roof, "fence_strip_v_4sq.png"))
-print("Roofed wooden fence")
-joints([f"6834{n}-Wood Wall {k} 3x3.png" for n, k in ((4, 1), (5, 2), (6, 3), (7, 4))], roof, set(), reach=(0.75, 0.95))
-compose_missing(roof)
+    # Roofed wooden fence
+    roof = os.path.join(OUT, "Roofed wooden fence")
+    save(strip_h(load("68348-Wood Wall 5 5x3.png"), 40, 4 * PX, 80, 120, 300), os.path.join(roof, "fence_strip_4sq.png"))
+    save(strip_v(load("68349-Wood Wall 6 3x5.png"), 40, 4 * PX, 80, 120, 300), os.path.join(roof, "fence_strip_v_4sq.png"))
+    print("Roofed wooden fence")
+    joints([f"6834{n}-Wood Wall {k} 3x3.png" for n, k in ((4, 1), (5, 2), (6, 3), (7, 4))], roof, set(), reach=(0.75, 0.95))
+    compose_missing(roof)

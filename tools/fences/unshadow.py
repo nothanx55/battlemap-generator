@@ -1,5 +1,5 @@
 """Removes a baked-in black drop shadow from top-down asset PNGs while keeping the object's own
-edge pixels, then adds an even soft dark glow. Usage: unshadow2.py SRC_DIR OUT_DIR
+edge pixels, then adds an even soft dark glow. Usage: unshadow.py SRC_DIR OUT_DIR
 
 Each pixel is taken as the object (colour C, coverage a) laid over a black shadow of strength s:
     A = a + s (1 - a),   colour = C a / A.
@@ -12,7 +12,9 @@ from scipy import ndimage
 
 def params(name):
     # Glow (sigma in px, strength) at 140 px per square, as on the lit side of the originals.
-    return (2.2, 0.54) if "Stick" in name else (4.5, 0.56)
+    if "Log_Wall" in name:
+        return (3.0, 0.55)
+    return (2.2, 0.54) if ("Stick" in name or "Wood Fence" in name) else (4.5, 0.56)
 
 def clean(path, glow_on=True):
     a = np.array(Image.open(path).convert("RGBA")).astype(np.float64)

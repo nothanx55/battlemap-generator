@@ -49,7 +49,13 @@ pub struct Look {
     pub shift: Vec2,
     /// A fence: walls of this terrain are drawn from the fence's own pictures.
     pub fence: Option<FenceLook>,
+    /// Borders with particular other terrains: (the other's index in the map's list, edges,
+    /// spacing, blend), in place of what the two terrains' settings give. `NO_RULE` for none.
+    pub rules: [(u16, f32, f32, f32); MAX_RULES],
 }
+
+pub const MAX_RULES: usize = 16;
+pub const NO_RULE: (u16, f32, f32, f32) = (u16::MAX, 0.0, 0.0, 0.0);
 
 /// A fence's pictures, ready to draw (see `bm_core::fence`). The strip's texture is the look's.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,6 +127,9 @@ impl Look {
             for j in &f.joints {
                 j.map(|j| j.1.to_bits()).hash(h);
             }
+        }
+        for r in self.rules.iter().filter(|r| r.0 != u16::MAX) {
+            (r.0, r.1.to_bits(), r.2.to_bits(), r.3.to_bits()).hash(h);
         }
     }
 }
@@ -722,13 +731,27 @@ fn over_of<'s>(a: &'s Side, b: &'s Side) -> &'s Side {
     }
 }
 
+/// A rule set for how these two floors meet (edges, spacing, blend), if either has one for the
+/// other.
+fn rule_of(a: &Side, b: &Side) -> Option<(f32, f32, f32)> {
+    let (la, lb) = (a.look?, b.look?);
+    let find = |l: &Look, other: u16| l.rules.iter().find(|r| r.0 == other).map(|r| (r.1, r.2, r.3));
+    find(&la, lb.rank).or_else(|| find(&lb, la.rank))
+}
+
 /// Roughness of a border between two floors: the straighter one decides.
 fn border_amp(a: &Side, b: &Side) -> f32 {
+    if let Some((st, _, _)) = rule_of(a, b) {
+        return amplitude(st.clamp(1.0, 4.0));
+    }
     amplitude(straightness(a).max(straightness(b)))
 }
 
 /// How far apart the bumps of a rough border are: the rougher floor's setting.
 fn border_spacing(a: &Side, b: &Side) -> f32 {
+    if let Some((_, sp, _)) = rule_of(a, b) {
+        return sp.clamp(0.3, 4.0);
+    }
     over_of(a, b).look.map_or(1.0, |l| l.spacing).clamp(0.3, 4.0)
 }
 
@@ -739,6 +762,10 @@ const CRISP_FEATHER: f32 = 0.05;
 /// almost sharp line. Straight floors blend too (their line stays straight, only the fade is soft).
 
 fn border_feather(a: &Side, b: &Side) -> f32 {
+    if let Some((_, _, fz)) = rule_of(a, b) {
+        let f = feather(fz.clamp(1.0, 4.0));
+        return if f < 0.01 { CRISP_FEATHER } else { f };
+    }
     if crisp(a) || crisp(b) {
         // Even a Crisp line is softened over a few pixels, as in Floorplan Generator (about
         // 3 of 64 pixels per square), so it does not look cut out.
@@ -2517,6 +2544,7 @@ mod bench {
                     custom: false,
                     shift: Vec2::ZERO,
                     fence: None,
+                    rules: [NO_RULE; MAX_RULES],
                 })
             })
             .collect();
@@ -2610,6 +2638,7 @@ mod fence_tests {
             wall: false, casts_no_shadow: false, black_border: false, turn: Default::default(), turn_on_vertical_walls: false,
             rank: 0, custom: false, shift: Vec2::ZERO,
             fence: Some(FenceLook { strip: (2.0, 0.6), strip_v: None, joints, solid_half: 0.2, size: 1.0, id: 0, baked_gen: 0, strip_px: (0, 0), px: 140.0, posts: [(0.0, 0.0); 4], posts_v: [(0.0, 0.0); 4] }),
+            rules: [NO_RULE; MAX_RULES],
         }
     }
 
@@ -2678,5 +2707,35 @@ mod fence_wall_tests {
         let strip = ms.iter().find(|m| m.texture_id == TextureId::User(1)).unwrap();
         let min_x = strip.vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
         assert!((min_x - (2.0 + WALL_HALF)).abs() < 1e-3, "{min_x}");
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_sets_how_two_floors_meet_and_only_those_two() {
+        let floor = |t: u16, straightness: f32, fuzziness: f32| Look {
+            straightness,
+            fuzziness,
+            fence: None,
+            rank: t,
+            ..super::fence_tests::fence_look()
+        };
+        // Tiles (straight, crisp) with a rule towards grass: ragged and softest.
+        let mut tiles = floor(0, 4.0, 1.0);
+        tiles.rules[0] = (1, 1.0, 2.0, 4.0);
+        let (grass, mud) = (floor(1, 1.0, 3.0), floor(2, 1.0, 3.0));
+        let side = |t: u16, l: Look| Side { t, rank: t, height: 0, look: Some(l) };
+        let (a, b, c) = (side(0, tiles), side(1, grass), side(2, mud));
+        // With grass: the rule, whichever side asks.
+        assert!((border_amp(&a, &b) - amplitude(1.0)).abs() < 1e-6);
+        assert!((border_amp(&b, &a) - amplitude(1.0)).abs() < 1e-6);
+        assert!((border_feather(&a, &b) - feather(4.0)).abs() < 1e-6);
+        assert!((border_spacing(&a, &b) - 2.0).abs() < 1e-6);
+        // With mud: the usual (straight tiles keep a straight, crisp line).
+        assert!((border_amp(&a, &c) - amplitude(4.0)).abs() < 1e-6);
+        assert!((border_feather(&a, &c) - CRISP_FEATHER).abs() < 1e-6);
     }
 }
