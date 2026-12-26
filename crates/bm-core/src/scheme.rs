@@ -268,7 +268,7 @@ pub fn import_doer(bytes: &[u8]) -> Result<Scheme, String> {
                 above_walls: flags & illf::FLAG_OVER_WALLS != 0,
                 glow: flags & illf::FLAG_NO_SHADOW == 0,
                 layer: 0,
-                chance: chance.min(100) as u8, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
+                chance: chance.min(100) as u8, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 1.0, stretch_y: 1.0,
             });
         }
         if r.u16()? != 0xFFB3 {
@@ -717,7 +717,7 @@ mod tests {
     fn linked_icons_follow_their_condition() {
         let ic = |id: u32, chance: u8, link: Option<IconLink>| IconInstance {
             icon: 0, x: 0.0, y: 0.0, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false,
-            above_walls: false, glow: true, layer: 0, chance, id, link, opacity: 1.0, on_walls: false, under_grid: false,
+            above_walls: false, glow: true, layer: 0, chance, id, link, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 1.0, stretch_y: 1.0,
         };
         let icons = vec![
             ic(1, 50, None),

@@ -145,6 +145,11 @@ pub struct IconInstance {
     /// markings on the ground.
     #[serde(default, skip_serializing_if = "is_false")]
     pub under_grid: bool,
+    /// Stretched (or narrowed) across and along the picture, on top of `scale`: 1 = as drawn.
+    #[serde(default = "full", skip_serializing_if = "is_one")]
+    pub stretch_x: f32,
+    #[serde(default = "full", skip_serializing_if = "is_one")]
+    pub stretch_y: f32,
 }
 
 fn full() -> f32 {
@@ -949,17 +954,43 @@ impl Plane {
 
     /// The topmost icon at a point, if any.
     pub fn icon_at(&self, px: f32, py: f32, size_of: impl Fn(u16) -> (f32, f32)) -> Option<usize> {
+        self.icon_at_where(px, py, size_of, |_, _, _| true)
+    }
+
+    /// The topmost icon at a point for which `solid(icon type, u, v)` holds, where (u, v) is
+    /// the point within its picture (0..1 left to right, top to bottom, as the file is): so
+    /// see-through parts of a picture can be skipped, to reach the icon under them.
+    pub fn icon_at_where(&self, px: f32, py: f32, size_of: impl Fn(u16) -> (f32, f32), solid: impl Fn(u16, f32, f32) -> bool) -> Option<usize> {
         self.draw_order().into_iter().rev().find_map(|i| {
             let ic = &self.icons[i];
-            let (w, h) = size_of(ic.icon);
-            let (w, h) = (w * ic.scale, h * ic.scale);
-            // Rotate the point into the icon's frame.
-            let (s, c) = (-ic.angle).to_radians().sin_cos();
-            let (dx, dy) = (px - ic.x, py - ic.y);
-            let (lx, ly) = (dx * c - dy * s, dx * s + dy * c);
-            (lx.abs() <= w / 2.0 && ly.abs() <= h / 2.0).then_some(i)
+            let (u, v) = icon_uv(ic, size_of(ic.icon), px, py)?;
+            solid(ic.icon, u, v).then_some(i)
         })
     }
+}
+
+/// Where a point lies within an icon's picture (0..1 each way, as the file is), if on it.
+/// `size` is the icon's size in squares at scale 1.
+pub fn icon_uv(ic: &IconInstance, size: (f32, f32), px: f32, py: f32) -> Option<(f32, f32)> {
+    let (w, h) = (size.0 * ic.scale * ic.stretch_x, size.1 * ic.scale * ic.stretch_y);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // Rotate the point into the icon's frame.
+    let (s, c) = (-ic.angle).to_radians().sin_cos();
+    let (dx, dy) = (px - ic.x, py - ic.y);
+    let (lx, ly) = (dx * c - dy * s, dx * s + dy * c);
+    if lx.abs() > w / 2.0 || ly.abs() > h / 2.0 {
+        return None;
+    }
+    let (mut u, mut v) = (lx / w + 0.5, ly / h + 0.5);
+    if ic.mirror_x {
+        u = 1.0 - u;
+    }
+    if ic.mirror_y {
+        v = 1.0 - v;
+    }
+    Some((u, v))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1364,7 +1395,7 @@ mod tests {
         let mut p = Plane::new("p", 10, 10, NONE);
         p.icons.push(IconInstance {
             icon: 0, x: 5.0, y: 5.0, angle: 90.0, scale: 1.0,
-            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 1.0, stretch_y: 1.0,
         });
         // A 4 × 1 icon rotated 90 degrees is 1 wide and 4 tall.
         let size = |_| (4.0, 1.0);
@@ -1416,5 +1447,25 @@ mod tests {
         assert_eq!(p.patch_at(4, 0), None);
         p.set_floor(1, 0, 0);
         assert_eq!(p.patch_at(0, 0), None);
+    }
+
+    #[test]
+    fn a_point_on_a_stretched_mirrored_icon_is_found_in_its_picture() {
+        let mut p = Plane::new("t", 10, 10, 0);
+        p.icons.push(IconInstance {
+            icon: 0, x: 5.0, y: 5.0, angle: 0.0, scale: 1.0, mirror_x: true, mirror_y: false, above_walls: true, glow: true, layer: 0,
+            chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 2.0, stretch_y: 0.5,
+        });
+        let size = |_| (2.0, 2.0);
+        // 4 squares wide, 1 tall: x 3..7, y 4.5..5.5.
+        assert_eq!(p.icon_at(6.5, 5.0, size), Some(0));
+        assert_eq!(p.icon_at(5.0, 5.8, size), None);
+        // Mirrored: the right end of the drawn icon is the left end of its picture.
+        let (u, v) = icon_uv(&p.icons[0], (2.0, 2.0), 6.5, 5.0).unwrap();
+        assert!((u - 0.125).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
+        // Only the picture's left half is drawn: a click on the drawn icon's left end misses it.
+        let solid = |_: u16, u: f32, _: f32| u < 0.5;
+        assert_eq!(p.icon_at_where(6.5, 5.0, size, solid), Some(0));
+        assert_eq!(p.icon_at_where(3.5, 5.0, size, solid), None);
     }
 }

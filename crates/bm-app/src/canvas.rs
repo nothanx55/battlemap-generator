@@ -213,6 +213,18 @@ pub struct Canvas {
     /// Icons put down show only on walls.
     pub ghost_on_walls: bool,
     pub ghost_under_grid: bool,
+    /// Stretch across and along the icon in hand (taken from an icon picked off the map).
+    pub ghost_stretch: (f32, f32),
+    /// Right-clicking picks an icon only where its picture is drawn, not its see-through parts.
+    pub pick_by_pixels: bool,
+    /// What one square measures, for the icon measurements (amount, unit).
+    pub unit: (f32, String),
+    /// Show the measured size of the icon in hand / selected on the map.
+    pub measure: bool,
+    /// Measured size (in squares, across and along the picture) of the icon in hand and of the
+    /// selected icon, as last drawn.
+    measured_ghost: Option<(f32, f32)>,
+    measured_sel: Option<(f32, f32)>,
     /// Walls tool: build walls or put windows in them.
     pub wall_mode: WallMode,
     pub window_align: WindowAlign,
@@ -314,6 +326,12 @@ impl Default for Canvas {
             ghost_opacity: 1.0,
             ghost_on_walls: false,
             ghost_under_grid: false,
+            ghost_stretch: (1.0, 1.0),
+            pick_by_pixels: true,
+            unit: (1.0, "m".to_string()),
+            measure: false,
+            measured_ghost: None,
+            measured_sel: None,
             wall_mode: WallMode::Build,
             window_align: WindowAlign::Middle,
             window_size: 0.5,
@@ -434,6 +452,33 @@ impl Canvas {
     /// Icon size in squares at scale 1, from the image's pixel size (64 px per square).
     fn icon_size(icon_tex: &TextureCache, assets: &[Asset], asset: Option<u32>) -> (f32, f32) {
         icon_size(icon_tex, assets, asset)
+    }
+
+    /// The topmost icon at (x, y): with `pick_by_pixels`, only where its picture is drawn (its
+    /// see-through parts let the icons under them be picked).
+    fn icon_under(&self, plane: &Plane, x: f32, y: f32, icon_tex: &TextureCache, assets: &[Asset]) -> Option<usize> {
+        let resolved = &self.layer.resolved_icons;
+        let asset = |i: u16| resolved.get(i as usize).copied().flatten();
+        let size = |i: u16| Self::icon_size(icon_tex, assets, asset(i));
+        if !self.pick_by_pixels {
+            return plane.icon_at(x, y, size);
+        }
+        plane.icon_at_where(x, y, size, |i, u, v| asset(i).and_then(|a| icon_tex.mask(a)).is_none_or(|m| m.solid(u, v)))
+    }
+
+    /// An icon drawn within `r` squares of (x, y), the nearest one first (by trying points
+    /// around the cursor in widening rings).
+    fn icon_near(&self, plane: &Plane, x: f32, y: f32, r: f32, icon_tex: &TextureCache, assets: &[Asset]) -> Option<usize> {
+        for ring in 1..=3 {
+            let d = r * ring as f32 / 3.0;
+            for k in 0..12 {
+                let a = k as f32 * std::f32::consts::TAU / 12.0;
+                if let Some(i) = self.icon_under(plane, x + d * a.cos(), y + d * a.sin(), icon_tex, assets) {
+                    return Some(i);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -614,7 +659,20 @@ impl Canvas {
                     .on_hover_text("Icons put down show only where they cover a wall (cracks, damage, stains)");
                 ui.checkbox(&mut self.ghost_under_grid, "Under the grid")
                     .on_hover_text("Icons put down lie under the grid lines (and walls), like part of the floor: rugs, stains, markings");
+                if self.ghost_stretch != (1.0, 1.0) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("stretched: width {:.0}% · height {:.0}%", self.ghost_stretch.0 * 100.0, self.ghost_stretch.1 * 100.0)).small());
+                        if ui.small_button("Reset").clicked() {
+                            self.ghost_stretch = (1.0, 1.0);
+                        }
+                    });
+                }
             }
+        }
+        if matches!(self.tool, Tool::Icon | Tool::Select) {
+            self.measure_ui(ui, if self.tool == Tool::Icon { self.measured_ghost } else { self.measured_sel });
+            ui.checkbox(&mut self.pick_by_pixels, "Pick icons by their drawn pixels")
+                .on_hover_text("Clicking picks an icon only where its picture is actually drawn: its see-through parts let you reach the icons under them");
         }
         if matches!(self.tool, Tool::Icon | Tool::Select) {
             ui.checkbox(&mut self.snap, "Snap to half squares (G)");
@@ -858,6 +916,31 @@ impl Canvas {
         (true, global)
     }
 
+    /// Measuring icons: on or off, what one square measures, and the measured size.
+    fn measure_ui(&mut self, ui: &mut egui::Ui, size: Option<(f32, f32)>) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.measure, "Measure").on_hover_text(
+                "Outline the drawn part of the icon in hand (or the selected one) on the map, with its width and height; see-through margins are left out",
+            );
+            if let Some((w, h)) = size.filter(|_| self.measure) {
+                ui.label(egui::RichText::new(format!("{} × {}", length_text(w, &self.unit), length_text(h, &self.unit))).strong());
+            }
+        });
+        if self.measure {
+            ui.horizontal(|ui| {
+                ui.label("1 square =");
+                ui.add(egui::DragValue::new(&mut self.unit.0).range(0.001..=100000.0).speed(0.05).max_decimals(3));
+                ui.add(egui::TextEdit::singleline(&mut self.unit.1).desired_width(36.0));
+                if ui.small_button("1 m").clicked() {
+                    self.unit = (1.0, "m".to_string());
+                }
+                if ui.small_button("5 ft").clicked() {
+                    self.unit = (5.0, "ft".to_string());
+                }
+            });
+        }
+    }
+
     pub fn selection_ui(&mut self, ui: &mut egui::Ui, map: &mut Map, history: &mut History) -> bool {
         let Some(i) = self.selected_icon else {
             self.linking = None;
@@ -886,6 +969,24 @@ impl Canvas {
             let speed = (ic.scale * 0.01) as f64;
             changed |= ui.add(egui::DragValue::new(&mut ic.scale).range(MIN_ICON_SCALE..=MAX_ICON_SCALE).speed(speed).max_decimals(5)).changed();
             ui.end_row();
+            // Stretching: a share of the picture's own width or height (the picture is
+            // distorted, but nothing is lost: back at 100% it is as before).
+            for (label, v, tip) in [("Width", &mut ic.stretch_x, "Stretch or narrow the icon across its picture"), ("Height", &mut ic.stretch_y, "Stretch or shorten the icon along its picture")] {
+                ui.label(label).on_hover_text(tip);
+                let mut pct = *v * 100.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 130.0;
+                    if ui.add(egui::Slider::new(&mut pct, 5.0..=500.0).logarithmic(true).suffix("%").max_decimals(0)).changed() {
+                        *v = (pct / 100.0).max(0.001);
+                        changed = true;
+                    }
+                    if (*v - 1.0).abs() > 1e-4 && ui.small_button("100%").clicked() {
+                        *v = 1.0;
+                        changed = true;
+                    }
+                });
+                ui.end_row();
+            }
         });
         changed |= ui.checkbox(&mut ic.mirror_x, "Mirror left-right").changed();
         changed |= ui.checkbox(&mut ic.mirror_y, "Mirror top-bottom").changed();
@@ -1259,9 +1360,14 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid, stretch_x: self.ghost_stretch.0, stretch_y: self.ghost_stretch.1,
                         };
                         draw_icon(&painter, env, Some(id), &ghost, origin, self.zoom, 0.6);
+                        let (size, bounds) = measured(env, Some(id), &ghost);
+                        self.measured_ghost = Some(size);
+                        if self.measure {
+                            draw_measure(&painter, &ghost, icon_size(env.icon_tex, env.assets, Some(id)), bounds, origin, self.zoom, &self.unit);
+                        }
                     }
                 }
                 Tool::Markers => {
@@ -1632,8 +1738,7 @@ impl Canvas {
                 // The selected icon, or else the icon under the cursor.
                 let target = self.selected_icon.filter(|_| self.tool == Tool::Select).or_else(|| {
                     let h = hover?;
-                    let (resolved, icon_tex, assets) = (&self.layer.resolved_icons, &*env.icon_tex, env.assets);
-                    map.planes[pi].icon_at(h.x, h.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()))
+                    self.icon_under(&map.planes[pi], h.x, h.y, env.icon_tex, env.assets)
                 });
                 if let Some(i) = target.filter(|&i| i < map.planes[pi].icons.len()) {
                     history.record(pi, &map.planes[pi]);
@@ -1819,7 +1924,7 @@ impl Canvas {
                 self.selected_icon = None;
             }
             let (ctrl, shift) = (self.ctrl_held, self.shift_held);
-            let (resolved, icon_tex) = (&self.layer.resolved_icons, &*env.icon_tex);
+            let icon_tex = &*env.icon_tex;
             // Terrain tools pick the terrain even under icons (Shift / Ctrl + right click still
             // reach an icon there); the Icons tool also catches an icon just beside the cursor.
             let terrain_tool = matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Replace);
@@ -1827,9 +1932,12 @@ impl Canvas {
                 None
             } else {
                 let plane = &map.planes[pi];
-                plane.icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten())).or_else(|| {
+                self.icon_under(plane, p.x, p.y, icon_tex, assets).or_else(|| {
                     if self.tool != Tool::Icon {
                         return None;
+                    }
+                    if self.pick_by_pixels {
+                        return self.icon_near(plane, p.x, p.y, 0.15, icon_tex, assets);
                     }
                     plane
                         .icons
@@ -1860,6 +1968,7 @@ impl Canvas {
                 self.ghost_on_walls = ic.on_walls;
                 self.ghost_under_grid = ic.under_grid;
                 self.ghost_layer = ic.layer;
+                self.ghost_stretch = (ic.stretch_x, ic.stretch_y);
                 if ctrl {
                     // Cut: take it off the map, ready to be placed somewhere else.
                     history.record(pi, &map.planes[pi]);
@@ -2012,7 +2121,7 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid, stretch_x: self.ghost_stretch.0, stretch_y: self.ghost_stretch.1,
                 });
                 // The usual size is remembered, not the random one.
                 out.placed = Some((id, base));
@@ -2024,9 +2133,7 @@ impl Canvas {
                     self.linking = None;
                     return;
                 }
-                let (resolved, icon_tex) = (&self.layer.resolved_icons, &*env.icon_tex);
-                let hit = map.planes[pi]
-                    .icon_at(p.x, p.y, |i| Self::icon_size(icon_tex, assets, resolved.get(i as usize).copied().flatten()));
+                let hit = self.icon_under(&map.planes[pi], p.x, p.y, env.icon_tex, assets);
                 // Finishing a link: the clicked icon becomes the condition of the selected one.
                 if let Some((src, when)) = self.linking.take() {
                     if let Some(j) = hit.filter(|&j| j != src && src < map.planes[pi].icons.len()) {
@@ -2265,6 +2372,13 @@ impl Canvas {
             let (w, h) = icon_size(env.icon_tex, env.assets, a);
             let pts = icon_corners(ic, w, h, origin, z, 1.0).to_vec();
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, Color32::from_rgb(90, 200, 255))));
+            let (size, bounds) = measured(env, a, ic);
+            self.measured_sel = Some(size);
+            if self.measure {
+                draw_measure(painter, ic, (w, h), bounds, origin, z, &self.unit);
+            }
+        } else {
+            self.measured_sel = None;
         }
 
         if let Some(ms) = self.markers.as_ref().filter(|_| !self.exporting) {
@@ -2729,7 +2843,7 @@ impl MapLayer {
             return;
         }
         let visible = |ic: &IconInstance| {
-            let r = 4.0 * ic.scale.max(1.0) + 8.0;
+            let r = 4.0 * (ic.scale * ic.stretch_x.max(ic.stretch_y)).max(1.0) + 8.0;
             ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32
         };
         let order = plane.draw_order();
@@ -2811,8 +2925,55 @@ impl MapLayer {
     }
 }
 
+/// The size of the drawn part of an icon (its see-through margins left out), in squares across
+/// and along its picture, and where that part lies in the picture (shares: left, top, right,
+/// bottom). Until the picture is loaded, the whole picture.
+fn measured(env: &Env, asset: Option<u32>, ic: &IconInstance) -> ((f32, f32), [f32; 4]) {
+    let (w, h) = icon_size(env.icon_tex, env.assets, asset);
+    let b = asset.and_then(|a| env.icon_tex.mask(a)).map_or([0.0, 0.0, 1.0, 1.0], |m| m.bounds);
+    ((w * ic.scale * ic.stretch_x * (b[2] - b[0]), h * ic.scale * ic.stretch_y * (b[3] - b[1])), b)
+}
+
+/// A length in the map's units (`unit`: what one square measures, and the unit's name).
+pub fn length_text(squares: f32, unit: &(f32, String)) -> String {
+    let v = squares * unit.0;
+    let digits = if v >= 100.0 { 0 } else if v >= 10.0 { 1 } else { 2 };
+    format!("{v:.digits$} {}", unit.1)
+}
+
+/// Outlines the drawn part of an icon on the map, with its width and height written along it.
+#[allow(clippy::too_many_arguments)]
+fn draw_measure(painter: &egui::Painter, ic: &IconInstance, size: (f32, f32), b: [f32; 4], origin: Pos2, zoom: f32, unit: &(f32, String)) {
+    let (w, h) = (size.0 * ic.scale * ic.stretch_x, size.1 * ic.scale * ic.stretch_y);
+    // The part's edges in the icon's own frame (squares from its middle), mirrored as drawn.
+    let (mut l, mut r) = ((b[0] - 0.5) * w, (b[2] - 0.5) * w);
+    let (mut t, mut bt) = ((b[1] - 0.5) * h, (b[3] - 0.5) * h);
+    if ic.mirror_x {
+        (l, r) = (-r, -l);
+    }
+    if ic.mirror_y {
+        (t, bt) = (-bt, -t);
+    }
+    let (s, c) = ic.angle.to_radians().sin_cos();
+    let at = |lx: f32, ly: f32| origin + (vec2(ic.x, ic.y) + vec2(lx * c - ly * s, lx * s + ly * c)) * zoom;
+    let gold = Color32::from_rgb(255, 200, 60);
+    let pts = vec![at(l, t), at(r, t), at(r, bt), at(l, bt)];
+    painter.add(Shape::closed_line(pts.clone(), Stroke::new(1.5, gold)));
+    let font = egui::FontId::proportional(13.0);
+    let label = |p: Pos2, text: String| {
+        let g = painter.layout_no_wrap(text, font.clone(), Color32::WHITE);
+        let r = Rect::from_center_size(p, g.size()).expand(3.0);
+        painter.rect_filled(r, 3.0, Color32::from_black_alpha(190));
+        painter.galley(r.min + vec2(3.0, 3.0), g, Color32::WHITE);
+    };
+    // Width over the top edge, height beside the left edge (pushed out a little).
+    let push = 14.0 / zoom.max(1e-3);
+    label(at((l + r) / 2.0, t - push), length_text(r - l, unit));
+    label(at(l - push * 2.2, (t + bt) / 2.0), length_text(bt - t, unit));
+}
+
 fn icon_corners(ic: &IconInstance, w: f32, h: f32, origin: Pos2, zoom: f32, grow: f32) -> [Pos2; 4] {
-    let (hw, hh) = (w * ic.scale * grow / 2.0, h * ic.scale * grow / 2.0);
+    let (hw, hh) = (w * ic.scale * ic.stretch_x * grow / 2.0, h * ic.scale * ic.stretch_y * grow / 2.0);
     let (s, c) = ic.angle.to_radians().sin_cos();
     let centre = origin + vec2(ic.x, ic.y) * zoom;
     [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(lx, ly)| centre + vec2(lx * c - ly * s, lx * s + ly * c) * zoom)

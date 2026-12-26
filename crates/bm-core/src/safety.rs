@@ -95,6 +95,12 @@ impl Plane {
                 ic.scale = 1.0;
                 b = true;
             }
+            for v in [&mut ic.stretch_x, &mut ic.stretch_y] {
+                if !(v.is_finite() && *v > 0.0) {
+                    *v = 1.0;
+                    b = true;
+                }
+            }
             if !ic.opacity.is_finite() || !(0.0..=1.0).contains(&ic.opacity) {
                 ic.opacity = if ic.opacity.is_finite() { ic.opacity.clamp(0.0, 1.0) } else { 1.0 };
                 b = true;
@@ -437,7 +443,7 @@ mod tests {
         p.set_window(Edge::V { x: 2, y: 1 }, Some(WallWindow::on(Edge::V { x: 2, y: 1 }, WindowAlign::Middle, 0.5)));
         p.icons.push(IconInstance {
             icon: i, x: 2.5, y: 2.5, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false, above_walls: true, glow: true,
-            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
+            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 1.0, stretch_y: 1.0,
         });
         m
     }

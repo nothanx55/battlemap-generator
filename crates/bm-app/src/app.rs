@@ -66,6 +66,12 @@ pub struct Settings {
     pub mixes: BTreeMap<String, Vec<String>>,
     /// Saved icon presets: each placement puts a random one of them in hand.
     pub icon_presets: BTreeMap<String, IconPreset>,
+    /// Clicking picks icons only where their pictures are drawn.
+    pub pick_by_pixels: bool,
+    /// What one square measures (amount, unit), for measuring icons.
+    pub unit: (f32, String),
+    /// Show icon measurements on the map.
+    pub measure: bool,
 }
 
 /// Icons to pick from at random, and other presets (a master preset): each entry (an icon,
@@ -152,6 +158,9 @@ impl Default for Settings {
             folder_order: BTreeMap::new(),
             scheme_folders: Vec::new(),
             show_grid: true,
+            pick_by_pixels: true,
+            unit: (1.0, "m".to_string()),
+            measure: false,
             grid: Default::default(),
             autosave: true,
             autosave_minutes: 3,
@@ -382,6 +391,9 @@ impl BattlemapApp {
         app.message = settings_problem;
         app.picker.order = app.settings.folder_order.clone();
         app.canvas.show_grid = app.settings.show_grid;
+        app.canvas.pick_by_pixels = app.settings.pick_by_pixels;
+        app.canvas.unit = app.settings.unit.clone();
+        app.canvas.measure = app.settings.measure;
         app.canvas.grid_style = app.settings.grid;
         app.rescan();
         if let Some(p) = open {
@@ -2173,6 +2185,7 @@ impl BattlemapApp {
                 // The size it was last placed at, like Floorplan Generator does.
                 self.canvas.ghost_scale = self.settings.icon_sizes.get(&override_key(&self.settings.roots, a)).copied();
                 self.canvas.ghost_vary = 1.0;
+                self.canvas.ghost_stretch = (1.0, 1.0);
                 self.canvas.selected_icon = None;
             }
         }
@@ -2517,6 +2530,13 @@ impl BattlemapApp {
                 self.settings.show_grid = self.canvas.show_grid;
                 self.settings.save();
             }
+            let icons = (self.canvas.pick_by_pixels, &self.canvas.unit, self.canvas.measure);
+            if icons != (self.settings.pick_by_pixels, &self.settings.unit, self.settings.measure) {
+                self.settings.pick_by_pixels = self.canvas.pick_by_pixels;
+                self.settings.unit = self.canvas.unit.clone();
+                self.settings.measure = self.canvas.measure;
+                self.settings.save();
+            }
             if let Some(id) = out.picked_terrain {
                 self.picked(id);
             }
@@ -2525,9 +2545,12 @@ impl BattlemapApp {
                 self.icon_preset = None;
             }
             if let Some(id) = out.picked_icon {
+                // (Picked off the map: its stretch comes along, like its size.)
+                let stretch = self.canvas.ghost_stretch;
                 self.picked(id);
                 if out.picked_scale.is_some() {
                     self.canvas.ghost_scale = out.picked_scale;
+                    self.canvas.ghost_stretch = stretch;
                 }
             }
             if let Some((id, scale)) = out.placed {

@@ -188,7 +188,7 @@ mod tests {
     fn icon(x: f32, y: f32) -> IconInstance {
         IconInstance {
             icon: 0, x, y, angle: 0.0, scale: 1.0, mirror_x: false, mirror_y: false, above_walls: true, glow: false,
-            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false,
+            layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 1.0, stretch_y: 1.0,
         }
     }
 

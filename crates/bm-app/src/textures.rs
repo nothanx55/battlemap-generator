@@ -23,6 +23,58 @@ pub struct LoadedTexture {
     last_used: u64,
 }
 
+/// Which parts of an icon's picture are actually drawn (not see-through), kept small and kept
+/// even when the picture itself is unloaded: for picking icons by their drawn parts and for
+/// measuring them.
+pub struct AlphaMask {
+    w: u32,
+    h: u32,
+    alpha: Vec<u8>,
+    /// The drawn part's bounds as shares of the picture: left, top, right, bottom.
+    pub bounds: [f32; 4],
+}
+
+/// How solid a pixel must be to count as drawn (faint haze and soft fringes do not).
+const SOLID: u8 = 48;
+
+impl AlphaMask {
+    fn of(img: &image::RgbaImage) -> Self {
+        let (w, h) = img.dimensions();
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for (x, y, p) in img.enumerate_pixels() {
+            if p[3] >= SOLID {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+        let bounds = if x1 > x0 && y1 > y0 {
+            [x0 as f32 / w as f32, y0 as f32 / h as f32, x1 as f32 / w as f32, y1 as f32 / h as f32]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        let k = (w.max(h) as f32 / 256.0).max(1.0);
+        let (sw, sh) = (((w as f32 / k).round() as u32).max(1), ((h as f32 / k).round() as u32).max(1));
+        // Each small pixel keeps the most solid of the pixels it covers, so thin parts (a rope,
+        // a table leg) can still be picked.
+        let mut alpha = vec![0u8; (sw * sh) as usize];
+        for (x, y, p) in img.enumerate_pixels() {
+            let (sx, sy) = (((x as f32 / k) as u32).min(sw - 1), ((y as f32 / k) as u32).min(sh - 1));
+            let a = &mut alpha[(sy * sw + sx) as usize];
+            *a = (*a).max(p[3]);
+        }
+        AlphaMask { w: sw, h: sh, alpha, bounds }
+    }
+
+    /// Is the picture drawn at (u, v) (shares of its width and height)?
+    pub fn solid(&self, u: f32, v: f32) -> bool {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return false;
+        }
+        let x = ((u * self.w as f32) as u32).min(self.w - 1);
+        let y = ((v * self.h as f32) as u32).min(self.h - 1);
+        self.alpha[(y * self.w + x) as usize] >= SOLID
+    }
+}
+
 enum Slot {
     Loading,
     Ready(LoadedTexture),
@@ -43,7 +95,7 @@ struct Job {
 
 /// The image as shown normally, extra copies (ratio to the original, image), original size,
 /// shadow silhouette.
-type Loaded = (image::RgbaImage, Vec<(f32, image::RgbaImage)>, [u32; 2], Option<image::RgbaImage>);
+type Loaded = (image::RgbaImage, Vec<(f32, image::RgbaImage)>, [u32; 2], Option<image::RgbaImage>, Option<AlphaMask>);
 
 struct Done {
     id: u32,
@@ -84,6 +136,7 @@ pub struct TextureCache {
     jobs: Sender<Job>,
     done: Receiver<Done>,
     slots: HashMap<u32, Slot>,
+    masks: HashMap<u32, std::sync::Arc<AlphaMask>>,
     frame: u64,
     used_bytes: usize,
     /// Graphics memory budget for map textures, in bytes.
@@ -145,7 +198,8 @@ impl TextureCache {
                             }
                         }
                         let shadow = job.shadow.then(|| shadow_mask(&img));
-                        (img, extra, original, shadow)
+                        let mask = job.shadow.then(|| AlphaMask::of(&img));
+                        (img, extra, original, shadow, mask)
                     });
                     if dtx.send(Done { id: job.id, result }).is_err() {
                         return;
@@ -153,11 +207,12 @@ impl TextureCache {
                 }
             });
         }
-        Self { jobs: jtx, done: drx, slots: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, levels: false, shadow: false, name }
+        Self { jobs: jtx, done: drx, slots: HashMap::new(), masks: HashMap::new(), frame: 0, used_bytes: 0, budget_bytes, max_side, repeat: false, levels: false, shadow: false, name }
     }
 
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.masks.clear();
         self.used_bytes = 0;
     }
 
@@ -176,7 +231,10 @@ impl TextureCache {
         while uploaded < 64 * 1024 * 1024 {
             let Ok(d) = self.done.try_recv() else { break };
             let slot = match d.result {
-                Some((img, extra, original, shadow)) => {
+                Some((img, extra, original, shadow, mask)) => {
+                    if let Some(m) = mask {
+                        self.masks.insert(d.id, std::sync::Arc::new(m));
+                    }
                     let options = TextureOptions {
                         wrap_mode: if self.repeat { TextureWrapMode::Repeat } else { TextureWrapMode::ClampToEdge },
                         ..OPTIONS
@@ -282,6 +340,11 @@ impl TextureCache {
             Some(Slot::Ready(t)) => Some(t.original),
             _ => None,
         }
+    }
+
+    /// The drawn parts of an icon's picture, once it has been loaded.
+    pub fn mask(&self, id: u32) -> Option<&AlphaMask> {
+        self.masks.get(&id).map(|m| &**m)
     }
 
     pub fn failed(&self, id: u32) -> bool {
