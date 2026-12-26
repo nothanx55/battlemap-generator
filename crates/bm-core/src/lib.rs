@@ -1,6 +1,7 @@
 //! Battlemap Generator core: assets, maps and generation, with no user-interface code.
 
 pub mod assets;
+pub mod fence;
 pub mod library;
 pub mod scheme;
 pub mod map;

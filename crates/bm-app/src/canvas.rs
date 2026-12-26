@@ -1,6 +1,6 @@
 //! The map view: drawing the map and handling the editing tools.
 
-use crate::render::{Detail, Frame, Look, MapRenderer};
+use crate::render::{Detail, FenceLook, Frame, Look, MapRenderer};
 use crate::textures::TextureCache;
 use bm_core::assets::{Asset, AssetKind, Attrs};
 use bm_core::library::{asset_path, asset_ref, AssetIndex, LibraryRoot};
@@ -2286,6 +2286,8 @@ pub struct MapLayer {
     renderer: MapRenderer,
     /// The level as drawn when patches have their own look (see `patched`).
     patch_cache: Option<PatchCache>,
+    /// Fences found so far, by the library number of their strip (None: not a fence).
+    fences: std::cell::RefCell<std::collections::HashMap<u32, Option<std::rc::Rc<bm_core::fence::FenceParts>>>>,
 }
 
 /// A copy of a level in which each patch with its own look has its own terrain number (after
@@ -2323,6 +2325,7 @@ impl Default for MapLayer {
             resolved_key: (usize::MAX, 0, 0),
             renderer: MapRenderer::default(),
             patch_cache: None,
+            fences: Default::default(),
         }
     }
 }
@@ -2331,6 +2334,36 @@ impl MapLayer {
     pub fn invalidate(&mut self) {
         self.renderer.clear();
         self.resolved_key = (usize::MAX, 0, 0);
+        self.fences.borrow_mut().clear();
+    }
+
+    /// The fence whose strip is library picture `id`, with its pictures loaded as far as they
+    /// are (None if it is not a fence, or its strip is not loaded yet).
+    fn fence_look(&self, id: u32, env: &mut Env, screen_px_per_square: f32, strip_loaded: bool) -> Option<FenceLook> {
+        let a = &env.assets[id as usize];
+        let stem = a.rel_path.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("", |s| s.0);
+        if !bm_core::fence::is_strip(stem) {
+            return None;
+        }
+        let parts = self.fences.borrow_mut().entry(id).or_insert_with(|| bm_core::fence::read(&asset_path(env.roots, a)).map(std::rc::Rc::new)).clone()?;
+        if !strip_loaded {
+            return None;
+        }
+        let ratio = screen_px_per_square / parts.px_per_square.max(1.0);
+        let mut load = |path: &std::path::Path| -> Option<eframe::egui::TextureId> {
+            use std::hash::{Hash, Hasher};
+            // Fence pictures are not in the library: numbers of their own, from their path.
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut h);
+            let pid = 0x8000_0000 | (h.finish() as u32 & 0x7fff_ffff);
+            env.terrain_tex.get(pid, || path.to_path_buf()).map(|t| t.for_scale(ratio))
+        };
+        let strip_v = parts.strip_v.as_ref().and_then(|(p, len, th)| load(p).map(|t| (t, *len, *th)));
+        let mut joints = [None; 16];
+        for (m, p, size) in &parts.joints {
+            joints[*m as usize] = load(p).map(|t| (t, *size));
+        }
+        Some(FenceLook { strip: parts.strip, strip_v, joints, solid_half: parts.solid_half })
     }
 
     pub fn resolve(&mut self, map: &Map, env: &Env) {
@@ -2379,6 +2412,7 @@ impl MapLayer {
             rank: t,
             custom: false,
             shift: Vec2::ZERO,
+            fence: id.and_then(|id| self.fence_look(id, env, screen_px_per_square, tex.is_some())),
         }
     }
 

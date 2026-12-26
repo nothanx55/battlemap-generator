@@ -47,6 +47,34 @@ pub struct Look {
     /// shows another part of it, so a level does not look like the same ground carried on.
     /// Set per square while building; zero on the map's base level.
     pub shift: Vec2,
+    /// A fence: walls of this terrain are drawn from the fence's own pictures.
+    pub fence: Option<FenceLook>,
+}
+
+/// A fence's pictures, ready to draw (see `bm_core::fence`). The strip's texture is the look's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FenceLook {
+    /// The strip running left to right: squares along, squares across.
+    pub strip: (f32, f32),
+    /// The strip running top to bottom: texture, squares along, squares across (None: the
+    /// strip turned).
+    pub strip_v: Option<(TextureId, f32, f32)>,
+    /// Joint pieces by their arms (`bm_core::fence::N`...): texture, size in squares.
+    pub joints: [Option<(TextureId, f32)>; 16],
+    /// How far the solid part reaches either side of the line (for the shadow), in squares.
+    pub solid_half: f32,
+}
+
+impl Look {
+    /// Every texture the look draws with, in a fixed order (for swapping in other copies).
+    fn textures(&self) -> Vec<Option<TextureId>> {
+        let mut v = vec![self.tex];
+        if let Some(f) = &self.fence {
+            v.push(f.strip_v.map(|s| s.0));
+            v.extend(f.joints.iter().map(|j| j.map(|j| j.0)));
+        }
+        v
+    }
 }
 
 impl Look {
@@ -60,6 +88,13 @@ impl Look {
         (self.straightness.to_bits(), self.fuzziness.to_bits(), self.spacing.to_bits()).hash(h);
         (self.wall, self.casts_no_shadow, self.black_border).hash(h);
         (self.turn, self.turn_on_vertical_walls, self.rank, self.custom).hash(h);
+        if let Some(f) = &self.fence {
+            (f.strip.0.to_bits(), f.strip.1.to_bits(), f.solid_half.to_bits()).hash(h);
+            f.strip_v.map(|v| (v.1.to_bits(), v.2.to_bits())).hash(h);
+            for j in &f.joints {
+                j.map(|j| j.1.to_bits()).hash(h);
+            }
+        }
     }
 }
 
@@ -100,8 +135,8 @@ struct Block {
     key: u64,
     used: Vec<u16>,
     looks_sig: u64,
-    /// Texture of each used terrain when the block was built.
-    built_tex: Vec<Option<TextureId>>,
+    /// Textures of each used terrain when the block was built (see `Look::textures`).
+    built_tex: Vec<Vec<Option<TextureId>>>,
     /// Textures to draw instead of those the block was built with (zoom picked other copies).
     swap: Vec<(TextureId, TextureId)>,
     last_frame: u64,
@@ -252,14 +287,16 @@ impl MapRenderer {
                     block.key = key;
                     block.built = true;
                     block.looks_sig = looks_sig(&block.used, looks);
-                    block.built_tex = block.used.iter().map(|&t| looks.get(t as usize).copied().flatten().and_then(|l| l.tex)).collect();
+                    block.built_tex = block.used.iter().map(|&t| looks.get(t as usize).copied().flatten().map_or_else(Vec::new, |l| l.textures())).collect();
                 }
                 block.swap.clear();
-                for (&t, &old) in block.used.iter().zip(&block.built_tex) {
-                    let now = looks.get(t as usize).copied().flatten().and_then(|l| l.tex);
-                    if let (Some(old), Some(now)) = (old, now) {
-                        if old != now && !block.swap.iter().any(|s| s.0 == old) {
-                            block.swap.push((old, now));
+                for (&t, olds) in block.used.iter().zip(&block.built_tex) {
+                    let nows = looks.get(t as usize).copied().flatten().map_or_else(Vec::new, |l| l.textures());
+                    for (&old, &now) in olds.iter().zip(&nows) {
+                        if let (Some(old), Some(now)) = (old, now) {
+                            if old != now && !block.swap.iter().any(|s| s.0 == old) {
+                                block.swap.push((old, now));
+                            }
                         }
                     }
                 }
@@ -1392,7 +1429,19 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
         y0.saturating_sub(1),
         (y1 + 2).min(plane.height + 1),
     );
-    let wall_shadow = wall_shadow_image(&near, Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32)));
+    let fence_of = |t: u16| looks.get(t as usize).copied().flatten().and_then(|l| l.fence);
+    let shadow_pieces: Vec<(bool, u16, Rect)> = near
+        .iter()
+        .map(|&(v, t, r)| match fence_of(t) {
+            Some(f) => {
+                let c = r.center();
+                let h = f.solid_half;
+                (v, t, if v { Rect::from_min_max(pos2(c.x - h, r.min.y), pos2(c.x + h, r.max.y)) } else { Rect::from_min_max(pos2(r.min.x, c.y - h), pos2(r.max.x, c.y + h)) })
+            }
+            None => (v, t, r),
+        })
+        .collect();
+    let wall_shadow = wall_shadow_image(&shadow_pieces, Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32)));
     // Vertical pieces first, so horizontal ones cover the corners: always the same order,
     // so nothing flickers.
     pieces.sort_by_key(|p| !p.0);
@@ -1403,7 +1452,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
         WallShape::new(plane, vertical, r, st, wall_segments(detail, st))
     };
     let shade_img = if detail != Detail::Low {
-        let shapes: Vec<WallShape> = near.iter().map(|&(v, t, r)| shape_of(v, t, r)).collect();
+        let shapes: Vec<WallShape> = near.iter().filter(|p| fence_of(p.1).is_none()).map(|&(v, t, r)| shape_of(v, t, r)).collect();
         wall_shade_image(&shapes, shade_area)
     } else {
         None
@@ -1413,6 +1462,9 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
     for &(vertical, t, r) in &pieces {
         mark(&mut used, t);
         let look = looks.get(t as usize).copied().flatten();
+        if look.is_some_and(|l| l.fence.is_some()) {
+            continue;
+        }
         let shape = shape_of(vertical, t, r);
         let c = r.center();
         let edge = if vertical { Edge::V { x: c.x.round() as u32, y: c.y.floor() as u32 } } else { Edge::H { x: c.x.floor() as u32, y: c.y.round() as u32 } };
@@ -1471,6 +1523,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
     let mut walls_v = walls.into_vec();
     walls_v.push(wall_flat);
     walls_v.extend(wall_lift.into_vec());
+    walls_v.extend(fence_meshes(plane, looks, (x0, x1 + last_x, y0, y1 + last_y)));
     let wall_shade = shade_img.map(|img| (img, shade_mesh));
     Block {
         used: used.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i as u16).collect(),
@@ -1698,6 +1751,164 @@ pub fn wall_pieces(plane: &Plane, xa: u32, xb: u32, ya: u32, yb: u32) -> Vec<(bo
         }
     }
     pieces
+}
+
+/// Fences (walls whose terrain is a fence) on the edges and grid points of `x0..x1` x `y0..y1`:
+/// the strip along each wall section, then the joint pieces at corners, T-joints, crossings and
+/// ends. A joint piece fades out along its arms into the strip below it, so both meet without a
+/// seam. Where a joint piece is missing, the strips reach over the joint instead.
+fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u32, u32, u32)) -> Vec<Mesh> {
+    use bm_core::fence::{pick_joint, E, N, S, W};
+    let fence = |e: Edge| -> Option<(u16, Look, FenceLook)> {
+        let t = plane.wall(e);
+        if t == NONE {
+            return None;
+        }
+        let l = looks.get(t as usize).copied().flatten()?;
+        Some((t, l, l.fence?))
+    };
+    // Arms of fence `t` at grid point (x, y).
+    let arms = |x: u32, y: u32, t: u16| -> u8 {
+        let mut m = 0;
+        let is = |e: Edge| plane.wall(e) == t;
+        if y > 0 && is(Edge::V { x, y: y - 1 }) {
+            m |= N;
+        }
+        if is(Edge::H { x, y }) {
+            m |= E;
+        }
+        if is(Edge::V { x, y }) {
+            m |= S;
+        }
+        if x > 0 && is(Edge::H { x: x - 1, y }) {
+            m |= W;
+        }
+        m
+    };
+    let have = |f: &FenceLook| -> Vec<u8> { (0..16u8).filter(|&m| f.joints[m as usize].is_some()).collect() };
+    // Does a joint piece get drawn at (x, y) for fence `t`?
+    let joint_at = |x: u32, y: u32, t: u16, f: &FenceLook| -> Option<(u8, usize, u8)> {
+        let m = arms(x, y, t);
+        if m == 0 || m == (N | S) || m == (E | W) {
+            return None;
+        }
+        let h = have(f);
+        pick_joint(&h, m).map(|(i, k)| (m, h[i] as usize, k))
+    };
+    // Meshes by (order, terrain, piece): vertical strips, then horizontal ones, then joints.
+    let mut meshes: BTreeMap<(u8, u16, u8), Mesh> = BTreeMap::new();
+    let quad = |m: &mut Mesh, corners: [Pos2; 4], uvs: [Pos2; 4]| {
+        let i = m.vertices.len() as u32;
+        for (p, uv) in corners.into_iter().zip(uvs) {
+            m.vertices.push(Vertex { pos: p, uv, color: Color32::WHITE });
+        }
+        m.indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
+    };
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for vertical in [true, false] {
+                let e = if vertical { Edge::V { x, y } } else { Edge::H { x, y } };
+                if (vertical && y >= plane.height) || (!vertical && x >= plane.width) {
+                    continue;
+                }
+                let Some((t, l, f)) = fence(e) else { continue };
+                let Some(tex) = l.tex else { continue };
+                // How far past each end the strip reaches: over a corner or T-joint that has no
+                // piece of its own (so the strips cover it), else up to the grid point.
+                let reach = |px: u32, py: u32, along: u8| -> f32 {
+                    let m = arms(px, py, t);
+                    let crosses = if vertical { m & (E | W) != 0 } else { m & (N | S) != 0 };
+                    if crosses && m & along == 0 && joint_at(px, py, t, &f).is_none() { f.solid_half } else { 0.0 }
+                };
+                if vertical {
+                    let (a, b) = (y as f32 - reach(x, y, N), y as f32 + 1.0 + reach(x, y + 1, S));
+                    let c = x as f32;
+                    let (tex, len, th, turned) = match f.strip_v {
+                        Some((tv, len, th)) => (tv, len, th, false),
+                        None => (tex, f.strip.0, f.strip.1, true),
+                    };
+                    let (l0, l1) = (c - th / 2.0, c + th / 2.0);
+                    let corners = [pos2(l0, a), pos2(l1, a), pos2(l1, b), pos2(l0, b)];
+                    let uvs = if turned {
+                        // The strip turned so its top side faces left (light from the top left).
+                        [pos2(a / len, 0.0), pos2(a / len, 1.0), pos2(b / len, 1.0), pos2(b / len, 0.0)]
+                    } else {
+                        [pos2(0.0, a / len), pos2(1.0, a / len), pos2(1.0, b / len), pos2(0.0, b / len)]
+                    };
+                    quad(meshes.entry((0, t, 0)).or_insert_with(|| Mesh::with_texture(tex)), corners, uvs);
+                } else {
+                    let (a, b) = (x as f32 - reach(x, y, W), x as f32 + 1.0 + reach(x + 1, y, E));
+                    let c = y as f32;
+                    let th = f.strip.1;
+                    let (l0, l1) = (c - th / 2.0, c + th / 2.0);
+                    let len = f.strip.0;
+                    quad(
+                        meshes.entry((1, t, 0)).or_insert_with(|| Mesh::with_texture(tex)),
+                        [pos2(a, l0), pos2(b, l0), pos2(b, l1), pos2(a, l1)],
+                        [pos2(a / len, 0.0), pos2(b / len, 0.0), pos2(b / len, 1.0), pos2(a / len, 1.0)],
+                    );
+                }
+            }
+        }
+    }
+    // Joint pieces, at the grid points.
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let candidates = [
+                (y > 0).then(|| Edge::V { x, y: y - 1 }),
+                Some(Edge::H { x, y }),
+                Some(Edge::V { x, y }),
+                (x > 0).then(|| Edge::H { x: x - 1, y }),
+            ];
+            let mut seen: Vec<u16> = Vec::new();
+            for e in candidates.into_iter().flatten() {
+                let Some((t, _, f)) = fence(e) else { continue };
+                if seen.contains(&t) {
+                    continue;
+                }
+                seen.push(t);
+                let Some((m, piece, k)) = joint_at(x, y, t, &f) else { continue };
+                let Some((tex, size)) = f.joints[piece] else { continue };
+                let mesh = meshes.entry((2, t, piece as u8)).or_insert_with(|| Mesh::with_texture(tex));
+                let half = size / 2.0;
+                let p = pos2(x as f32, y as f32);
+                // Fading along the arms, from half a square out to the piece's edge.
+                const R0: f32 = 0.5;
+                let fade = |d: f32, arm: bool| -> f32 {
+                    if !arm || d <= R0 || half <= R0 + 0.05 {
+                        1.0
+                    } else {
+                        1.0 - smooth((d - R0) / (half - R0))
+                    }
+                };
+                const STEPS: usize = 8;
+                let start = mesh.vertices.len() as u32;
+                for j in 0..=STEPS {
+                    for i in 0..=STEPS {
+                        let (dx, dy) = (-half + size * i as f32 / STEPS as f32, -half + size * j as f32 / STEPS as f32);
+                        let fx = if dx > 0.0 { fade(dx, m & E != 0) } else { fade(-dx, m & W != 0) };
+                        let fy = if dy > 0.0 { fade(dy, m & S != 0) } else { fade(-dy, m & N != 0) };
+                        let a = fx.min(fy);
+                        // The picture turned k quarters clockwise: undo the turn to find its pixel.
+                        let (mut ix, mut iy) = (dx, dy);
+                        for _ in 0..k {
+                            (ix, iy) = (iy, -ix);
+                        }
+                        let c = (a * 255.0).round() as u8;
+                        mesh.vertices.push(Vertex { pos: p + vec2(dx, dy), uv: pos2(ix / size + 0.5, iy / size + 0.5), color: Color32::from_rgba_premultiplied(c, c, c, c) });
+                    }
+                }
+                let n = STEPS as u32 + 1;
+                for j in 0..n - 1 {
+                    for i in 0..n - 1 {
+                        let a = start + j * n + i;
+                        mesh.indices.extend_from_slice(&[a, a + 1, a + n + 1, a, a + n + 1, a + n]);
+                    }
+                }
+            }
+        }
+    }
+    meshes.into_values().filter(|m| !m.indices.is_empty()).collect()
 }
 
 /// Walls are drawn a little darker than their picture, so the light middle and the shaded
@@ -2126,6 +2337,7 @@ mod bench {
                     rank: t as u16,
                     custom: false,
                     shift: Vec2::ZERO,
+                    fence: None,
                 })
             })
             .collect();
@@ -2203,5 +2415,53 @@ mod wall_joint_tests {
         // Taking the wall away clears its setting.
         p.set_wall(Edge::H { x: 2, y: 1 }, NONE);
         assert!(!p.gives_way(Edge::H { x: 2, y: 1 }));
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    fn fence_look() -> Look {
+        let tex = TextureId::User(1);
+        let mut joints = [None; 16];
+        joints[(bm_core::fence::E | bm_core::fence::S) as usize] = Some((TextureId::User(2), 2.0));
+        Look {
+            tex: Some(tex), repeat: (1.0, 1.0), placeholder: Color32::WHITE, straightness: 4.0, fuzziness: 1.0, spacing: 1.0,
+            wall: false, casts_no_shadow: false, black_border: false, turn: Default::default(), turn_on_vertical_walls: false,
+            rank: 0, custom: false, shift: Vec2::ZERO,
+            fence: Some(FenceLook { strip: (2.0, 0.6), strip_v: None, joints, solid_half: 0.2 }),
+        }
+    }
+
+    #[test]
+    fn fence_strips_and_turned_corner_pieces() {
+        // An L of fence: two sections along the top, two down the left, meeting at (1, 1).
+        let mut p = Plane::new("t", 4, 4, NONE);
+        for x in 1..3 {
+            p.set_wall(Edge::H { x, y: 1 }, 0);
+        }
+        for y in 1..3 {
+            p.set_wall(Edge::V { x: 1, y }, 0);
+        }
+        let looks = vec![Some(fence_look())];
+        let meshes = fence_meshes(&p, &looks, (0, 5, 0, 5));
+        // Vertical strips, horizontal strips, the corner piece.
+        assert_eq!(meshes.len(), 3);
+        assert_eq!(meshes[0].indices.len(), 2 * 6);
+        assert_eq!(meshes[1].indices.len(), 2 * 6);
+        assert_eq!(meshes[2].texture_id, TextureId::User(2));
+        // The corner piece (arms E and S) sits centred on (1, 1), 2 squares wide, unturned:
+        // its top-left corner shows the picture's top-left corner, fully opaque.
+        let v = &meshes[2].vertices[0];
+        assert_eq!(v.pos, pos2(0.0, 0.0));
+        assert_eq!(v.uv, pos2(0.0, 0.0));
+        assert_eq!(v.color.a(), 255);
+        // The far end of its E arm fades out into the strip.
+        let last_in_first_row = &meshes[2].vertices[8];
+        assert_eq!(last_in_first_row.pos, pos2(2.0, 0.0));
+        assert_eq!(last_in_first_row.color.a(), 0);
+        // The ends at (3, 1) and (1, 3) have no piece of their own (only a corner is given, and an
+        // end is not a turned corner): no more meshes.
     }
 }

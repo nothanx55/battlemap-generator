@@ -88,6 +88,11 @@ fn asset_from_path(ri: usize, root: &LibraryRoot, path: &Path) -> Option<Asset> 
         },
     };
     let stem = path.file_stem()?.to_string_lossy();
+    // A fence's pictures: only its strip is listed, under the fence folder's name.
+    let fence_name = (kind == AssetKind::Terrain && crate::fence::is_strip(&stem)).then(|| dirs.last().cloned()).flatten();
+    if kind == AssetKind::Terrain && crate::fence::is_part(&stem) {
+        return None;
+    }
     let (display, codes) = split_legacy_codes(&stem);
     let attrs = match kind {
         AssetKind::Terrain => Attrs::Terrain(terrain_attrs_from_codes(codes)),
@@ -98,8 +103,9 @@ fn asset_from_path(ri: usize, root: &LibraryRoot, path: &Path) -> Option<Asset> 
         kind,
         root: ri,
         rel_path: parts.join("/"),
-        name: clean_display_name(display),
-        category: dirs.get(cat_start..).unwrap_or(&[]).join("/"),
+        name: fence_name.clone().unwrap_or_else(|| clean_display_name(display)),
+        // A fence's own folder is the fence itself: list it in the folder around it.
+        category: dirs.get(cat_start..dirs.len() - fence_name.is_some() as usize).unwrap_or(&[]).join("/"),
         file_size: meta.len(),
         modified: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()),
         attrs,
@@ -145,6 +151,27 @@ mod tests {
         assert_eq!(t.category, "(A) Floors");
         assert_eq!(t.name, "Stone");
         assert!(matches!(&t.attrs, Attrs::Terrain(a) if a.wall && a.straightness == 4.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fence_is_listed_once_under_its_folder_name() {
+        let dir = std::env::temp_dir().join(format!("bm-scan-fence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("terrain/Fences/Wicker fence")).unwrap();
+        for f in ["fence_strip_2sq.png", "fence_strip_v_2sq.png", "fence_ES.png", "fence_NESW.png"] {
+            std::fs::write(dir.join("terrain/Fences/Wicker fence").join(f), b"x").unwrap();
+        }
+        let rx = scan(vec![LibraryRoot { path: dir.clone(), kind: RootKind::Auto }]);
+        let mut found = Vec::new();
+        for ev in rx {
+            if let ScanEvent::Found(v) = ev {
+                found.extend(v);
+            }
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Wicker fence");
+        assert_eq!(found[0].rel_path, "terrain/Fences/Wicker fence/fence_strip_2sq.png");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
