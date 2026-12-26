@@ -278,7 +278,7 @@ pub struct Canvas {
     stroke: Option<StrokeState>,
     pending_rotate: f32,
     pending_scale: f32,
-    layer: MapLayer,
+    pub layer: MapLayer,
     /// Loaded reference maps and pictures, by path.
     pub refs: std::collections::HashMap<String, crate::reference::RefView>,
     /// Reference (index in the map's list) that Alt+drag moves.
@@ -673,6 +673,8 @@ impl Canvas {
             self.measure_ui(ui, if self.tool == Tool::Icon { self.measured_ghost } else { self.measured_sel });
             ui.checkbox(&mut self.pick_by_pixels, "Pick icons by their drawn pixels")
                 .on_hover_text("Clicking picks an icon only where its picture is actually drawn: its see-through parts let you reach the icons under them");
+            ui.checkbox(&mut self.layer.clip_icons, "Cut icons off at the map edge")
+                .on_hover_text("Parts of icons that reach past the edge of the map are not drawn, nor in exported pictures");
         }
         if matches!(self.tool, Tool::Icon | Tool::Select) {
             ui.checkbox(&mut self.snap, "Snap to half squares (G)");
@@ -2466,6 +2468,8 @@ pub struct MapLayer {
     patch_cache: Option<PatchCache>,
     /// Fences found so far, by the library number of their strip (None: not a fence).
     fences: std::cell::RefCell<std::collections::HashMap<u32, Option<std::rc::Rc<bm_core::fence::FenceParts>>>>,
+    /// Icons are cut off at the map's edge: what reaches past it is not drawn (or exported).
+    pub clip_icons: bool,
 }
 
 /// A copy of a level in which each patch with its own look has its own terrain number (after
@@ -2504,6 +2508,7 @@ impl Default for MapLayer {
             renderer: MapRenderer::default(),
             patch_cache: None,
             fences: Default::default(),
+            clip_icons: true,
         }
     }
 }
@@ -2845,6 +2850,15 @@ impl MapLayer {
         if !plane.icons.iter().any(which) {
             return;
         }
+        // Cut off at the map's edge, if asked (the shadows too).
+        let clipped;
+        let painter = if self.clip_icons {
+            let edge = Rect::from_min_max(origin, origin + vec2(plane.width as f32, plane.height as f32) * z);
+            clipped = painter.with_clip_rect(painter.clip_rect().intersect(edge));
+            &clipped
+        } else {
+            painter
+        };
         let visible = |ic: &IconInstance| {
             let r = 4.0 * (ic.scale * ic.stretch_x.max(ic.stretch_y)).max(1.0) + 8.0;
             ic.x + r >= x0 as f32 && ic.x - r <= x1 as f32 && ic.y + r >= y0 as f32 && ic.y - r <= y1 as f32

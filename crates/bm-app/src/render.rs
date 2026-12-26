@@ -563,105 +563,67 @@ fn lift_of(e: i32) -> [f32; 4] {
     [k, k, k, 0.0]
 }
 
-/// Height tint of one square: constant inside it, with the same rough outline as its floor, so
-/// a height change is a hard edge (as in Floorplan Generator). Across a sloped side the height
-/// runs smoothly from the middle of this square to the middle of the neighbour instead.
-fn height_tint(plane: &Plane, warp: &Warp, segs: usize, x: u32, y: u32, m: &mut Mesh, tint_of: fn(i32) -> [f32; 4], uv: &dyn Fn(Pos2) -> Pos2) {
-    let e = |dx: i32, dy: i32| -> i32 {
+/// The height inside square (x, y) at (fx, fy) (0..1 across it): its level, running evenly
+/// towards the middle of a neighbour across each sloped side (so it is a plane: even all over).
+fn square_height(plane: &Plane, x: u32, y: u32, fx: f32, fy: f32) -> f32 {
+    let e = |dx: i32, dy: i32| -> f32 {
         let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-        if plane.contains(nx, ny) { plane.elevation_at(nx as u32, ny as u32) as i32 } else { plane.elevation_at(x, y) as i32 }
+        (if plane.contains(nx, ny) { plane.elevation_at(nx as u32, ny as u32) } else { plane.elevation_at(x, y) }) as f32
     };
-    // Sloped sides (left, right, top, bottom).
-    let slope = [
-        plane.slope(Edge::V { x, y }),
-        plane.slope(Edge::V { x: x + 1, y }),
-        plane.slope(Edge::H { x, y }),
-        plane.slope(Edge::H { x, y: y + 1 }),
-    ];
-    let color = |t: [f32; 4]| Color32::from_rgba_premultiplied(t[0] as u8, t[1] as u8, t[2] as u8, t[3] as u8);
     let e0 = e(0, 0);
-    if !slope.iter().any(|&s| s) {
-        if e0 == 0 {
-            return;
-        }
-        let c = color(tint_of(e0));
-        let start = m.vertices.len() as u32;
-        if warp.plain(x, y) {
-            for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
-                let pos = pos2(x as f32 + fx, y as f32 + fy);
-                m.vertices.push(Vertex { pos, uv: uv(pos), color: c });
-            }
-            m.indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
-        } else {
-            let ring: Vec<Pos2> = square_outline(x, y, segs).iter().map(|p| warp.at(*p)).collect();
-            for q in &ring {
-                m.vertices.push(Vertex { pos: *q, uv: uv(*q), color: c });
-            }
-            triangulate(&ring, start, &mut m.indices);
-        }
-        return;
-    }
-    // The tint of a height between whole levels: in between the tints of the levels around it.
-    let tint_at = |h: f32| -> [f32; 4] {
-        let (lo, hi) = (h.floor(), h.ceil());
-        let (a, b) = (tint_of(lo as i32), tint_of(hi as i32));
-        let k = h - lo;
-        [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * k)
-    };
-    // Height inside this square at (fx, fy), with its sloped sides.
-    let e0 = e0 as f32;
-    let height = |fx: f32, fy: f32| -> f32 {
-        let mut h = e0;
-        for (k, (dx, dy, d)) in [(-1, 0, fx), (1, 0, 1.0 - fx), (0, -1, fy), (0, 1, 1.0 - fy)].into_iter().enumerate() {
-            if slope[k] {
-                h += (e(dx, dy) as f32 - e0) / 2.0 * (1.0 - d).max(0.0);
-            }
-        }
-        h
-    };
-    // A grid with as many points along each side as the floor's outline has, so its edge
-    // follows the outline exactly. Inside, points move with a blend of how the four sides move
-    // (so the grid never folds over itself, which would lighten the folds twice).
-    let segs = if warp.plain(x, y) { 4 } else { segs.max(4) };
-    let n = segs + 1;
-    let f = |k: usize| k as f32 / segs as f32;
-    let corner = pos2(x as f32, y as f32);
-    let moved = |fx: f32, fy: f32| {
-        let p = corner + vec2(fx, fy);
-        warp.at(p) - p
-    };
-    let top: Vec<Vec2> = (0..n).map(|i| moved(f(i), 0.0)).collect();
-    let bottom: Vec<Vec2> = (0..n).map(|i| moved(f(i), 1.0)).collect();
-    let left: Vec<Vec2> = (0..n).map(|j| moved(0.0, f(j))).collect();
-    let right: Vec<Vec2> = (0..n).map(|j| moved(1.0, f(j))).collect();
-    let start = m.vertices.len() as u32;
-    for j in 0..n {
-        for i in 0..n {
-            let (u, v) = (f(i), f(j));
-            let d = if j == 0 {
-                top[i]
-            } else if j == n - 1 {
-                bottom[i]
-            } else if i == 0 {
-                left[j]
-            } else if i == n - 1 {
-                right[j]
-            } else {
-                top[i] * (1.0 - v) + bottom[i] * v + left[j] * (1.0 - u) + right[j] * u
-                    - (top[0] * (1.0 - u) * (1.0 - v) + top[n - 1] * u * (1.0 - v) + bottom[0] * (1.0 - u) * v + bottom[n - 1] * u * v)
-            };
-            let pos = corner + vec2(u, v) + d;
-            m.vertices.push(Vertex { pos, uv: uv(pos), color: color(tint_at(height(u, v))) });
+    let mut h = e0;
+    let sides = [(Edge::V { x, y }, -1, 0, fx), (Edge::V { x: x + 1, y }, 1, 0, 1.0 - fx), (Edge::H { x, y }, 0, -1, fy), (Edge::H { x, y: y + 1 }, 0, 1, 1.0 - fy)];
+    for (edge, dx, dy, d) in sides {
+        if plane.slope(edge) {
+            h += (e(dx, dy) - e0) / 2.0 * (1.0 - d.clamp(0.0, 1.0));
         }
     }
-    let n = n as u32;
-    for j in 0..n - 1 {
-        for i in 0..n - 1 {
-            let a = start + j * n + i;
-            m.indices.extend_from_slice(&[a, a + 1, a + n + 1, a, a + n + 1, a + n]);
+    h
+}
+
+/// The height of the ground at a point (in the square it lies in, before borders tear).
+fn height_at(plane: &Plane, p: Pos2) -> f32 {
+    let x = (p.x.floor().max(0.0) as u32).min(plane.width.saturating_sub(1));
+    let y = (p.y.floor().max(0.0) as u32).min(plane.height.saturating_sub(1));
+    square_height(plane, x, y, p.x - x as f32, p.y - y as f32)
+}
+
+/// The colour that lightens (higher ground) or darkens (lower ground) a floor drawn with
+/// vertex colour alpha `a` (0..255), at height `h`. Drawn with the floor's own picture:
+/// lightening adds the picture again (keeping its colours rich), darkening is a black overlay.
+fn height_color(h: f32, a: u8) -> Color32 {
+    let w = a as f32 / 255.0 * HEIGHT_STEP * 255.0;
+    if h >= 0.0 {
+        let k = (h * w).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_premultiplied(k, k, k, 0)
+    } else {
+        Color32::from_rgba_premultiplied(0, 0, 0, (-h * w).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+/// Gives the triangles added to `m` from index `from` on their height's light or shade: each
+/// triangle is followed at once by a copy in `height_color`. Drawn in that order, a floor
+/// triangle drawn later over an earlier one (where torn outlines fold over each other) covers
+/// the earlier one's light too, so no place is ever lit twice.
+fn light_after(m: &mut Mesh, from: usize, height: &dyn Fn(Pos2) -> f32) {
+    let tail = m.indices.split_off(from);
+    let mut copies: HashMap<u32, u32> = HashMap::new();
+    for t in tail.chunks(3) {
+        m.indices.extend_from_slice(t);
+        if t.iter().all(|&i| height(m.vertices[i as usize].pos).abs() < 1e-4) {
+            continue;
+        }
+        for &i in t {
+            let j = *copies.entry(i).or_insert_with(|| {
+                let v = m.vertices[i as usize];
+                m.vertices.push(Vertex { color: height_color(height(v.pos), v.color.a()), ..v });
+                m.vertices.len() as u32 - 1
+            });
+            m.indices.push(j);
         }
     }
 }
+
 
 /// Darkness (0..1) of the shade at distance `d` (in squares) from a height change of `diff`
 /// levels, on its lower side. Light comes from the top left (as in Floorplan Generator): where
@@ -1354,7 +1316,6 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
     let mut ext = Layers::default();
     let mut over = Layers::default();
     let mut shade = Mesh::default();
-    let mut lift = Layers::default();
     let warp = Warp::new(plane, looks, ground, (x0, x1, y0, y1), detail);
     let segs = detail.segments();
 
@@ -1386,15 +1347,17 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
                 }
             };
             match s.look {
-                Some(l @ Look { tex: Some(tex), .. }) => fan(base.mesh(s.key(), tex), &|p| world_uv(&l, p), Color32::WHITE),
+                Some(l @ Look { tex: Some(tex), .. }) => {
+                    // The floor, each of its triangles followed by its height's light or shade
+                    // (the height taken in this square, even where its outline reaches past it).
+                    let m = base.mesh(s.key(), tex);
+                    let from = m.indices.len();
+                    fan(m, &|p| world_uv(&l, p), Color32::WHITE);
+                    let (fx0, fy0) = (x as f32, y as f32);
+                    light_after(m, from, &|q| square_height(plane, x, y, (q.x - fx0).clamp(0.0, 1.0), (q.y - fy0).clamp(0.0, 1.0)));
+                }
                 Some(l) => fan(&mut flat, &flat_uv, l.placeholder),
                 None => fan(&mut flat, &flat_uv, Color32::from_rgb(110, 40, 60)),
-            }
-            height_tint(plane, &warp, segs, x, y, &mut shade, tint_of, &|_| WHITE_UV);
-            if let Some(l @ Look { tex: Some(tex), .. }) = s.look {
-                if plane.elevation_at(x, y) > 0 || detail != Detail::Low {
-                    height_tint(plane, &warp, segs, x, y, lift.mesh(s.key(), tex), lift_of, &|p| world_uv(&l, p));
-                }
             }
         }
     }
@@ -1679,6 +1642,11 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
     // per texture and direction; corners of different wall textures are rare, so one mesh each.
     let mut base_v = base.into_vec();
     base_v.push(flat);
+    // Blends get the light or shade of the ground they lie on as well (they lie only across
+    // borders on one level or over slopes, where the height runs on smoothly).
+    for m in ext.by_terrain.values_mut().chain(over.by_terrain.values_mut()) {
+        light_after(m, 0, &|q| height_at(plane, q));
+    }
     let ext_v = ext.into_vec();
     let mut walls_v = walls.into_vec();
     walls_v.push(wall_flat);
@@ -1689,7 +1657,7 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
         used: used.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i as u16).collect(),
         base: base_v,
         ext: ext_v,
-        over: { let mut v = over.into_vec(); v.extend(lift.into_vec()); v },
+        over: over.into_vec(),
         shade,
         wall_shadow,
         walls: walls_v,
@@ -2854,5 +2822,77 @@ mod tear_tests {
             prev = q;
         }
         assert!(moved > 0.02, "the edge should still tear");
+    }
+}
+
+#[cfg(test)]
+mod slope_light_tests {
+    use super::*;
+
+    #[test]
+    fn no_place_is_lit_twice_where_torn_outlines_fold() {
+        // Heights 3 above 2 with slopes between them, ragged floors (as in a map that showed
+        // bright streaks across slopes, where torn outlines fold over each other at corners).
+        let mut p = Plane::new("t", 8, 8, 0);
+        for y in 0..8 {
+            for x in 0..8 {
+                let h = if x < 2 && y < 5 { 3 } else if x < 4 { 2 } else { 1 };
+                p.elevation[(y * 8 + x) as usize] = h;
+            }
+        }
+        for y in 1..7 {
+            p.set_slope(Edge::V { x: 2, y }, true);
+            p.set_slope(Edge::V { x: 4, y }, true);
+        }
+        p.set_slope(Edge::H { x: 1, y: 5 }, true);
+        p.set_slope(Edge::H { x: 0, y: 5 }, true);
+        let floor = |t: u16| Some(Look { straightness: 1.0, fuzziness: 4.0, fence: None, rank: t, ..super::fence_tests::fence_look() });
+        // Two floors in a checker pattern, so there are blends as well.
+        for y in 0..8 {
+            for x in 0..8 {
+                p.set_floor(x, y, ((x / 2 + y / 3) % 2) as u16);
+            }
+        }
+        let looks = vec![floor(0), floor(1)];
+        let ground = Ground::of(&p);
+        let most = 3.0 * HEIGHT_STEP * 255.0 + 1.5;
+        for detail in [Detail::Medium, Detail::High] {
+            let b = build_block(&p, &looks, &ground, 0, 0, detail);
+            let meshes: Vec<&Mesh> = b.base.iter().chain(&b.ext).chain(&b.over).collect();
+            // Replay the drawing at many points: a picture triangle covers what was there by
+            // its opacity, a light triangle adds its light.
+            let n = 160;
+            for j in 0..n {
+                for i in 0..n {
+                    let q = pos2(1.5 + 5.0 * (i as f32 + 0.37) / n as f32, 1.5 + 5.0 * (j as f32 + 0.61) / n as f32);
+                    let mut lit = 0.0f32;
+                    for m in &meshes {
+                        for t in m.indices.chunks(3) {
+                            let v = [0, 1, 2].map(|k| m.vertices[t[k] as usize]);
+                            let (a, b2, c) = (v[0].pos, v[1].pos, v[2].pos);
+                            let area = (b2 - a).x * (c - a).y - (b2 - a).y * (c - a).x;
+                            if area.abs() < 1e-12 {
+                                continue;
+                            }
+                            let w1 = ((q - a).x * (c - a).y - (q - a).y * (c - a).x) / area;
+                            let w2 = ((b2 - a).x * (q - a).y - (b2 - a).y * (q - a).x) / area;
+                            let w0 = 1.0 - w1 - w2;
+                            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                                continue;
+                            }
+                            let at = |f: fn(&Color32) -> u8| w0 * f(&v[0].color) as f32 + w1 * f(&v[1].color) as f32 + w2 * f(&v[2].color) as f32;
+                            let alpha = at(|c| c.a());
+                            let red = at(|c| c.r());
+                            if alpha > 0.5 {
+                                lit *= 1.0 - alpha / 255.0;
+                            } else {
+                                lit += red;
+                            }
+                        }
+                    }
+                    assert!(lit <= most, "{detail:?}: lit {lit} (at most {most}) at {q:?}");
+                }
+            }
+        }
     }
 }

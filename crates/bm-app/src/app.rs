@@ -68,6 +68,8 @@ pub struct Settings {
     pub icon_presets: BTreeMap<String, IconPreset>,
     /// Clicking picks icons only where their pictures are drawn.
     pub pick_by_pixels: bool,
+    /// Parts of icons past the map's edge are not drawn.
+    pub clip_icons: bool,
     /// What one square measures (amount, unit), for measuring icons.
     pub unit: (f32, String),
     /// Show icon measurements on the map.
@@ -159,6 +161,7 @@ impl Default for Settings {
             scheme_folders: Vec::new(),
             show_grid: true,
             pick_by_pixels: true,
+            clip_icons: true,
             unit: (1.0, "m".to_string()),
             measure: false,
             grid: Default::default(),
@@ -395,6 +398,7 @@ impl BattlemapApp {
         app.picker.order = app.settings.folder_order.clone();
         app.canvas.show_grid = app.settings.show_grid;
         app.canvas.pick_by_pixels = app.settings.pick_by_pixels;
+        app.canvas.layer.clip_icons = app.settings.clip_icons;
         app.canvas.unit = app.settings.unit.clone();
         app.canvas.measure = app.settings.measure;
         app.canvas.grid_style = app.settings.grid;
@@ -2669,9 +2673,10 @@ impl BattlemapApp {
                 self.settings.show_grid = self.canvas.show_grid;
                 self.settings.save();
             }
-            let icons = (self.canvas.pick_by_pixels, &self.canvas.unit, self.canvas.measure);
-            if icons != (self.settings.pick_by_pixels, &self.settings.unit, self.settings.measure) {
+            let icons = (self.canvas.pick_by_pixels, &self.canvas.unit, self.canvas.measure, self.canvas.layer.clip_icons);
+            if icons != (self.settings.pick_by_pixels, &self.settings.unit, self.settings.measure, self.settings.clip_icons) {
                 self.settings.pick_by_pixels = self.canvas.pick_by_pixels;
+                self.settings.clip_icons = self.canvas.layer.clip_icons;
                 self.settings.unit = self.canvas.unit.clone();
                 self.settings.measure = self.canvas.measure;
                 self.settings.save();
