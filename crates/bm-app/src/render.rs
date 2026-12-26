@@ -619,17 +619,39 @@ fn height_tint(plane: &Plane, warp: &Warp, segs: usize, x: u32, y: u32, m: &mut 
         }
         h
     };
-    let xs: &[f32] = &[0.0, 0.25, 0.5, 0.75, 1.0];
-    let n = xs.len();
+    // A grid with as many points along each side as the floor's outline has, so its edge
+    // follows the outline exactly. Inside, points move with a blend of how the four sides move
+    // (so the grid never folds over itself, which would lighten the folds twice).
+    let segs = if warp.plain(x, y) { 4 } else { segs.max(4) };
+    let n = segs + 1;
+    let f = |k: usize| k as f32 / segs as f32;
+    let corner = pos2(x as f32, y as f32);
+    let moved = |fx: f32, fy: f32| {
+        let p = corner + vec2(fx, fy);
+        warp.at(p) - p
+    };
+    let top: Vec<Vec2> = (0..n).map(|i| moved(f(i), 0.0)).collect();
+    let bottom: Vec<Vec2> = (0..n).map(|i| moved(f(i), 1.0)).collect();
+    let left: Vec<Vec2> = (0..n).map(|j| moved(0.0, f(j))).collect();
+    let right: Vec<Vec2> = (0..n).map(|j| moved(1.0, f(j))).collect();
     let start = m.vertices.len() as u32;
-    for (j, &fy) in xs.iter().enumerate() {
-        for (i, &fx) in xs.iter().enumerate() {
-            let mut pos = pos2(x as f32 + fx, y as f32 + fy);
-            // Points on the square's sides move with its rough outline.
-            if i == 0 || j == 0 || i == n - 1 || j == n - 1 {
-                pos = warp.at(pos);
-            }
-            m.vertices.push(Vertex { pos, uv: uv(pos), color: color(tint_at(height(fx, fy))) });
+    for j in 0..n {
+        for i in 0..n {
+            let (u, v) = (f(i), f(j));
+            let d = if j == 0 {
+                top[i]
+            } else if j == n - 1 {
+                bottom[i]
+            } else if i == 0 {
+                left[j]
+            } else if i == n - 1 {
+                right[j]
+            } else {
+                top[i] * (1.0 - v) + bottom[i] * v + left[j] * (1.0 - u) + right[j] * u
+                    - (top[0] * (1.0 - u) * (1.0 - v) + top[n - 1] * u * (1.0 - v) + bottom[0] * (1.0 - u) * v + bottom[n - 1] * u * v)
+            };
+            let pos = corner + vec2(u, v) + d;
+            m.vertices.push(Vertex { pos, uv: uv(pos), color: color(tint_at(height(u, v))) });
         }
     }
     let n = n as u32;
@@ -655,6 +677,22 @@ fn cliff_alpha(diff: i32, d: f32, cast: bool) -> f32 {
         0.42 * t * t
     }
 }
+
+/// Darkness (0..1) of the brink of a height change at distance `d` (in squares) from it, on its
+/// higher side: the ground rounds off over the edge, so it darkens a little towards it, most
+/// where the edge faces away from the light (`cast`). Uneven along the edge, as real ground is.
+fn brink_alpha(d: f32, cast: bool, p: Pos2) -> f32 {
+    let (dark, reach) = if cast { (0.4, BRINK) } else { (0.24, BRINK * 0.7) };
+    let t = (1.0 - d / reach).max(0.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let uneven = 0.7 + 0.3 * vnoise2(0x3c6e_f372, p.x * 9.0, p.y * 9.0) + 0.15 * vnoise2(0xa54f_f53a, p.x * 31.0, p.y * 31.0);
+    dark * t.powf(1.6) * uneven.clamp(0.3, 1.2)
+}
+
+/// How far the brink's shade reaches onto the higher ground, in squares.
+const BRINK: f32 = 0.14;
 
 /// The farthest a cliff shadow reaches, in squares.
 const CLIFF_REACH: f32 = 0.34;
@@ -896,7 +934,9 @@ fn tear_noise(seed: u32, x: f32, y: f32) -> f32 {
         a *= 0.5;
         f *= 2.17;
     }
-    (v * 1.35).clamp(-1.0, 1.0)
+    // Squeezed softly into -1..1: a hard limit would flatten whole stretches of a border into
+    // ruler-straight lines wherever the noise runs high.
+    (v * 1.5).tanh()
 }
 
 /// How rough borders are drawn: every point near a border is moved by a smooth random offset,
@@ -914,6 +954,8 @@ struct Warp {
     spacing: Vec<f32>,
     /// Middles of the edges that are borders (other edges only follow their corners).
     border: Vec<bool>,
+    /// 1 on elevation edges (they crumble finely too), 0 elsewhere.
+    crumble: Vec<f32>,
 }
 
 impl Warp {
@@ -930,6 +972,7 @@ impl Warp {
         // keep floors straight.
         let mut border = vec![false; n];
         let mut wall = vec![false; n];
+        let mut crumble = vec![0.0f32; n];
         let idx = |i: i32, j: i32| ((j - oy) * w + (i - ox)) as usize;
         for y in ry0..=ry1 {
             for x in rx0..=rx1 {
@@ -969,6 +1012,9 @@ impl Warp {
                         };
                         amp[k] = if detail == Detail::Low { 0.0 } else { st_amp };
                         spacing[k] = sp;
+                        if a.height != b.height && !plane.slope(edge) {
+                            crumble[k] = 1.0;
+                        }
                     }
                 }
             }
@@ -980,6 +1026,7 @@ impl Warp {
                 let (i, j) = (2 * x, 2 * y);
                 let mut a = f32::MAX;
                 let (mut s, mut c) = (0.0, 0);
+                let mut cr = 1.0f32;
                 for (di, dj) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
                     let (ni, nj) = (i + di, j + dj);
                     if ni < ox || nj < oy || ni - ox >= w || nj - oy >= h {
@@ -988,6 +1035,7 @@ impl Warp {
                     let k = idx(ni, nj);
                     if border[k] {
                         a = a.min(if wall[k] { 0.0 } else { amp[k] });
+                        cr = cr.min(crumble[k]);
                         s += spacing[k];
                         c += 1;
                     }
@@ -1001,10 +1049,11 @@ impl Warp {
                 }
                 if c > 0 {
                     spacing[k] = s / c as f32;
+                    crumble[k] = cr;
                 }
             }
         }
-        Warp { ox, oy, w, h, amp, spacing, border }
+        Warp { ox, oy, w, h, amp, spacing, border, crumble }
     }
 
     fn lerp_at(&self, v: &[f32], p: Pos2) -> f32 {
@@ -1049,16 +1098,41 @@ impl Warp {
     /// or down and only slowly going across (and the other way round for the shift up and
     /// down), so vertical borders tear finely, horizontal ones too, and no border ever folds
     /// over itself; corners move with both and tear as well.
+    ///
+    /// The spacing is not used to scale positions directly: where it changes (one border meeting
+    /// another with other settings), positions far from the map's corner would be squeezed and
+    /// the border would tear into long spikes. Instead the tears are worked out at the spacings
+    /// 1/4, 1/2, 1, 2 and 4, and the two around the wanted spacing are blended.
     fn torn(&self, p: Pos2) -> Pos2 {
         let a = self.amp_at(p);
         if a <= 0.0 {
             return p;
         }
-        let f = 2.4 / self.lerp_at(&self.spacing, p).clamp(0.3, 4.0);
-        const SLOW: f32 = 0.15;
-        let dx = tear_noise(0x2f6b_1d93, p.x * f * SLOW, p.y * f);
-        let dy = tear_noise(0x85eb_ca6b, p.x * f, p.y * f * SLOW);
-        p + vec2(dx, dy) * a
+        let l = self.lerp_at(&self.spacing, p).clamp(0.25, 4.0).log2();
+        let k0 = l.floor().min(1.0);
+        let t = l - k0;
+        let at = |k: f32| -> Vec2 {
+            let f = 2.4 / k.exp2();
+            const SLOW: f32 = 0.15;
+            vec2(tear_noise(0x2f6b_1d93, p.x * f * SLOW, p.y * f), tear_noise(0x85eb_ca6b, p.x * f, p.y * f * SLOW))
+        };
+        let mut d = if t < 1e-4 {
+            at(k0)
+        } else if t > 1.0 - 1e-4 {
+            at(k0 + 1.0)
+        } else {
+            // Blending two unrelated tears flattens them a little: make up for it.
+            (at(k0) * (1.0 - t) + at(k0 + 1.0) * t) / ((1.0 - t).powi(2) + t * t).sqrt()
+        };
+        d *= a;
+        // Elevation edges crumble finely as well, so the brink is not one smooth line.
+        let c = self.lerp_at(&self.crumble, p);
+        if c > 0.0 {
+            let fine = (a * 0.2).min(0.04) * c;
+            let n = |seed: u32, f: f32| vec2(vnoise2(seed, p.x * f, p.y * f), vnoise2(seed ^ 0x68e3_1da4, p.x * f + 17.3, p.y * f - 5.1));
+            d += (n(0x1b87_3593, 10.0) * 0.6 + n(0xcc9e_2d51, 23.0) * 0.25) * fine;
+        }
+        p + d
     }
 
     /// Is the square at (x, y) drawn as a plain square (no rough edge anywhere around it)?
@@ -1652,7 +1726,9 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
     let mut cliffs: Vec<Cliff> = Vec::new();
     let mut found: HashMap<(bool, u32, u32), Option<usize>> = HashMap::new();
     // The height changes near square (x, y) whose lower side is at height h.
-    let mut near = |x: u32, y: u32, h: i32| -> Vec<usize> {
+    // (Each with whether the square is on the line's higher side: it then gets the brink's
+    // shade instead of the shadow.)
+    let mut near = |x: u32, y: u32, h: i32| -> Vec<(usize, bool)> {
         let mut out = Vec::new();
         for vertical in [true, false] {
             let (ex0, ex1, ey0, ey1) = if vertical { (x as i64 - 1, x as i64 + 2, y as i64 - 1, y as i64 + 1) } else { (x as i64 - 1, x as i64 + 1, y as i64 - 1, y as i64 + 2) };
@@ -1686,7 +1762,9 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
                         let wall = |x: u32, y: u32| looks.get(plane.floor_at(x, y) as usize).copied().flatten().is_some_and(|l| l.wall);
                         let (a, b) = (a + if wall(ax as u32, ay as u32) { 6 } else { 0 }, b + if wall(ex, ey) { 6 } else { 0 });
                         if a.min(b) == h {
-                            out.push(i);
+                            out.push((i, false));
+                        } else if a.max(b) == h {
+                            out.push((i, true));
                         }
                     }
                 }
@@ -1695,7 +1773,7 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
         out
     };
     // The squares that get a shadow, with the lines casting it.
-    let mut shaded: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+    let mut shaded: Vec<(u32, u32, Vec<(usize, bool)>)> = Vec::new();
     for y in y0..y1 {
         for x in x0..x1 {
             let s = Side::of(plane, looks, pattern, x, y);
@@ -1733,9 +1811,15 @@ fn cliff_shadow(plane: &Plane, looks: &[Option<Look>], pattern: &[i8], warp: &Wa
             for i in 0..tile {
                 let p = origin + vec2((i as f32 + 0.5) / res, (j as f32 + 0.5) / res);
                 let mut a = 0.0f32;
-                for &c in list {
+                for &(c, upper) in list {
                     let c = &cliffs[c];
                     if c.bounds.distance_to_pos(p) >= CLIFF_REACH {
+                        continue;
+                    }
+                    if upper {
+                        if c.bounds.distance_to_pos(p) < BRINK {
+                            a = a.max(brink_alpha(dist(p, &c.pts), c.cast, p));
+                        }
                         continue;
                     }
                     // The cast shadow falls down and to the right: none above / left of the
@@ -2737,5 +2821,38 @@ mod rule_tests {
         // With mud: the usual (straight tiles keep a straight, crisp line).
         assert!((border_amp(&a, &c) - amplitude(4.0)).abs() < 1e-6);
         assert!((border_feather(&a, &c) - CRISP_FEATHER).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod tear_tests {
+    use super::*;
+
+    #[test]
+    fn an_edge_meeting_borders_with_other_spacing_tears_without_spikes() {
+        // Two floors meeting along y = 2; a height step along x = 20 whose edge is set to tear
+        // twice as widely apart as the floors' border. (The spacing changes where they meet.)
+        let mut p = Plane::new("t", 30, 4, 0);
+        for y in 0..4 {
+            for x in 0..30 {
+                p.set_floor(x, y, if y < 2 { 0 } else { 1 });
+                if x >= 20 {
+                    p.elevation[(y * 30 + x) as usize] = 1;
+                }
+            }
+        }
+        p.cliffs.push(bm_core::map::CliffLook { x: 25, y: 1, straightness: 1.0, spacing: 2.0 });
+        let floor = |t: u16| Some(Look { straightness: 1.0, fence: None, rank: t, ..super::fence_tests::fence_look() });
+        let looks = vec![floor(0), floor(1)];
+        let warp = Warp::new(&p, &looks, &Ground::of(&p), (14, 26, 0, 4), Detail::High);
+        let mut prev = warp.at(pos2(20.0, 0.5));
+        let mut moved = 0.0f32;
+        for k in 1..=300 {
+            let q = warp.at(pos2(20.0, 0.5 + k as f32 * 0.01));
+            assert!((q - prev).length() < 0.06, "the edge jumps near y = {}", 0.5 + k as f32 * 0.01);
+            moved = moved.max((q.x - 20.0).abs());
+            prev = q;
+        }
+        assert!(moved > 0.02, "the edge should still tear");
     }
 }
