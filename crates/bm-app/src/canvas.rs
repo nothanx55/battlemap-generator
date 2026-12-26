@@ -373,9 +373,12 @@ fn tex_info(cache: &mut TextureCache, assets: &[Asset], roots: &[LibraryRoot], i
 /// always lines up with the grid.
 fn repeat(original: [u32; 2], pps: u16) -> (f32, f32) {
     let pps = pps.max(1) as f32;
+    // Squares one picture covers: exactly as asked, except that nearly whole numbers (within
+    // 3%) are made whole, so pictures a few pixels off a round size still line up with squares.
     let fit = |px: u32| {
         let r = px.max(1) as f32 / pps;
-        if r >= 0.75 { r.round().max(1.0) } else { 1.0 / (1.0 / r).round().max(1.0) }
+        let whole = if r >= 1.0 { r.round() } else { 1.0 / (1.0 / r).round().max(1.0) };
+        if (r / whole - 1.0).abs() <= 0.03 { whole } else { r }
     };
     (fit(original[0]), fit(original[1]))
 }
@@ -2896,5 +2899,20 @@ mod mix_tests {
         // Without a mix, just the terrain.
         c.mix.clear();
         assert_eq!(c.mixed(1, 1, 7), 7);
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::repeat;
+
+    #[test]
+    fn pixels_per_square_typed_in_are_used_as_they_are() {
+        // A 1024 px picture: 512 -> 2 squares, 600 -> 1.71 squares (not snapped to 2).
+        assert_eq!(repeat([1024, 1024], 512), (2.0, 2.0));
+        assert!((repeat([1024, 1024], 600).0 - 1024.0 / 600.0).abs() < 1e-4);
+        // A picture a few pixels off a round size still covers whole squares.
+        assert_eq!(repeat([1000, 1000], 64), (16.0, 16.0));
+        assert_eq!(repeat([250, 250], 512), (0.5, 0.5));
     }
 }

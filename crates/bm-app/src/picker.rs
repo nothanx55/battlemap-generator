@@ -17,7 +17,8 @@ const SUB_H: f32 = 20.0;
 
 pub enum PickerEvent {
     Picked(u32),
-    /// Ctrl+click on a terrain: add it to (or take it out of) the random mix.
+    /// Ctrl+click: add the terrain to (or take it out of) the random mix, or the icon to the
+    /// icons gathered for a preset.
     Mixed(u32),
     /// The settings of this asset were changed (save them).
     Changed(u32),
@@ -84,8 +85,9 @@ pub struct Picker {
     pub selected: [Option<u32>; 2],
     /// Scroll to this one (and open its folder) next frame.
     reveal: Option<u32>,
-    /// Terrains in the random mix (marked with their number).
+    /// Terrains in the random mix, icons gathered for a preset (marked with their number).
     pub mix: Vec<u32>,
+    pub group: Vec<u32>,
 }
 
 /// Mouse wheel speed choices for the list.
@@ -405,7 +407,7 @@ impl Picker {
                                 egui::RichText::new(if kind == AssetKind::Terrain {
                                     "Click: choose · Ctrl+click several: paint them mixed at random · Right-click: settings"
                                 } else {
-                                    "Click to choose. Right-click for its settings. Page Up / Down to move faster."
+                                    "Click: choose · Ctrl+click several: gather them for a random preset · Right-click: settings"
                                 })
                                     .small()
                                     .weak(),
@@ -643,11 +645,12 @@ impl Picker {
                                             }
                                             // What is chosen now, and the terrains in the mix.
                                             let gold = Color32::from_rgb(255, 205, 80);
-                                            if self.selected[(kind == AssetKind::Icon) as usize] == Some(id) && self.mix.is_empty() {
+                                            if self.selected[(kind == AssetKind::Icon) as usize] == Some(id) && (if kind == AssetKind::Terrain { &self.mix } else { &self.group }).is_empty() {
                                                 ui.painter().rect_filled(cell.shrink(1.0), 4.0, Color32::from_rgba_unmultiplied(255, 205, 80, 40));
                                                 ui.painter().rect_stroke(img.expand(2.0), 3.0, Stroke::new(3.0, gold), egui::StrokeKind::Outside);
                                             }
-                                            if let Some(n) = self.mix.iter().position(|&m| m == id).filter(|_| kind == AssetKind::Terrain) {
+                                            let marked = if kind == AssetKind::Terrain { &self.mix } else { &self.group };
+                                            if let Some(n) = marked.iter().position(|&m| m == id) {
                                                 let green = Color32::from_rgb(110, 220, 120);
                                                 ui.painter().rect_filled(cell.shrink(1.0), 4.0, Color32::from_rgba_unmultiplied(110, 220, 120, 40));
                                                 ui.painter().rect_stroke(img.expand(2.0), 3.0, Stroke::new(3.0, green), egui::StrokeKind::Outside);
@@ -667,7 +670,7 @@ impl Picker {
                                             ui.painter().galley(at, galley, Color32::from_gray(200));
                                             if resp.clicked() {
                                                 let ctrl = ui.input(|i| i.modifiers.command);
-                                                event = Some(if ctrl && kind == AssetKind::Terrain { PickerEvent::Mixed(id) } else { PickerEvent::Picked(id) });
+                                                event = Some(if ctrl { PickerEvent::Mixed(id) } else { PickerEvent::Picked(id) });
                                             }
                                             if resp.secondary_clicked() {
                                                 self.editing = Some(id);

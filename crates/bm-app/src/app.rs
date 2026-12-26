@@ -64,6 +64,18 @@ pub struct Settings {
     pub backups_keep: usize,
     /// Saved random mixes of terrains: name -> the terrains (keyed like `overrides`).
     pub mixes: BTreeMap<String, Vec<String>>,
+    /// Saved icon presets: each placement puts a random one of them in hand.
+    pub icon_presets: BTreeMap<String, IconPreset>,
+}
+
+/// Icons to pick from at random, and other presets (a master preset): each entry (an icon,
+/// or a whole preset) is equally likely.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct IconPreset {
+    /// Keyed like `Settings::overrides`.
+    pub icons: Vec<String>,
+    pub presets: Vec<String>,
 }
 
 impl Settings {
@@ -125,6 +137,7 @@ impl Default for Settings {
             autosave_minutes: 3,
             backups_keep: 10,
             mixes: BTreeMap::new(),
+            icon_presets: BTreeMap::new(),
         }
     }
 }
@@ -178,6 +191,16 @@ pub struct BattlemapApp {
     /// save them as a preset.
     terrain_mix: Vec<u32>,
     mix_name: String,
+    /// Icons gathered with Ctrl+click for a preset; the preset in use (a random icon of it in
+    /// hand after every placement); presets ticked to combine into a master preset; the name
+    /// typed for a new one.
+    icon_group: Vec<u32>,
+    icon_preset: Option<String>,
+    preset_ticks: std::collections::BTreeSet<String>,
+    preset_name: String,
+    /// Library numbers by their settings key, for presets (made again when the library changes).
+    key_index: Option<(usize, std::collections::HashMap<String, u32>)>,
+    dice: u64,
     new_dialog: Option<NewMapDialog>,
     confirm: Option<Pending>,
     quit_confirmed: bool,
@@ -299,6 +322,12 @@ impl BattlemapApp {
             active_icon: None,
             terrain_mix: Vec::new(),
             mix_name: String::new(),
+            icon_group: Vec::new(),
+            icon_preset: None,
+            preset_ticks: Default::default(),
+            preset_name: String::new(),
+            key_index: None,
+            dice: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x2545_f491, |d| d.as_nanos() as u64) | 1,
             new_dialog: None,
             confirm: None,
             quit_confirmed: false,
@@ -352,6 +381,9 @@ impl BattlemapApp {
         self.active_terrain = None;
         self.active_icon = None;
         self.terrain_mix.clear();
+        self.icon_group.clear();
+        self.icon_preset = None;
+        self.key_index = None;
         self.canvas.library_changed();
         self.scan_rx = (!self.settings.roots.is_empty()).then(|| scan(self.settings.roots.clone()));
     }
@@ -1367,6 +1399,174 @@ impl BattlemapApp {
         }
     }
 
+    /// A number from 0 to n - 1, at random.
+    fn roll(&mut self, n: usize) -> usize {
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        (self.dice % n.max(1) as u64) as usize
+    }
+
+    /// The library number of the asset with settings key `key`.
+    fn asset_by_key(&mut self, key: &str) -> Option<u32> {
+        if self.key_index.as_ref().is_none_or(|k| k.0 != self.assets.len()) {
+            let map = self.assets.iter().enumerate().map(|(i, a)| (override_key(&self.settings.roots, a), i as u32)).collect();
+            self.key_index = Some((self.assets.len(), map));
+        }
+        self.key_index.as_ref().and_then(|k| k.1.get(key).copied())
+    }
+
+    /// A random icon of preset `name`: each of its icons and presets is equally likely (a
+    /// preset in it picks one of its own in turn). Icons no longer in the library are skipped.
+    fn pick_from_preset(&mut self, name: &str, depth: usize) -> Option<u32> {
+        let p = self.settings.icon_presets.get(name)?.clone();
+        if depth > 8 {
+            return None;
+        }
+        let mut entries: Vec<Result<u32, String>> = Vec::new();
+        for k in &p.icons {
+            if let Some(id) = self.asset_by_key(k) {
+                entries.push(Ok(id));
+            }
+        }
+        entries.extend(p.presets.iter().filter(|n| self.settings.icon_presets.contains_key(*n)).map(|n| Err(n.clone())));
+        // Try entries in random order until one gives an icon (an empty preset gives none).
+        while !entries.is_empty() {
+            let k = self.roll(entries.len());
+            match entries.swap_remove(k) {
+                Ok(id) => return Some(id),
+                Err(sub) => {
+                    if let Some(id) = self.pick_from_preset(&sub, depth + 1) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Adds an icon to those gathered for a preset, or takes it out (Ctrl+click in the picker).
+    fn toggle_in_group(&mut self, id: u32) {
+        self.icon_preset = None;
+        if let Some(i) = self.icon_group.iter().position(|&m| m == id) {
+            self.icon_group.remove(i);
+        } else {
+            self.icon_group.push(id);
+        }
+        if let Some(&last) = self.icon_group.last() {
+            self.hold_icon(last);
+        }
+    }
+
+    /// Icons gathered for a preset, saving them, and the saved presets (use, combine, delete).
+    fn icon_preset_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.icon_group.is_empty() {
+            ui.label(egui::RichText::new("Gathered (placed at random):").small());
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                for (k, &id) in self.icon_group.iter().enumerate() {
+                    let a = &self.assets[id as usize];
+                    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 2.0, Color32::from_gray(60));
+                    if let Some(Some(tex)) = self.thumbs.get(id, a, &self.settings.roots) {
+                        egui::Image::new((tex, vec2(32.0, 32.0))).paint_at(ui, rect.shrink(1.0));
+                    }
+                    ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, Color32::from_rgb(110, 220, 120)), egui::StrokeKind::Inside);
+                    if resp.on_hover_text(format!("{} (click to take it out)", a.name)).clicked() {
+                        remove = Some(k);
+                    }
+                }
+            });
+            if let Some(k) = remove {
+                self.icon_group.remove(k);
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Name").desired_width(120.0));
+                let can = !self.preset_name.trim().is_empty() && !self.icon_group.is_empty();
+                if ui.add_enabled(can, egui::Button::new("Save preset")).clicked() {
+                    let name = self.preset_name.trim().to_string();
+                    let icons = self.icon_group.iter().map(|&id| override_key(&self.settings.roots, &self.assets[id as usize])).collect();
+                    self.settings.icon_presets.insert(name.clone(), IconPreset { icons, presets: Vec::new() });
+                    self.settings.save();
+                    self.preset_name.clear();
+                    self.icon_group.clear();
+                    self.icon_preset = Some(name);
+                }
+                if ui.small_button("Clear").clicked() {
+                    self.icon_group.clear();
+                }
+            });
+        } else if self.settings.icon_presets.is_empty() {
+            ui.label(egui::RichText::new("Ctrl+click several icons in the picker to save them as a preset: each placement then puts a random one in hand.").small().weak());
+        }
+        if self.settings.icon_presets.is_empty() {
+            return;
+        }
+        let mut use_it = None;
+        let mut delete = None;
+        egui::CollapsingHeader::new(egui::RichText::new(format!("Icon presets ({})", self.settings.icon_presets.len())).small())
+            .id_salt("icon_presets")
+            .default_open(true)
+            .show(ui, |ui| {
+                for (name, p) in &self.settings.icon_presets {
+                    ui.horizontal(|ui| {
+                        let mut ticked = self.preset_ticks.contains(name);
+                        if ui.checkbox(&mut ticked, "").on_hover_text("Tick several to combine them into a master preset").changed() {
+                            if ticked {
+                                self.preset_ticks.insert(name.clone());
+                            } else {
+                                self.preset_ticks.remove(name);
+                            }
+                        }
+                        let label = if p.presets.is_empty() { name.clone() } else { format!("{name} (master)") };
+                        let what = match (p.icons.len(), p.presets.len()) {
+                            (i, 0) => format!("{i} icons"),
+                            (0, k) => format!("{k} presets: {}", p.presets.join(", ")),
+                            (i, k) => format!("{i} icons and {k} presets"),
+                        };
+                        if ui.selectable_label(self.icon_preset.as_deref() == Some(name.as_str()), label).on_hover_text(format!("{what}. Click to use: a random one in hand after every placement")).clicked() {
+                            use_it = Some(name.clone());
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete = Some(name.clone());
+                        }
+                    });
+                }
+            });
+        if self.preset_ticks.len() >= 2 {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Name").desired_width(120.0));
+                if ui.add_enabled(!self.preset_name.trim().is_empty(), egui::Button::new("Save as master preset")).on_hover_text("Each placement picks one of the ticked presets at random, then a random icon of it").clicked() {
+                    let name = self.preset_name.trim().to_string();
+                    let presets: Vec<String> = self.preset_ticks.iter().filter(|n| **n != name).cloned().collect();
+                    self.settings.icon_presets.insert(name.clone(), IconPreset { icons: Vec::new(), presets });
+                    self.settings.save();
+                    self.preset_name.clear();
+                    self.preset_ticks.clear();
+                    use_it = Some(name);
+                }
+            });
+        }
+        if let Some(name) = use_it {
+            match self.pick_from_preset(&name, 0) {
+                Some(id) => {
+                    self.icon_group.clear();
+                    self.icon_preset = Some(name);
+                    self.hold_icon(id);
+                }
+                None => self.notice = Some(format!("None of the icons in \"{name}\" are in the library now.")),
+            }
+        }
+        if let Some(name) = delete {
+            self.settings.icon_presets.remove(&name);
+            self.preset_ticks.remove(&name);
+            if self.icon_preset.as_deref() == Some(name.as_str()) {
+                self.icon_preset = None;
+            }
+            self.settings.save();
+        }
+    }
+
     /// The random mix: its terrains, saving it as a preset, and the saved presets.
     fn mix_ui(&mut self, ui: &mut egui::Ui) {
         let mut remove = None;
@@ -1478,6 +1678,8 @@ impl BattlemapApp {
                         ui.vertical(|ui| {
                             let name = if kind == bm_core::assets::AssetKind::Terrain && self.terrain_mix.len() > 1 {
                                 format!("Random mix of {}", self.terrain_mix.len())
+                            } else if let (bm_core::assets::AssetKind::Icon, Some(p)) = (kind, &self.icon_preset) {
+                                format!("{p} (random): {}", self.asset_name(id))
                             } else {
                                 self.asset_name(id)
                             };
@@ -1487,6 +1689,9 @@ impl BattlemapApp {
                     });
                     if kind == bm_core::assets::AssetKind::Terrain && matches!(tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Replace) {
                         self.mix_ui(ui);
+                    }
+                    if tool == Tool::Icon {
+                        self.icon_preset_ui(ui);
                     }
                 }
                 self.canvas.tool_options(ui);
@@ -1803,6 +2008,19 @@ impl BattlemapApp {
                     self.canvas.tool = Tool::Floor;
                 }
             }
+            Attrs::Icon(_) => {
+                self.icon_preset = None;
+                self.icon_group.clear();
+                self.hold_icon(id);
+            }
+        }
+    }
+
+    /// Puts icon `id` in hand, at the size it was last placed at.
+    fn hold_icon(&mut self, id: u32) {
+        let Some(a) = self.assets.get(id as usize) else { return };
+        match &a.attrs {
+            Attrs::Terrain(_) => {}
             Attrs::Icon(_) => {
                 self.active_icon = Some(id);
                 self.canvas.tool = Tool::Icon;
@@ -2156,6 +2374,7 @@ impl BattlemapApp {
             }
             if out.drop_icon {
                 self.active_icon = None;
+                self.icon_preset = None;
             }
             if let Some(id) = out.picked_icon {
                 self.picked(id);
@@ -2170,6 +2389,18 @@ impl BattlemapApp {
                         self.settings.icon_sizes.insert(key, scale);
                         self.settings.save();
                     }
+                }
+                // With a preset (or icons gathered for one) in use: the next one, at random.
+                let next = match self.icon_preset.clone() {
+                    Some(name) => self.pick_from_preset(&name, 0),
+                    None if self.icon_group.len() > 1 => {
+                        let k = self.roll(self.icon_group.len());
+                        Some(self.icon_group[k])
+                    }
+                    None => None,
+                };
+                if let Some(n) = next {
+                    self.hold_icon(n);
                 }
             }
         });
@@ -2212,8 +2443,15 @@ impl BattlemapApp {
         }
         self.picker.selected = [self.active_terrain, self.active_icon];
         self.picker.mix = self.terrain_mix.clone();
+        self.picker.group = self.icon_group.clone();
         match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex, &mut self.terrain_tex) {
-            Some(PickerEvent::Mixed(id)) => self.toggle_in_mix(id),
+            Some(PickerEvent::Mixed(id)) => {
+                if self.assets.get(id as usize).is_some_and(|a| a.kind == bm_core::assets::AssetKind::Icon) {
+                    self.toggle_in_group(id);
+                } else {
+                    self.toggle_in_mix(id);
+                }
+            }
             Some(PickerEvent::Picked(id)) => {
                 if let Some((kind, slot)) = self.missing.replacing.take() {
                     if let (Some(doc), Some(asset)) = (&mut self.doc, self.assets.get(id as usize)) {
