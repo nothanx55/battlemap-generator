@@ -17,6 +17,7 @@ mod rooms;
 mod safekeeping;
 mod textures;
 mod picker;
+mod pack;
 mod place;
 mod reference;
 mod thumbs;

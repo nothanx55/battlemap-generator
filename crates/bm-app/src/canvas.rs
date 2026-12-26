@@ -923,7 +923,8 @@ impl Canvas {
                 "Outline the drawn part of the icon in hand (or the selected one) on the map, with its width and height; see-through margins are left out",
             );
             if let Some((w, h)) = size.filter(|_| self.measure) {
-                ui.label(egui::RichText::new(format!("{} × {}", length_text(w, &self.unit), length_text(h, &self.unit))).strong());
+                let (long, wide) = (w.max(h), w.min(h));
+                ui.label(egui::RichText::new(format!("{} long × {} wide", length_text(long, &self.unit), length_text(wide, &self.unit))).strong());
             }
         });
         if self.measure {
@@ -1917,7 +1918,9 @@ impl Canvas {
         let turn = self.terrain_turn;
         let terrain_paint = |map: &mut Map| active_terrain.map(|id| map.terrain_index(AssetRef { turn, ..asset_ref(&assets[id as usize]) }));
         // Right click picks what is under the cursor (except where it has its own meaning).
-        let picks = !primary && !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set);
+        // (Shift / Ctrl + right click reach an icon with every tool.)
+        let to_icon = self.shift_held || self.ctrl_held;
+        let picks = !primary && (to_icon || !(self.tool == Tool::Elevation && self.elevation_mode != ElevationMode::Set));
         if picks {
             if self.tool == Tool::Select {
                 // Picking something else lets go of the selected icon (picking it again re-selects it).
@@ -1928,7 +1931,7 @@ impl Canvas {
             // Terrain tools pick the terrain even under icons (Shift / Ctrl + right click still
             // reach an icon there); the Icons tool also catches an icon just beside the cursor.
             let terrain_tool = matches!(self.tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Replace);
-            let hit = if self.tool == Tool::Wall || (terrain_tool && !shift && !ctrl) {
+            let hit = if (self.tool == Tool::Wall || self.tool == Tool::Elevation || terrain_tool) && !shift && !ctrl {
                 None
             } else {
                 let plane = &map.planes[pi];
@@ -2959,17 +2962,31 @@ fn draw_measure(painter: &egui::Painter, ic: &IconInstance, size: (f32, f32), b:
     let gold = Color32::from_rgb(255, 200, 60);
     let pts = vec![at(l, t), at(r, t), at(r, bt), at(l, bt)];
     painter.add(Shape::closed_line(pts.clone(), Stroke::new(1.5, gold)));
+    // Each size written along its own side, just outside the outline, upright: the longer one
+    // as "long", the shorter as "wide" (as one says of a coffin or a table, however it lies).
     let font = egui::FontId::proportional(13.0);
-    let label = |p: Pos2, text: String| {
+    let label = |a: Pos2, b: Pos2, inward: Pos2, text: String| {
         let g = painter.layout_no_wrap(text, font.clone(), Color32::WHITE);
-        let r = Rect::from_center_size(p, g.size()).expand(3.0);
-        painter.rect_filled(r, 3.0, Color32::from_black_alpha(190));
-        painter.galley(r.min + vec2(3.0, 3.0), g, Color32::WHITE);
+        let mut dir = (b - a).normalized();
+        if dir.x < -1e-3 || (dir.x.abs() <= 1e-3 && dir.y > 0.0) {
+            dir = -dir;
+        }
+        let normal = vec2(-dir.y, dir.x);
+        let mid = a + (b - a) * 0.5;
+        let out = if (inward - mid).dot(normal) > 0.0 { -normal } else { normal };
+        let centre = mid + out * (g.size().y * 0.5 + 6.0);
+        let (hw, hh) = (g.size().x * 0.5 + 4.0, g.size().y * 0.5 + 2.0);
+        let corner = |sx: f32, sy: f32| centre + dir * (sx * hw) + normal * (sy * hh);
+        painter.add(Shape::convex_polygon(vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)], Color32::from_black_alpha(190), Stroke::NONE));
+        let angle = dir.y.atan2(dir.x);
+        let start = centre - dir * (g.size().x * 0.5) - normal * (g.size().y * 0.5);
+        painter.add(egui::epaint::TextShape::new(start, g, Color32::WHITE).with_angle(angle));
     };
-    // Width over the top edge, height beside the left edge (pushed out a little).
-    let push = 14.0 / zoom.max(1e-3);
-    label(at((l + r) / 2.0, t - push), length_text(r - l, unit));
-    label(at(l - push * 2.2, (t + bt) / 2.0), length_text(bt - t, unit));
+    let (across, along) = (r - l, bt - t);
+    let centre = at((l + r) / 2.0, (t + bt) / 2.0);
+    let (long, wide) = if across >= along { ("long", "wide") } else { ("wide", "long") };
+    label(at(l, t), at(r, t), centre, format!("{} {long}", length_text(across, unit)));
+    label(at(l, t), at(l, bt), centre, format!("{} {wide}", length_text(along, unit)));
 }
 
 fn icon_corners(ic: &IconInstance, w: f32, h: f32, origin: Pos2, zoom: f32, grow: f32) -> [Pos2; 4] {

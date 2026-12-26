@@ -243,6 +243,8 @@ pub struct BattlemapApp {
     hide_ui: bool,
     renaming_plane: Option<String>,
     missing: crate::missing::Missing,
+    /// A map being packed with its pictures (on another thread): how it went.
+    packing: Option<std::sync::mpsc::Receiver<Result<(usize, PathBuf), String>>>,
     export_opts: crate::export::ExportOptions,
     export_job: Option<crate::export::ExportJob>,
     generator: Option<crate::generate::GenerateDialog>,
@@ -369,6 +371,7 @@ impl BattlemapApp {
             hide_ui: false,
             renaming_plane: None,
             missing: Default::default(),
+            packing: None,
             export_opts: Default::default(),
             export_job: None,
             generator: None,
@@ -472,8 +475,9 @@ impl BattlemapApp {
             Pending::Open(Some(path)) => self.open_map(path),
             Pending::Open(None) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Maps and schemes", &["bmap", "illf", "doer", "bmscheme"])
+                    .add_filter("Maps and schemes", &["bmap", "illf", "zip", "doer", "bmscheme"])
                     .add_filter("Battlemap", &["bmap"])
+                    .add_filter("Packed map (with its pictures)", &["zip"])
                     .add_filter("Floorplan Generator map", &["illf"])
                     .add_filter("Scheme (for generating maps)", &["bmscheme", "doer"])
                     .set_title("Open or import a map")
@@ -885,6 +889,10 @@ impl BattlemapApp {
             }
             return;
         }
+        if ext == "zip" {
+            self.open_pack(&path);
+            return;
+        }
         let is_illf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("illf"));
         if is_illf {
             // Floorplan Generator map: converted into a new, unsaved map (the original is never changed).
@@ -924,6 +932,113 @@ impl BattlemapApp {
                 self.missing.check_after_open();
             }
             Err(e) => self.message = Some(format!("Could not open {}:\n{e}", path.display())),
+        }
+    }
+
+    /// Packs the open map with every picture it uses (and their settings) into one zip.
+    fn pack_map(&mut self) {
+        use crate::pack::{dest_of, Item, PackInfo, PACK_KEY};
+        use bm_core::assets::AssetKind;
+        let Some(doc) = &self.doc else { return };
+        if self.packing.is_some() {
+            return;
+        }
+        let name = doc.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).or_else(|| doc.imported_from.clone()).unwrap_or_else(|| "Map".into());
+        let Some(zip_path) = rfd::FileDialog::new().add_filter("Packed map", &["zip"]).set_file_name(format!("{name}.zip")).set_title("Pack the map with its pictures").save_file() else {
+            return;
+        };
+        let roots = &self.settings.roots;
+        let mut items: Vec<Item> = Vec::new();
+        let mut info = PackInfo { format: 1, map: format!("{name}.bmap"), ..Default::default() };
+        // Settings key of each packed picture -> its path in the pack.
+        let mut moved: BTreeMap<String, String> = BTreeMap::new();
+        let mut missing = 0;
+        for (kind, refs) in [(AssetKind::Terrain, &doc.map.terrain_palette), (AssetKind::Icon, &doc.map.icon_palette)] {
+            for r in refs {
+                let Some(a) = self.index.find(kind, r).and_then(|id| self.assets.get(id as usize)) else {
+                    missing += 1;
+                    continue;
+                };
+                let terrain = kind == AssetKind::Terrain;
+                let src = bm_core::library::asset_path(roots, a);
+                let dest = dest_of(terrain, &a.rel_path);
+                // A fence is a whole folder of pictures (strips and joint pieces).
+                if bm_core::fence::is_strip_path(&a.rel_path) {
+                    let (dir, dest_dir) = (src.parent().map(|d| d.to_path_buf()), dest.rsplit_once('/').map(|d| d.0.to_string()));
+                    if let (Some(dir), Some(dest_dir)) = (dir, dest_dir) {
+                        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                            let p = f.path();
+                            let img = p.extension().is_some_and(|e| ["png", "webp", "jpg", "jpeg", "tga"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+                            if img && p != src {
+                                items.push(Item { dest: format!("{dest_dir}/{}", f.file_name().to_string_lossy()), src: p });
+                            }
+                        }
+                    }
+                }
+                let key = override_key(roots, a);
+                if let Some(attrs) = self.settings.overrides.get(&key) {
+                    info.overrides.insert(dest.clone(), attrs.clone());
+                }
+                moved.insert(key, dest.clone());
+                items.push(Item { src, dest });
+            }
+        }
+        // Border rules name other pictures by their settings key: inside the pack, by their path in it.
+        for attrs in info.overrides.values_mut() {
+            if let Attrs::Terrain(t) = attrs {
+                for r in &mut t.rules {
+                    if let Some(d) = moved.get(&r.other) {
+                        r.other = format!("{PACK_KEY}{d}");
+                    }
+                }
+            }
+        }
+        let json = doc.map.to_json();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let map_file = info.map.clone();
+        std::thread::spawn(move || {
+            let r = crate::pack::write(&zip_path, &map_file, &json, &items, &info).map(|n| (n, zip_path));
+            let _ = tx.send(r);
+        });
+        self.packing = Some(rx);
+        self.notice = Some(if missing > 0 {
+            format!("Packing the map… ({missing} of its pictures are not in the library and cannot go in.)")
+        } else {
+            "Packing the map…".into()
+        });
+    }
+
+    /// Opens a packed map: unpacks it beside the zip, adds its pictures to the library (with
+    /// their settings, where the library has none for them yet) and opens the map.
+    fn open_pack(&mut self, path: &std::path::Path) {
+        use crate::pack::PACK_KEY;
+        if !crate::pack::is_pack(path) {
+            self.message = Some(format!("{} is not a packed map.", path.display()));
+            return;
+        }
+        let folder = crate::pack::unpack_folder(path);
+        match crate::pack::unpack(path, &folder) {
+            Ok((info, map)) => {
+                let root = folder.join("Library");
+                if !self.settings.roots.iter().any(|r| r.path == root) {
+                    self.settings.roots.push(LibraryRoot { path: root.clone(), kind: RootKind::Auto });
+                }
+                let prefix = format!("{}|", root.display());
+                for (k, mut attrs) in info.overrides {
+                    if let Attrs::Terrain(t) = &mut attrs {
+                        for r in &mut t.rules {
+                            if let Some(rest) = r.other.strip_prefix(PACK_KEY) {
+                                r.other = format!("{prefix}{rest}");
+                            }
+                        }
+                    }
+                    self.settings.overrides.entry(format!("{prefix}{k}")).or_insert(attrs);
+                }
+                self.rescan();
+                self.open_map(map);
+                self.notice = Some(format!("Unpacked into {}; its pictures are now in the library.", folder.display()));
+            }
+            Err(e) => self.message = Some(e),
         }
     }
 
@@ -1121,6 +1236,14 @@ impl BattlemapApp {
                 if ui.add_enabled(has_doc, egui::Button::new("Save as…   Ctrl+Shift+S")).clicked() {
                     self.menu_open = false;
                     self.save(true);
+                }
+                if ui
+                    .add_enabled(has_doc && self.packing.is_none(), egui::Button::new("Pack map with its pictures…"))
+                    .on_hover_text("One zip with the map, every terrain and icon picture it uses and their settings: to send it to someone, or keep it. Open the zip like a map to unpack it.")
+                    .clicked()
+                {
+                    self.menu_open = false;
+                    self.pack_map();
                 }
                 let recent = self.settings.recent.clone();
                 if !recent.is_empty() {
@@ -2433,6 +2556,22 @@ fn section(ui: &mut egui::Ui, title: &str) {
 
 impl eframe::App for BattlemapApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.packing {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.packing = None;
+                    match r {
+                        Ok((n, p)) => {
+                            let mb = std::fs::metadata(&p).map_or(0.0, |m| m.len() as f64 / 1e6);
+                            self.notice = Some(format!("Packed the map with {n} pictures ({mb:.0} MB) into {}.", p.display()));
+                        }
+                        Err(e) => self.message = Some(e),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
+                Err(_) => self.packing = None,
+            }
+        }
         // A problem anywhere in the frame is caught: the work is rescued into the backups
         // folder and the app keeps going (the user is told, and can save).
         if let Err(problem) = crate::guarded(|| self.frame(ui, frame)) {
