@@ -176,6 +176,33 @@ mod tests {
     }
 
     #[test]
+    fn two_fences_with_the_same_file_names_are_told_apart_in_maps() {
+        let dir = std::env::temp_dir().join(format!("bm-scan-fences-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["Wicker fence", "Roofed fence"] {
+            std::fs::create_dir_all(dir.join("terrain/Fences").join(f)).unwrap();
+            std::fs::write(dir.join("terrain/Fences").join(f).join("fence_strip_2sq.png"), b"x").unwrap();
+        }
+        let mut found = Vec::new();
+        for ev in scan(vec![LibraryRoot { path: dir.clone(), kind: RootKind::Auto }]) {
+            if let ScanEvent::Found(v) = ev {
+                found.extend(v);
+            }
+        }
+        assert_eq!(found.len(), 2);
+        let refs: Vec<String> = found.iter().map(|a| asset_ref(a).path).collect();
+        assert_ne!(refs[0], refs[1]);
+        let ix = AssetIndex::build(&found);
+        for (i, a) in found.iter().enumerate() {
+            assert_eq!(ix.find(AssetKind::Terrain, &asset_ref(a)), Some(i as u32));
+            // Saved before the fence folder was moved elsewhere: found by its folder's name.
+            let moved = crate::map::AssetRef { path: format!("Old place/{}/fence_strip_2sq.png", a.name), content: None, turn: Default::default() };
+            assert_eq!(ix.find(AssetKind::Terrain, &moved), Some(i as u32), "{}", a.name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn folder_names_in_other_spellings() {
         let dir = std::env::temp_dir().join(format!("bm-scan-test2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -205,10 +232,16 @@ mod tests {
     }
 }
 
-/// The library-relative reference stored in map files: `category/file.png`.
+/// The library-relative reference stored in map files: `category/file.png` (for a fence,
+/// whose files all have the same names, `category/fence folder/file.png`).
 pub fn asset_ref(a: &Asset) -> crate::map::AssetRef {
-    let file = a.rel_path.rsplit('/').next().unwrap_or(&a.rel_path);
-    let path = if a.category.is_empty() { file.to_string() } else { format!("{}/{}", a.category, file) };
+    let mut parts = a.rel_path.rsplit('/');
+    let file = parts.next().unwrap_or(&a.rel_path);
+    let file = match parts.next() {
+        Some(folder) if crate::fence::is_strip_path(&a.rel_path) => format!("{folder}/{file}"),
+        _ => file.to_string(),
+    };
+    let path = if a.category.is_empty() { file } else { format!("{}/{}", a.category, file) };
     crate::map::AssetRef { path, content: None, turn: Default::default() }
 }
 
@@ -230,7 +263,7 @@ impl AssetIndex {
         let mut ix = Self::default();
         for (i, a) in assets.iter().enumerate() {
             let r = asset_ref(a);
-            ix.by_stem.entry((a.kind, r.file_stem().to_lowercase())).or_insert(i as u32);
+            ix.by_stem.entry((a.kind, r.lookup_name().to_lowercase())).or_insert(i as u32);
             ix.by_path.entry((a.kind, r.path.to_lowercase())).or_insert(i as u32);
             ix.sorted.push((a.kind, r.file_stem().to_lowercase(), i as u32));
         }
@@ -241,7 +274,7 @@ impl AssetIndex {
     pub fn find(&self, kind: AssetKind, r: &crate::map::AssetRef) -> Option<u32> {
         self.by_path
             .get(&(kind, r.path.to_lowercase()))
-            .or_else(|| self.by_stem.get(&(kind, r.file_stem().to_lowercase())))
+            .or_else(|| self.by_stem.get(&(kind, r.lookup_name().to_lowercase())))
             .copied()
             .or_else(|| self.find_cut_name(kind, &r.file_stem().to_lowercase()))
     }

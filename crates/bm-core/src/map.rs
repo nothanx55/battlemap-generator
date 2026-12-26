@@ -83,6 +83,20 @@ impl AssetRef {
         let file = self.path.rsplit('/').next().unwrap_or(&self.path);
         file.rsplit_once('.').map_or(file, |(s, _)| s)
     }
+
+    /// The name to look the file up by when its folder moved: the file name, and for a fence
+    /// (whose files all have the same names) its folder's name too.
+    pub fn lookup_name(&self) -> String {
+        let stem = self.file_stem();
+        if crate::fence::is_strip(stem) {
+            let mut parts = self.path.rsplit('/');
+            parts.next();
+            if let Some(folder) = parts.next() {
+                return format!("{folder}/{stem}");
+            }
+        }
+        stem.to_string()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

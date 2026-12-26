@@ -65,7 +65,28 @@ pub struct FenceLook {
     pub solid_half: f32,
     /// How big it is drawn (1 = as made); all sizes above already include it.
     pub size: f32,
+    /// Which fence (its library number), for its joint pieces made to fit (`BAKED`).
+    pub id: u32,
+    /// How many of those are ready (so the map is redrawn as they arrive).
+    pub baked_gen: u32,
+    /// Strip lengths in pixels of the pictures: left to right, top to bottom.
+    pub strip_px: (u32, u32),
+    /// Pixels of the pictures per square.
+    pub px: f32,
+    /// Round posts along the strips, for the shadow (how far along, radius; squares; radius 0:
+    /// none): left to right, top to bottom.
+    pub posts: [(f32, f32); 4],
+    pub posts_v: [(f32, f32); 4],
 }
+
+/// A joint piece made to meet its strips without fading (`bm_core::fence::bake`): fence, size
+/// (bits), arms, where it sits in the strips' pattern (pixels across, down).
+pub type BakeKey = (u32, u32, u8, u32, u32);
+/// Those ready to draw, and those asked for by the drawing (the map view makes them).
+pub static BAKED: std::sync::LazyLock<std::sync::Mutex<HashMap<BakeKey, TextureId>>> = std::sync::LazyLock::new(Default::default);
+/// Counts new wishes, so the view draws once more to start making them.
+pub static WANTED_NEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static WANTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<BakeKey>>> = std::sync::LazyLock::new(Default::default);
 
 impl Look {
     /// Every texture the look draws with, in a fixed order (for swapping in other copies).
@@ -92,6 +113,10 @@ impl Look {
         (self.turn, self.turn_on_vertical_walls, self.rank, self.custom).hash(h);
         if let Some(f) = &self.fence {
             (f.strip.0.to_bits(), f.strip.1.to_bits(), f.solid_half.to_bits(), f.size.to_bits()).hash(h);
+            (f.id, f.baked_gen, f.strip_px).hash(h);
+            for p in f.posts.iter().chain(&f.posts_v) {
+                (p.0.to_bits(), p.1.to_bits()).hash(h);
+            }
             f.strip_v.map(|v| (v.1.to_bits(), v.2.to_bits())).hash(h);
             for j in &f.joints {
                 j.map(|j| j.1.to_bits()).hash(h);
@@ -1443,7 +1468,39 @@ fn build_block(plane: &Plane, looks: &[Option<Look>], ground: &Ground, bx: u32, 
             None => (v, t, r),
         })
         .collect();
-    let wall_shadow = wall_shadow_image(&shadow_pieces, Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32)));
+    // Round posts of fences cast round shadows: along the strips, and at every joint (whose
+    // piece has one too).
+    let mut discs: Vec<(Pos2, f32)> = Vec::new();
+    for &(v, t, r) in &near {
+        let Some(f) = fence_of(t) else { continue };
+        let (posts, len) = if v { (f.posts_v, f.strip_v.map_or(f.strip.0, |s| s.1)) } else { (f.posts, f.strip.0) };
+        let biggest = posts.iter().map(|p| p.1).fold(0.0f32, f32::max);
+        if biggest <= 0.0 || len <= 0.0 {
+            continue;
+        }
+        let c = r.center();
+        let (a, b) = if v { (r.min.y, r.max.y) } else { (r.min.x, r.max.x) };
+        let at = |d: f32| if v { pos2(c.x, d) } else { pos2(d, c.y) };
+        for &(along, radius) in posts.iter().filter(|p| p.1 > 0.0) {
+            let mut d = (a / len).floor() * len + along;
+            while d < b {
+                if d >= a {
+                    discs.push((at(d), radius));
+                }
+                d += len;
+            }
+        }
+        // Joints at either end of this piece of fence.
+        let (gx, gy) = (c.x.floor() as u32, c.y.floor() as u32);
+        let ends = if v { [(gx_of(c.x), gy), (gx_of(c.x), gy + 1)] } else { [(gx, gy_of(c.y)), (gx + 1, gy_of(c.y))] };
+        for (px, py) in ends {
+            let m = fence_arms(plane, px, py, t);
+            if m != 0 && m != (bm_core::fence::N | bm_core::fence::S) && m != (bm_core::fence::E | bm_core::fence::W) {
+                discs.push((pos2(px as f32, py as f32), biggest));
+            }
+        }
+    }
+    let wall_shadow = wall_shadow_image(&shadow_pieces, &discs, Rect::from_min_max(pos2(x0 as f32, y0 as f32), pos2(x1 as f32, y1 as f32)));
     // Vertical pieces first, so horizontal ones cover the corners: always the same order,
     // so nothing flickers.
     pieces.sort_by_key(|p| !p.0);
@@ -1788,17 +1845,49 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
         m
     };
     let have = |f: &FenceLook| -> Vec<u8> { (0..16u8).filter(|&m| f.joints[m as usize].is_some()).collect() };
-    // Does a joint piece get drawn at (x, y) for fence `t`?
+    // Other walls (anything but fence `t`) and how far they reach around grid point (x, y).
+    let others = wall_pieces(plane, x0.saturating_sub(1), (x1 + 1).min(plane.width + 1), y0.saturating_sub(1), (y1 + 1).min(plane.height + 1));
+    let others_at = |x: u32, y: u32, t: u16| -> Vec<Rect> {
+        let p = pos2(x as f32, y as f32);
+        others.iter().filter(|o| o.1 != t && o.2.expand(0.01).contains(p)).map(|o| o.2).collect()
+    };
+    // Does a joint piece get drawn at (x, y) for fence `t`? Not an end piece where the fence runs
+    // into another wall: it stops at that wall's edge instead.
     let joint_at = |x: u32, y: u32, t: u16, f: &FenceLook| -> Option<(u8, usize, u8)> {
         let m = arms(x, y, t);
         if m == 0 || m == (N | S) || m == (E | W) {
             return None;
         }
+        if m.count_ones() == 1 && !others_at(x, y, t).is_empty() {
+            return None;
+        }
         let h = have(f);
         pick_joint(&h, m).map(|(i, k)| (m, h[i] as usize, k))
     };
+    // The joint piece at (x, y) made to fit its strips, if ready (asked for if not), and how
+    // far its arms reach.
+    let baked_at = |x: u32, y: u32, t: u16, f: &FenceLook| -> Option<(TextureId, f32)> {
+        let (m, piece, _) = joint_at(x, y, t, f)?;
+        let (_, size) = f.joints[piece]?;
+        if f.strip_px.0 == 0 || f.strip_px.1 == 0 {
+            return None;
+        }
+        let phase = |at: u32, len: f32, px: u32| ((at as f32 / len).rem_euclid(1.0) * px as f32).round() as u32 % px;
+        let ph = phase(x, f.strip.0, f.strip_px.0);
+        let pv = phase(y, f.strip_v.map_or(f.strip.0, |v| v.1), f.strip_px.1);
+        let key = (f.id, f.size.to_bits(), m, ph, pv);
+        let ready = BAKED.lock().ok().and_then(|b| b.get(&key).copied());
+        if ready.is_none() {
+            if WANTED.lock().is_ok_and(|mut w| w.insert(key)) {
+                WANTED_NEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let sz = f.size.max(0.01);
+        let lim = bm_core::fence::arm_reach(f.solid_half / sz, size / 2.0 / sz, sz, f.px) * sz;
+        ready.map(|t| (t, lim))
+    };
     // Meshes by (order, terrain, piece): vertical strips, then horizontal ones, then joints.
-    let mut meshes: BTreeMap<(u8, u16, u8), Mesh> = BTreeMap::new();
+    let mut meshes: BTreeMap<(u8, u16, u64), Mesh> = BTreeMap::new();
     let quad = |m: &mut Mesh, corners: [Pos2; 4], uvs: [Pos2; 4]| {
         let i = m.vertices.len() as u32;
         for (p, uv) in corners.into_iter().zip(uvs) {
@@ -1816,8 +1905,27 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                 let Some((t, l, f)) = fence(e) else { continue };
                 let Some(tex) = l.tex else { continue };
                 // How far past each end the strip reaches: over a corner or T-joint that has no
-                // piece of its own (so the strips cover it), else up to the grid point.
+                // piece of its own (so the strips cover it), else up to the grid point. Where it
+                // runs into another wall, it stops short at that wall's edge (negative).
                 let reach = |px: u32, py: u32, along: u8| -> f32 {
+                    let walls = others_at(px, py, t);
+                    if !walls.is_empty() {
+                        let (fx, fy) = (px as f32, py as f32);
+                        // `along` points from the strip out past this end.
+                        let back = walls
+                            .iter()
+                            .map(|r| match along {
+                                N => r.max.y - fy,
+                                S => fy - r.min.y,
+                                W => r.max.x - fx,
+                                _ => fx - r.min.x,
+                            })
+                            .fold(0.0f32, f32::max);
+                        return -back.clamp(0.0, 0.6);
+                    }
+                    if let Some((_, lim)) = baked_at(px, py, t, &f) {
+                        return -lim;
+                    }
                     let m = arms(px, py, t);
                     let crosses = if vertical { m & (E | W) != 0 } else { m & (N | S) != 0 };
                     if crosses && m & along == 0 && joint_at(px, py, t, &f).is_none() { f.solid_half } else { 0.0 }
@@ -1833,11 +1941,11 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                     let corners = [pos2(l0, a), pos2(l1, a), pos2(l1, b), pos2(l0, b)];
                     let uvs = if turned {
                         // The strip turned so its top side faces left (light from the top left).
-                        [pos2(a / len, 0.0), pos2(a / len, 1.0), pos2(b / len, 1.0), pos2(b / len, 0.0)]
+                        [pos2(a / len, 0.003), pos2(a / len, 0.997), pos2(b / len, 0.997), pos2(b / len, 0.003)]
                     } else {
-                        [pos2(0.0, a / len), pos2(1.0, a / len), pos2(1.0, b / len), pos2(0.0, b / len)]
+                        [pos2(0.003, a / len), pos2(0.997, a / len), pos2(0.997, b / len), pos2(0.003, b / len)]
                     };
-                    quad(meshes.entry((0, t, 0)).or_insert_with(|| Mesh::with_texture(tex)), corners, uvs);
+                    quad(meshes.entry((0, t, 0u64)).or_insert_with(|| Mesh::with_texture(tex)), corners, uvs);
                 } else {
                     let (a, b) = (x as f32 - reach(x, y, W), x as f32 + 1.0 + reach(x + 1, y, E));
                     let c = y as f32;
@@ -1847,7 +1955,7 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                     quad(
                         meshes.entry((1, t, 0)).or_insert_with(|| Mesh::with_texture(tex)),
                         [pos2(a, l0), pos2(b, l0), pos2(b, l1), pos2(a, l1)],
-                        [pos2(a / len, 0.0), pos2(b / len, 0.0), pos2(b / len, 1.0), pos2(a / len, 1.0)],
+                        [pos2(a / len, 0.003), pos2(b / len, 0.003), pos2(b / len, 0.997), pos2(a / len, 0.997)],
                     );
                 }
             }
@@ -1871,23 +1979,45 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                 seen.push(t);
                 let Some((m, piece, k)) = joint_at(x, y, t, &f) else { continue };
                 let Some((tex, size)) = f.joints[piece] else { continue };
-                let mesh = meshes.entry((2, t, piece as u8)).or_insert_with(|| Mesh::with_texture(tex));
                 let half = size / 2.0;
                 let p = pos2(x as f32, y as f32);
-                // Fading along the arms, from half a square out (at full size) to the piece's edge.
-                let r0 = 0.5 * f.size;
+                if let Some((baked, _)) = baked_at(x, y, t, &f) {
+                    let key = match baked {
+                        TextureId::User(n) => n,
+                        TextureId::Managed(n) => n | 1 << 63,
+                    };
+                    let (a, b) = (p - vec2(half, half), p + vec2(half, half));
+                    quad(
+                        meshes.entry((3, t, key)).or_insert_with(|| Mesh::with_texture(baked)),
+                        [a, pos2(b.x, a.y), b, pos2(a.x, b.y)],
+                        [pos2(0.003, 0.003), pos2(0.997, 0.003), pos2(0.997, 0.997), pos2(0.003, 0.997)],
+                    );
+                    continue;
+                }
+                let mesh = meshes.entry((2, t, piece as u64)).or_insert_with(|| Mesh::with_texture(tex));
+                // Fading along the arms, just past the solid middle of the crossing, over a short
+                // way, so the piece and the strip are never both half seen for long.
+                let r0 = f.solid_half + 0.06 * f.size;
+                let r1 = (r0 + 0.14 * f.size).min(half);
                 let fade = |d: f32, arm: bool| -> f32 {
-                    if !arm || d <= r0 || half <= r0 + 0.02 {
+                    if !arm || d <= r0 || r1 <= r0 + 0.01 {
                         1.0
                     } else {
-                        1.0 - smooth((d - r0) / (half - r0))
+                        1.0 - smooth((d - r0) / (r1 - r0))
                     }
                 };
-                const STEPS: usize = 8;
+                // Mesh lines at the fade's start, middle and end on both sides.
+                let mut cuts: Vec<f32> = vec![-half, half, 0.0];
+                for r in [r0, (r0 + r1) / 2.0, (r0 * 3.0 + r1) / 4.0, (r0 + r1 * 3.0) / 4.0, r1] {
+                    if r < half {
+                        cuts.extend([-r, r]);
+                    }
+                }
+                cuts.sort_by(f32::total_cmp);
+                cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
                 let start = mesh.vertices.len() as u32;
-                for j in 0..=STEPS {
-                    for i in 0..=STEPS {
-                        let (dx, dy) = (-half + size * i as f32 / STEPS as f32, -half + size * j as f32 / STEPS as f32);
+                for &dy in &cuts {
+                    for &dx in &cuts {
                         let fx = if dx > 0.0 { fade(dx, m & E != 0) } else { fade(-dx, m & W != 0) };
                         let fy = if dy > 0.0 { fade(dy, m & S != 0) } else { fade(-dy, m & N != 0) };
                         let a = fx.min(fy);
@@ -1897,10 +2027,12 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                             (ix, iy) = (iy, -ix);
                         }
                         let c = (a * 255.0).round() as u8;
-                        mesh.vertices.push(Vertex { pos: p + vec2(dx, dy), uv: pos2(ix / size + 0.5, iy / size + 0.5), color: Color32::from_rgba_premultiplied(c, c, c, c) });
+                        // Kept a hair inside the picture, so its edge never picks up the far side.
+                        let uv = |v: f32| 0.003 + 0.994 * (v / size + 0.5);
+                        mesh.vertices.push(Vertex { pos: p + vec2(dx, dy), uv: pos2(uv(ix), uv(iy)), color: Color32::from_rgba_premultiplied(c, c, c, c) });
                     }
                 }
-                let n = STEPS as u32 + 1;
+                let n = cuts.len() as u32;
                 for j in 0..n - 1 {
                     for i in 0..n - 1 {
                         let a = start + j * n + i;
@@ -2264,7 +2396,34 @@ const CONTACT_ALPHA: f32 = 22.0;
 
 /// Soft shadow of the given walls inside `area`: each pixel is as dark as its distance to the
 /// nearest wall says (not the sum of all walls), so joins and corners are not darker.
-fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, ColorImage)> {
+fn gx_of(x: f32) -> u32 {
+    x.round().max(0.0) as u32
+}
+fn gy_of(y: f32) -> u32 {
+    y.round().max(0.0) as u32
+}
+
+/// Arms of fence (or wall) `t` at grid point (x, y).
+fn fence_arms(plane: &Plane, x: u32, y: u32, t: u16) -> u8 {
+    use bm_core::fence::{E, N, S, W};
+    let is = |e: Edge| plane.wall(e) == t;
+    let mut m = 0;
+    if y > 0 && x <= plane.width && is(Edge::V { x, y: y - 1 }) {
+        m |= N;
+    }
+    if x < plane.width && y <= plane.height && is(Edge::H { x, y }) {
+        m |= E;
+    }
+    if y < plane.height && x <= plane.width && is(Edge::V { x, y }) {
+        m |= S;
+    }
+    if x > 0 && y <= plane.height && is(Edge::H { x: x - 1, y }) {
+        m |= W;
+    }
+    m
+}
+
+fn wall_shadow_image(pieces: &[(bool, u16, Rect)], discs: &[(Pos2, f32)], area: Rect) -> Option<(Rect, ColorImage)> {
     if pieces.is_empty() || area.width() <= 0.0 || area.height() <= 0.0 {
         return None;
     }
@@ -2284,6 +2443,24 @@ fn wall_shadow_image(pieces: &[(bool, u16, Rect)], area: Rect) -> Option<(Rect, 
                 let pxx = area.min.x + (ix as f32 + 0.5) * px;
                 let dx = (r.min.x - pxx).max(pxx - r.max.x).max(0.0);
                 let d = (dx * dx + dy * dy).sqrt();
+                let cell = &mut dist[iy * w + ix];
+                if d < *cell {
+                    *cell = d;
+                }
+            }
+        }
+    }
+    for &(c, radius) in discs {
+        let reach = Rect::from_center_size(c, Vec2::splat(2.0 * (radius + SHADOW_REACH)));
+        let ix0 = (((reach.min.x - area.min.x) / px).floor().max(0.0) as usize).min(w);
+        let ix1 = (((reach.max.x - area.min.x) / px).ceil().max(0.0) as usize).min(w);
+        let iy0 = (((reach.min.y - area.min.y) / px).floor().max(0.0) as usize).min(h);
+        let iy1 = (((reach.max.y - area.min.y) / px).ceil().max(0.0) as usize).min(h);
+        for iy in iy0..iy1 {
+            let py = area.min.y + (iy as f32 + 0.5) * px;
+            for ix in ix0..ix1 {
+                let pxx = area.min.x + (ix as f32 + 0.5) * px;
+                let d = ((pxx - c.x).hypot(py - c.y) - radius).max(0.0);
                 let cell = &mut dist[iy * w + ix];
                 if d < *cell {
                     *cell = d;
@@ -2424,7 +2601,7 @@ mod wall_joint_tests {
 mod fence_tests {
     use super::*;
 
-    fn fence_look() -> Look {
+    pub(super) fn fence_look() -> Look {
         let tex = TextureId::User(1);
         let mut joints = [None; 16];
         joints[(bm_core::fence::E | bm_core::fence::S) as usize] = Some((TextureId::User(2), 2.0));
@@ -2432,7 +2609,7 @@ mod fence_tests {
             tex: Some(tex), repeat: (1.0, 1.0), placeholder: Color32::WHITE, straightness: 4.0, fuzziness: 1.0, spacing: 1.0,
             wall: false, casts_no_shadow: false, black_border: false, turn: Default::default(), turn_on_vertical_walls: false,
             rank: 0, custom: false, shift: Vec2::ZERO,
-            fence: Some(FenceLook { strip: (2.0, 0.6), strip_v: None, joints, solid_half: 0.2, size: 1.0 }),
+            fence: Some(FenceLook { strip: (2.0, 0.6), strip_v: None, joints, solid_half: 0.2, size: 1.0, id: 0, baked_gen: 0, strip_px: (0, 0), px: 140.0, posts: [(0.0, 0.0); 4], posts_v: [(0.0, 0.0); 4] }),
         }
     }
 
@@ -2457,13 +2634,49 @@ mod fence_tests {
         // its top-left corner shows the picture's top-left corner, fully opaque.
         let v = &meshes[2].vertices[0];
         assert_eq!(v.pos, pos2(0.0, 0.0));
-        assert_eq!(v.uv, pos2(0.0, 0.0));
+        assert!((v.uv - pos2(0.003, 0.003)).length() < 1e-4);
         assert_eq!(v.color.a(), 255);
-        // The far end of its E arm fades out into the strip.
-        let last_in_first_row = &meshes[2].vertices[8];
-        assert_eq!(last_in_first_row.pos, pos2(2.0, 0.0));
-        assert_eq!(last_in_first_row.color.a(), 0);
+        // Its E arm fades out into the strip shortly past the crossing, and stays solid before.
+        let at = |x: f32, y: f32| meshes[2].vertices.iter().find(|v| (v.pos - pos2(x, y)).length() < 1e-4).unwrap().color.a();
+        assert_eq!(at(2.0, 1.0), 0);
+        assert_eq!(at(1.0 + 0.2 + 0.06 + 0.14, 1.0), 0);
+        assert_eq!(at(1.0 + 0.2 + 0.06, 1.0), 255);
+        // Its sides without arms stay solid to the edge.
+        assert_eq!(at(0.0, 1.0), 255);
         // The ends at (3, 1) and (1, 3) have no piece of their own (only a corner is given, and an
         // end is not a turned corner): no more meshes.
+    }
+}
+
+#[cfg(test)]
+mod fence_wall_tests {
+    use super::*;
+
+    #[test]
+    fn a_fence_stops_at_the_edge_of_a_wall_it_runs_into() {
+        let mut look = super::fence_tests::fence_look();
+        look.fence.as_mut().unwrap().joints[bm_core::fence::E as usize] = Some((TextureId::User(3), 2.0));
+        // Terrain 0 a fence, terrain 1 an ordinary wall: wall along x 0..2 on y = 1, fence on 2..4.
+        let mut p = Plane::new("t", 5, 3, NONE);
+        p.set_wall(Edge::H { x: 0, y: 1 }, 1);
+        p.set_wall(Edge::H { x: 1, y: 1 }, 1);
+        p.set_wall(Edge::H { x: 2, y: 1 }, 0);
+        p.set_wall(Edge::H { x: 3, y: 1 }, 0);
+        let looks = vec![Some(look), None];
+        let ms = fence_meshes(&p, &looks, (0, 6, 0, 4));
+        // No end piece where it meets the wall (only at its free end, x = 4).
+        let ends: Vec<&Mesh> = ms.iter().filter(|m| m.texture_id == TextureId::User(3)).collect();
+        assert_eq!(ends.len(), 1);
+        assert!(ends[0].vertices.iter().all(|v| v.pos.x >= 3.0 - 1e-3));
+        // The strip starts right at the wall's end (the wall ends at x = 2: the fence goes on).
+        let strip = ms.iter().find(|m| m.texture_id == TextureId::User(1)).unwrap();
+        let min_x = strip.vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+        assert!((min_x - 2.0).abs() < 1e-3, "{min_x}");
+        // Set to give way, the fence stops at the wall's edge, which now reaches past the joint.
+        p.set_gives_way(Edge::H { x: 2, y: 1 }, true);
+        let ms = fence_meshes(&p, &looks, (0, 6, 0, 4));
+        let strip = ms.iter().find(|m| m.texture_id == TextureId::User(1)).unwrap();
+        let min_x = strip.vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+        assert!((min_x - (2.0 + WALL_HALF)).abs() < 1e-3, "{min_x}");
     }
 }

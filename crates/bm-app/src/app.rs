@@ -1982,6 +1982,10 @@ impl BattlemapApp {
         self.thumbs.begin_frame(&ctx);
         self.terrain_tex.begin_frame(&ctx);
         self.icon_tex.begin_frame(&ctx);
+        // Fence joint pieces still to be made for what is on screen.
+        if crate::render::WANTED_NEW.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+            ctx.request_repaint();
+        }
 
         // Closing the window with unsaved changes asks first.
         if ctx.input(|i| i.viewport().close_requested()) && self.doc.as_ref().is_some_and(|d| d.library_room.is_some()) {

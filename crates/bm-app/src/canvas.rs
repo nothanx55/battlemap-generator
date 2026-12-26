@@ -2367,7 +2367,80 @@ impl MapLayer {
         for (m, p, s) in &parts.joints {
             joints[*m as usize] = load(p).map(|t| (t, s * size));
         }
-        Some(FenceLook { strip: (parts.strip.0 * size, parts.strip.1 * size), strip_v, joints, solid_half: parts.solid_half * size, size })
+        // Joint pieces made to fit their strips, as the drawing asked for them.
+        let px = parts.px_per_square;
+        let size_bits = size.to_bits();
+        let wanted: Vec<crate::render::BakeKey> = crate::render::WANTED.lock().map(|w| w.iter().filter(|k| k.0 == id && k.1 == size_bits).copied().collect()).unwrap_or_default();
+        for key in wanted {
+            let (_, _, m, ph, pv) = key;
+            let have: Vec<u8> = parts.joints.iter().map(|j| j.0).collect();
+            let Some((i, turns)) = bm_core::fence::pick_joint(&have, m) else {
+                crate::render::WANTED.lock().map(|mut w| w.remove(&key)).ok();
+                continue;
+            };
+            let (_, joint, piece) = parts.joints[i].clone();
+            let bake = bm_core::fence::Bake {
+                joint,
+                turns,
+                arms: m,
+                strip: parts.strip_path.clone(),
+                strip_v: parts.strip_v.as_ref().map(|v| v.0.clone()),
+                phase: (ph, pv),
+                from: bm_core::fence::cut_start(parts.solid_half) * px,
+                reach: bm_core::fence::arm_reach(parts.solid_half, piece / 2.0, size, px) * px,
+            };
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&parts.strip_path, key).hash(&mut h);
+            let tid = 0x8000_0000 | (h.finish() as u32 & 0x7fff_ffff);
+            let made = env.terrain_tex.get_made(tid, || Box::new(move || bm_core::fence::bake(&bake))).map(|t| t.tex.id());
+            let failed = env.terrain_tex.failed(tid);
+            if made.is_some() || failed {
+                crate::render::WANTED.lock().map(|mut w| w.remove(&key)).ok();
+            }
+            if let Some(t) = made {
+                crate::render::BAKED.lock().map(|mut b| b.insert(key, t)).ok();
+            }
+        }
+        // Still in the texture cache (it unloads what goes unused): forget those it dropped.
+        let baked_gen = crate::render::BAKED
+            .lock()
+            .map(|mut b| {
+                b.retain(|k, _| {
+                    if k.0 != id || k.1 != size_bits {
+                        return true;
+                    }
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (&parts.strip_path, *k).hash(&mut h);
+                    let tid = 0x8000_0000 | (h.finish() as u32 & 0x7fff_ffff);
+                    env.terrain_tex.touch(tid)
+                });
+                b.keys().filter(|k| k.0 == id && k.1 == size_bits).count() as u32
+            })
+            .unwrap_or(0);
+        let strip_px = ((parts.strip.0 * px).round() as u32, parts.strip_v.as_ref().map_or(parts.strip.0, |v| v.1).mul_add(px, 0.0).round() as u32);
+        let posts_of = |v: &[(f32, f32)]| {
+            let mut out = [(0.0, 0.0); 4];
+            for (o, p) in out.iter_mut().zip(v) {
+                *o = (p.0 * size, p.1 * size);
+            }
+            out
+        };
+        Some(FenceLook {
+            strip: (parts.strip.0 * size, parts.strip.1 * size),
+            strip_v,
+            joints,
+            solid_half: parts.solid_half * size,
+            size,
+            id,
+            baked_gen,
+            strip_px,
+            px,
+            posts: posts_of(&parts.posts),
+            // No strip of its own top to bottom: the turned one, posts and all.
+            posts_v: posts_of(if parts.strip_v.is_some() { &parts.posts_v } else { &parts.posts }),
+        })
     }
 
     pub fn resolve(&mut self, map: &Map, env: &Env) {

@@ -29,9 +29,13 @@ enum Slot {
     Failed,
 }
 
+/// Makes a picture on a worker thread (in place of opening a file).
+pub type Maker = Box<dyn FnOnce() -> Option<image::RgbaImage> + Send>;
+
 struct Job {
     id: u32,
     path: PathBuf,
+    make: Option<Maker>,
     max_side: u32,
     levels: bool,
     shadow: bool,
@@ -112,7 +116,12 @@ impl TextureCache {
             let dtx = dtx.clone();
             std::thread::spawn(move || {
                 for job in jrx {
-                    let result = image::open(&job.path).ok().map(|img| {
+                    let made = job.make.map(|m| m().map(image::DynamicImage::ImageRgba8));
+                    let opened = match made {
+                        Some(img) => img,
+                        None => image::open(&job.path).ok(),
+                    };
+                    let result = opened.map(|img| {
                         let original = [img.width(), img.height()];
                         let img = if img.width().max(img.height()) > job.max_side {
                             img.resize(job.max_side, job.max_side, image::imageops::FilterType::Triangle)
@@ -221,7 +230,7 @@ impl TextureCache {
     pub fn get(&mut self, id: u32, path: impl FnOnce() -> PathBuf) -> Option<&LoadedTexture> {
         let frame = self.frame;
         if !self.slots.contains_key(&id) {
-            let job = Job { id, path: path(), max_side: self.max_side, levels: self.levels, shadow: self.shadow };
+            let job = Job { id, path: path(), make: None, max_side: self.max_side, levels: self.levels, shadow: self.shadow };
             if self.jobs.send(job).is_ok() {
                 self.slots.insert(id, Slot::Loading);
             }
@@ -233,6 +242,37 @@ impl TextureCache {
                 Some(t)
             }
             _ => None,
+        }
+    }
+
+    /// Like `get`, for a picture made by `make` (no extra copies for zoom levels).
+    pub fn get_made(&mut self, id: u32, make: impl FnOnce() -> Maker) -> Option<&LoadedTexture> {
+        let frame = self.frame;
+        if !self.slots.contains_key(&id) {
+            let job = Job { id, path: PathBuf::new(), make: Some(make()), max_side: self.max_side, levels: false, shadow: false };
+            if self.jobs.send(job).is_ok() {
+                self.slots.insert(id, Slot::Loading);
+            }
+            return None;
+        }
+        match self.slots.get_mut(&id) {
+            Some(Slot::Ready(t)) => {
+                t.last_used = frame;
+                Some(t)
+            }
+            _ => None,
+        }
+    }
+
+    /// Is it loaded? Marks it used, like `get`, without loading it.
+    pub fn touch(&mut self, id: u32) -> bool {
+        let frame = self.frame;
+        match self.slots.get_mut(&id) {
+            Some(Slot::Ready(t)) => {
+                t.last_used = frame;
+                true
+            }
+            _ => false,
         }
     }
 
