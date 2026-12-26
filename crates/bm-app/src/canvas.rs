@@ -138,6 +138,8 @@ pub struct Env<'a> {
     pub icon_tex: &'a mut TextureCache,
     pub active_terrain: Option<u32>,
     pub active_icon: Option<u32>,
+    /// Terrains painted mixed at random, one per square (empty: just `active_terrain`).
+    pub active_mix: &'a [u32],
 }
 
 #[derive(Default)]
@@ -180,6 +182,9 @@ impl Default for GridStyle {
 pub const BRUSH_SIZES: [i32; 5] = [1, 2, 3, 5, 9];
 
 pub struct Canvas {
+    /// The random mix being painted (map terrain numbers) and this stroke's dice.
+    mix: Vec<u16>,
+    mix_seed: u32,
     pub tool: Tool,
     pub brush: i32,
     pub elevation_mode: ElevationMode,
@@ -282,6 +287,8 @@ struct StrokeState {
 impl Default for Canvas {
     fn default() -> Self {
         Self {
+            mix: Vec::new(),
+            mix_seed: 0x9e37_79b9,
             tool: Tool::Floor,
             brush: 1,
             elevation_mode: ElevationMode::Raise,
@@ -1757,7 +1764,7 @@ impl Canvas {
                     let (ay, by) = (s.start.y.floor() as i32, p.y.floor() as i32);
                     for y in ay.min(by)..=ay.max(by) {
                         for x in ax.min(bx)..=ax.max(bx) {
-                            s.changed |= map.planes[pi].set_floor(x, y, s.paint);
+                            s.changed |= map.planes[pi].set_floor(x, y, self.mixed(x, y, s.paint));
                             if let Some(l) = self.paint_level {
                                 s.changed |= map.planes[pi].set_elevation(x, y, l);
                             }
@@ -1909,6 +1916,13 @@ impl Canvas {
             }
             return;
         }
+        // A random mix: each square painted gets one of its terrains, new dice every stroke.
+        self.mix = if env.active_mix.len() > 1 {
+            env.active_mix.iter().filter_map(|&id| assets.get(id as usize)).map(|a| map.terrain_index(AssetRef { turn, ..asset_ref(a) })).collect()
+        } else {
+            Vec::new()
+        };
+        self.mix_seed = self.mix_seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
         match self.tool {
             Tool::Floor | Tool::Rect => {
                 let Some(t) = terrain_paint(map) else { return };
@@ -1920,7 +1934,9 @@ impl Canvas {
             Tool::Fill => {
                 let Some(t) = terrain_paint(map) else { return };
                 history.record(pi, &map.planes[pi]);
+                let before = map.planes[pi].floor.clone();
                 out.changed |= map.planes[pi].bucket_fill_at(cx, cy, t, self.paint_level) > 0;
+                self.scatter(&mut map.planes[pi], &before, t);
                 history.discard_if_unchanged(map);
             }
             Tool::Wall if self.wall_mode == WallMode::Solid => {
@@ -1946,7 +1962,9 @@ impl Canvas {
                     for e in walls {
                         out.changed |= plane.set_wall(e, t);
                     }
+                    let before = plane.floor.clone();
                     out.changed |= plane.replace_floor(&squares, t) > 0;
+                    self.scatter(plane, &before, t);
                 }
                 history.discard_if_unchanged(map);
             }
@@ -2092,6 +2110,34 @@ impl Canvas {
         changed
     }
 
+    /// The terrain for square (x, y): `t`, or one of the random mix.
+    fn mixed(&self, x: i32, y: i32, t: u16) -> u16 {
+        if self.mix.is_empty() {
+            return t;
+        }
+        let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ self.mix_seed;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb_352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846c_a68b);
+        h ^= h >> 16;
+        self.mix[h as usize % self.mix.len()]
+    }
+
+    /// After filling with `t`: with a random mix, the squares that just became `t` get mixed.
+    fn scatter(&self, plane: &mut bm_core::map::Plane, before: &[u16], t: u16) {
+        if self.mix.is_empty() {
+            return;
+        }
+        for i in 0..plane.floor.len().min(before.len()) {
+            if plane.floor[i] == t && before[i] != t {
+                let (x, y) = ((i as u32 % plane.width) as i32, (i as u32 / plane.width) as i32);
+                let v = self.mixed(x, y, t);
+                plane.replace_floor(&[(x as u32, y as u32)], v);
+            }
+        }
+    }
+
     fn apply(&self, s: &mut StrokeState, p: Pos2, map: &mut Map) {
         let plane = &mut map.planes[self.plane];
         let primary = s.button == PointerButton::Primary;
@@ -2100,7 +2146,7 @@ impl Canvas {
             Tool::Floor => {
                 for (x, y) in brush_cells(cx, cy, self.brush) {
                     if s.visited.insert((x, y)) {
-                        s.changed |= plane.set_floor(x, y, s.paint);
+                        s.changed |= plane.set_floor(x, y, self.mixed(x, y, s.paint));
                         if let Some(l) = self.paint_level {
                             s.changed |= plane.set_elevation(x, y, l);
                         }
@@ -2821,4 +2867,34 @@ fn draw_icon_in(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: 
 
 fn draw_icon(painter: &egui::Painter, env: &mut Env, asset: Option<u32>, ic: &IconInstance, origin: Pos2, zoom: f32, alpha: f32) {
     draw_icon_in(painter, env, asset, ic, origin, zoom, alpha, None);
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    #[test]
+    fn a_random_mix_spreads_its_terrains_over_the_squares_filled() {
+        let mut c = Canvas { mix: vec![3, 4, 5], ..Default::default() };
+        let mut p = bm_core::map::Plane::new("t", 12, 12, 0);
+        let before = p.floor.clone();
+        for y in 0..12 {
+            for x in 0..12 {
+                p.set_floor(x, y, 3);
+            }
+        }
+        c.scatter(&mut p, &before, 3);
+        let count = |t: u16| p.floor.iter().filter(|&&f| f == t).count();
+        for t in [3, 4, 5] {
+            assert!(count(t) > 25, "{t}: {}", count(t));
+        }
+        // The same square gets the same pick within a stroke, a new one in the next.
+        assert_eq!(c.mixed(2, 5, 3), c.mixed(2, 5, 3));
+        let first: Vec<u16> = (0..20).map(|x| c.mixed(x, 0, 3)).collect();
+        c.mix_seed = c.mix_seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        assert_ne!(first, (0..20).map(|x| c.mixed(x, 0, 3)).collect::<Vec<_>>());
+        // Without a mix, just the terrain.
+        c.mix.clear();
+        assert_eq!(c.mixed(1, 1, 7), 7);
+    }
 }

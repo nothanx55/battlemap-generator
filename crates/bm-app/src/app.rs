@@ -62,6 +62,8 @@ pub struct Settings {
     pub autosave_minutes: u32,
     /// How many copies of each kind to keep per map or scheme.
     pub backups_keep: usize,
+    /// Saved random mixes of terrains: name -> the terrains (keyed like `overrides`).
+    pub mixes: BTreeMap<String, Vec<String>>,
 }
 
 impl Settings {
@@ -122,6 +124,7 @@ impl Default for Settings {
             autosave: true,
             autosave_minutes: 3,
             backups_keep: 10,
+            mixes: BTreeMap::new(),
         }
     }
 }
@@ -171,6 +174,10 @@ pub struct BattlemapApp {
     doc: Option<Doc>,
     active_terrain: Option<u32>,
     active_icon: Option<u32>,
+    /// Terrains painted mixed at random (two or more; empty: none), and the name typed to
+    /// save them as a preset.
+    terrain_mix: Vec<u32>,
+    mix_name: String,
     new_dialog: Option<NewMapDialog>,
     confirm: Option<Pending>,
     quit_confirmed: bool,
@@ -290,6 +297,8 @@ impl BattlemapApp {
             doc: None,
             active_terrain: None,
             active_icon: None,
+            terrain_mix: Vec::new(),
+            mix_name: String::new(),
             new_dialog: None,
             confirm: None,
             quit_confirmed: false,
@@ -342,6 +351,7 @@ impl BattlemapApp {
         self.picker.reset();
         self.active_terrain = None;
         self.active_icon = None;
+        self.terrain_mix.clear();
         self.canvas.library_changed();
         self.scan_rx = (!self.settings.roots.is_empty()).then(|| scan(self.settings.roots.clone()));
     }
@@ -1335,6 +1345,106 @@ impl BattlemapApp {
 
     // ------------------------------------------------------------------ overlays
 
+    /// Adds a terrain to the random mix, or takes it out (Ctrl+click in the picker). The first
+    /// Ctrl+click starts a mix with the terrain chosen before.
+    fn toggle_in_mix(&mut self, id: u32) {
+        if self.terrain_mix.is_empty() {
+            if let Some(a) = self.active_terrain.filter(|&a| a != id) {
+                self.terrain_mix.push(a);
+            }
+        }
+        if let Some(i) = self.terrain_mix.iter().position(|&m| m == id) {
+            self.terrain_mix.remove(i);
+        } else {
+            self.terrain_mix.push(id);
+        }
+        self.active_terrain = self.terrain_mix.first().copied().or(Some(id));
+        if self.terrain_mix.len() < 2 {
+            self.terrain_mix.clear();
+        }
+        if matches!(self.canvas.tool, Tool::Icon | Tool::Select | Tool::Elevation) {
+            self.canvas.tool = Tool::Floor;
+        }
+    }
+
+    /// The random mix: its terrains, saving it as a preset, and the saved presets.
+    fn mix_ui(&mut self, ui: &mut egui::Ui) {
+        let mut remove = None;
+        if self.terrain_mix.len() > 1 {
+            ui.label(egui::RichText::new("Each square gets one of these at random:").small());
+            ui.horizontal_wrapped(|ui| {
+                for (k, &id) in self.terrain_mix.iter().enumerate() {
+                    let a = &self.assets[id as usize];
+                    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click());
+                    if let Some(Some(tex)) = self.thumbs.get(id, a, &self.settings.roots) {
+                        egui::Image::new((tex, vec2(32.0, 32.0))).paint_at(ui, rect.shrink(1.0));
+                    }
+                    ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, Color32::from_rgb(110, 220, 120)), egui::StrokeKind::Inside);
+                    if resp.on_hover_text(format!("{} (click to take it out)", a.name)).clicked() {
+                        remove = Some(k);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.mix_name).hint_text("Name").desired_width(120.0));
+                let can = !self.mix_name.trim().is_empty();
+                if ui.add_enabled(can, egui::Button::new("Save preset")).on_hover_text("Keep this mix to use again").clicked() {
+                    let keys = self.terrain_mix.iter().map(|&id| override_key(&self.settings.roots, &self.assets[id as usize])).collect();
+                    self.settings.mixes.insert(self.mix_name.trim().to_string(), keys);
+                    self.settings.save();
+                    self.mix_name.clear();
+                }
+                if ui.small_button("Clear").on_hover_text("Paint one terrain again").clicked() {
+                    self.terrain_mix.clear();
+                }
+            });
+        } else {
+            ui.label(egui::RichText::new("Ctrl+click several terrains in the picker to paint them mixed at random.").small().weak());
+        }
+        if let Some(k) = remove {
+            self.terrain_mix.remove(k);
+            if self.terrain_mix.len() < 2 {
+                self.active_terrain = self.terrain_mix.first().copied().or(self.active_terrain);
+                self.terrain_mix.clear();
+            } else {
+                self.active_terrain = self.terrain_mix.first().copied();
+            }
+        }
+        if !self.settings.mixes.is_empty() {
+            let mut load = None;
+            let mut delete = None;
+            egui::CollapsingHeader::new(egui::RichText::new(format!("Mix presets ({})", self.settings.mixes.len())).small()).id_salt("mix_presets").show(ui, |ui| {
+                for name in self.settings.mixes.keys() {
+                    ui.horizontal(|ui| {
+                        if ui.button(name).on_hover_text("Paint with this mix").clicked() {
+                            load = Some(name.clone());
+                        }
+                        if ui.small_button("Delete").on_hover_text("Delete this preset").clicked() {
+                            delete = Some(name.clone());
+                        }
+                    });
+                }
+            });
+            if let Some(name) = load {
+                let keys = &self.settings.mixes[&name];
+                let ids: Vec<u32> = keys
+                    .iter()
+                    .filter_map(|k| self.assets.iter().position(|a| a.kind == bm_core::assets::AssetKind::Terrain && &override_key(&self.settings.roots, a) == k).map(|i| i as u32))
+                    .collect();
+                if ids.is_empty() {
+                    self.notice = Some(format!("None of the terrains in the mix \"{name}\" are in the library now."));
+                } else {
+                    self.active_terrain = ids.first().copied();
+                    self.terrain_mix = if ids.len() > 1 { ids } else { Vec::new() };
+                }
+            }
+            if let Some(name) = delete {
+                self.settings.mixes.remove(&name);
+                self.settings.save();
+            }
+        }
+    }
+
     fn asset_name(&self, id: Option<u32>) -> String {
         id.and_then(|i| self.assets.get(i as usize)).map_or_else(|| "none".to_string(), |a| a.name.clone())
     }
@@ -1366,10 +1476,18 @@ impl BattlemapApp {
                             self.picker.show(kind);
                         }
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(self.asset_name(id)).small());
+                            let name = if kind == bm_core::assets::AssetKind::Terrain && self.terrain_mix.len() > 1 {
+                                format!("Random mix of {}", self.terrain_mix.len())
+                            } else {
+                                self.asset_name(id)
+                            };
+                            ui.label(egui::RichText::new(name).small());
                             ui.label(egui::RichText::new(format!("{key}: choose another")).small().weak());
                         });
                     });
+                    if kind == bm_core::assets::AssetKind::Terrain && matches!(tool, Tool::Floor | Tool::Fill | Tool::Rect | Tool::Replace) {
+                        self.mix_ui(ui);
+                    }
                 }
                 self.canvas.tool_options(ui);
                 // With a patch picked, its own panel below is the one that changes the look, so
@@ -1680,6 +1798,7 @@ impl BattlemapApp {
             Attrs::Terrain(t) => {
                 let _ = t;
                 self.active_terrain = Some(id);
+                self.terrain_mix.clear();
                 if matches!(self.canvas.tool, Tool::Icon | Tool::Select | Tool::Elevation) {
                     self.canvas.tool = Tool::Floor;
                 }
@@ -2020,6 +2139,7 @@ impl BattlemapApp {
                 icon_tex: &mut self.icon_tex,
                 active_terrain: self.active_terrain,
                 active_icon: self.active_icon,
+                active_mix: &self.terrain_mix,
             };
             let out = self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
             doc.dirty |= out.changed;
@@ -2090,7 +2210,10 @@ impl BattlemapApp {
         if !self.hide_ui {
             self.status_line(&ctx);
         }
+        self.picker.selected = [self.active_terrain, self.active_icon];
+        self.picker.mix = self.terrain_mix.clone();
         match self.picker.ui(&ctx, &mut self.assets, &self.settings.roots, &mut self.thumbs, &mut self.icon_tex, &mut self.terrain_tex) {
+            Some(PickerEvent::Mixed(id)) => self.toggle_in_mix(id),
             Some(PickerEvent::Picked(id)) => {
                 if let Some((kind, slot)) = self.missing.replacing.take() {
                     if let (Some(doc), Some(asset)) = (&mut self.doc, self.assets.get(id as usize)) {
@@ -2253,7 +2376,7 @@ impl BattlemapApp {
             let (w, h) = (plane.width.max(1) as f32, plane.height.max(1) as f32);
             let z = (rect.width() / w).min(rect.height() / h);
             let origin = rect.center() - egui::vec2(w, h) * z * 0.5;
-            let mut env = Env { assets, roots, index, terrain_tex: &mut *terrain_tex, icon_tex: &mut *icon_tex, active_terrain: None, active_icon: None };
+            let mut env = Env { assets, roots, index, terrain_tex: &mut *terrain_tex, icon_tex: &mut *icon_tex, active_terrain: None, active_icon: None, active_mix: &[] };
             let (frame, range) = layer.draw_floors(painter, rect, &room.map, 0, &mut env, origin, z);
             layer.draw_icons_under_grid(painter, &room.map, 0, &mut env, origin, z, range);
             layer.draw_rest(painter, &frame, &room.map, 0, &mut env, origin, z, range);
@@ -2357,6 +2480,7 @@ impl BattlemapApp {
                 icon_tex: &mut self.icon_tex,
                 active_terrain: self.active_terrain,
                 active_icon: self.active_icon,
+                active_mix: &self.terrain_mix,
             };
             self.canvas.ui(ui, &mut doc.map, &mut doc.history, &mut env);
         });

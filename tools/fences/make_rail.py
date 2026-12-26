@@ -44,15 +44,22 @@ body[..., :3] = np.minimum(body[..., :3], body[..., 3:])
 
 # The post: its core cut from the middle post, with a soft edge, plus a fresh dark glow.
 pr = post_rows[1]
-R = (len(posts[1]) + 1) / 2  # post radius
+# Post radius: half the post's widest solid width (its whole ball, not only the rows that
+# stand out from the rail).
+R = max((a[int(round(pr)) + d, :, 3] > 128).sum() for d in range(-2, 3)) / 2
 def post_layer(size, ox, oy):
     """Premultiplied post centred at (ox, oy) of a size x size piece."""
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float64)
     d = np.hypot(xx - ox, yy - oy)
     core = np.clip((R + 1.0 - d) / 1.5, 0, 1)[..., None]
-    sy = np.clip(np.round(yy - oy + pr).astype(int), 0, a.shape[0] - 1)
-    sx = np.clip(np.round(xx - ox + cx).astype(int), 0, a.shape[1] - 1)
-    src = P[sy, sx] * core
+    # Read the source smoothly (between pixels too), so the post never gets jagged.
+    fy, fx = yy - oy + pr, xx - ox + cx
+    y0, x0 = np.floor(fy).astype(int), np.floor(fx).astype(int)
+    ty, tx = (fy - y0)[..., None], (fx - x0)[..., None]
+    def at(y, x):
+        return P[np.clip(y, 0, a.shape[0] - 1), np.clip(x, 0, a.shape[1] - 1)]
+    src = (at(y0, x0) * (1 - ty) * (1 - tx) + at(y0, x0 + 1) * (1 - ty) * tx
+           + at(y0 + 1, x0) * ty * (1 - tx) + at(y0 + 1, x0 + 1) * ty * tx) * core
     glow = (0.55 * np.exp(-np.maximum(d - R, 0) ** 2 / (2 * 2.2 ** 2)) * (d > R - 1))[..., None]
     shade = np.dstack([np.zeros((size, size, 3)), 255 * glow[..., 0]])
     return over(src, shade)
@@ -85,6 +92,7 @@ for m in range(1, 16):
     if m & 1: out[:h, h - half:h + half] = over(out[:h, h - half:h + half], rail_v[h:])
     if m & 2: out[h - half:h + half, h:] = over(out[h - half:h + half, h:], rail_h[:, :h])
     if m & 8: out[h - half:h + half, :h] = over(out[h - half:h + half, :h], rail_h[:, h:])
-    out = over(post_layer(S, h - 0.5, h - 0.5), out)
+    # The rails' middle is pixel h (from the source's middle pixel cx): the post goes there.
+    out = over(post_layer(S, h, h), out)
     save(out, "fence_" + "".join(ch for ch, b in zip("NESW", (1, 2, 4, 8)) if m & b) + ".png")
 print("done", OUT)

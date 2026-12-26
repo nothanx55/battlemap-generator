@@ -20,11 +20,33 @@ def un(p):
     return np.dstack([np.where(al > 0, p[..., :3] * 255 / np.maximum(al, 1e-6), 0), al])
 
 def strip_h(a, x0, length, fade, y0, y1):
-    """Seamless horizontal strip: `length` px from x0, the next `fade` px blended into its start."""
+    """Seamless horizontal strip: `length` px from x0. Its start is replaced by what follows its
+    end (so the end runs on into the start), up to a cut line through the first `fade` px that
+    runs where the two differ least (gaps between sticks, mostly): no see-through blending."""
     a = a[y0:y1]
     body = a[:, x0:x0 + length].copy()
-    w = np.linspace(1, 0, fade)[None, :, None]
-    body[:, :fade] = un(pm(body[:, :fade]) * (1 - w) + pm(a[:, x0 + length:x0 + length + fade]) * w)
+    nxt = a[:, x0 + length:x0 + length + fade]
+    cost = np.abs(pm(body[:, :fade]) - pm(nxt)).sum(2)
+    # Prefer a cut away from the very ends of the overlap.
+    cost += np.abs(np.linspace(-1, 1, fade))[None, :] ** 4 * cost.mean() * 4
+    h = cost.shape[0]
+    acc = cost.copy()
+    back = np.zeros(cost.shape, dtype=int)
+    for r in range(1, h):
+        for k in range(fade):
+            lo, hi = max(k - 1, 0), min(k + 2, fade)
+            j = lo + int(np.argmin(acc[r - 1, lo:hi]))
+            acc[r, k] += acc[r - 1, j]
+            back[r, k] = j
+    cut = np.zeros(h, dtype=int)
+    cut[-1] = int(np.argmin(acc[-1]))
+    for r in range(h - 1, 0, -1):
+        cut[r - 1] = back[r, cut[r]]
+    for r in range(h):
+        c = cut[r]
+        body[r, :c] = nxt[r, :c]
+        # One pixel half and half, so the cut is not jagged.
+        body[r, c] = un(((pm(nxt[r:r + 1, c:c + 1]) + pm(body[r:r + 1, c:c + 1])) / 2))[0, 0]
     return body
 
 def strip_v(a, y0, length, fade, x0, x1):

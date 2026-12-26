@@ -1941,9 +1941,9 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                     let corners = [pos2(l0, a), pos2(l1, a), pos2(l1, b), pos2(l0, b)];
                     let uvs = if turned {
                         // The strip turned so its top side faces left (light from the top left).
-                        [pos2(a / len, 0.003), pos2(a / len, 0.997), pos2(b / len, 0.997), pos2(b / len, 0.003)]
+                        [pos2(a / len, 0.0), pos2(a / len, 1.0), pos2(b / len, 1.0), pos2(b / len, 0.0)]
                     } else {
-                        [pos2(0.003, a / len), pos2(0.997, a / len), pos2(0.997, b / len), pos2(0.003, b / len)]
+                        [pos2(0.0, a / len), pos2(1.0, a / len), pos2(1.0, b / len), pos2(0.0, b / len)]
                     };
                     quad(meshes.entry((0, t, 0u64)).or_insert_with(|| Mesh::with_texture(tex)), corners, uvs);
                 } else {
@@ -1955,7 +1955,7 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                     quad(
                         meshes.entry((1, t, 0)).or_insert_with(|| Mesh::with_texture(tex)),
                         [pos2(a, l0), pos2(b, l0), pos2(b, l1), pos2(a, l1)],
-                        [pos2(a / len, 0.003), pos2(b / len, 0.003), pos2(b / len, 0.997), pos2(a / len, 0.997)],
+                        [pos2(a / len, 0.0), pos2(b / len, 0.0), pos2(b / len, 1.0), pos2(a / len, 1.0)],
                     );
                 }
             }
@@ -1981,17 +1981,17 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                 let Some((tex, size)) = f.joints[piece] else { continue };
                 let half = size / 2.0;
                 let p = pos2(x as f32, y as f32);
-                if let Some((baked, _)) = baked_at(x, y, t, &f) {
+                if let Some((baked, lim)) = baked_at(x, y, t, &f) {
                     let key = match baked {
                         TextureId::User(n) => n,
                         TextureId::Managed(n) => n | 1 << 63,
                     };
-                    let (a, b) = (p - vec2(half, half), p + vec2(half, half));
-                    quad(
-                        meshes.entry((3, t, key)).or_insert_with(|| Mesh::with_texture(baked)),
-                        [a, pos2(b.x, a.y), b, pos2(a.x, b.y)],
-                        [pos2(0.003, 0.003), pos2(0.997, 0.003), pos2(0.997, 0.997), pos2(0.003, 0.997)],
-                    );
+                    // Cut off where its arms reach, right where the strips start.
+                    let side = |arm: u8| if m & arm != 0 { lim.min(half) } else { half };
+                    let (a, b) = (p - vec2(side(W), side(N)), p + vec2(side(E), side(S)));
+                    let uv = |q: Pos2| pos2((q.x - p.x + half) / size, (q.y - p.y + half) / size);
+                    let corners = [a, pos2(b.x, a.y), b, pos2(a.x, b.y)];
+                    quad(meshes.entry((3, t, key)).or_insert_with(|| Mesh::with_texture(baked)), corners, corners.map(uv));
                     continue;
                 }
                 let mesh = meshes.entry((2, t, piece as u64)).or_insert_with(|| Mesh::with_texture(tex));

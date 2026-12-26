@@ -218,7 +218,8 @@ pub fn cut_start(solid_half: f32) -> f32 {
 /// A joint piece made to meet the strips without any fading: along each arm, a cut line that
 /// runs where the two pictures differ least (through gaps between sticks, mostly), with the
 /// joint piece before it and the strip, at the very spot of its pattern it will continue
-/// from, after it. Past `reach` the arm is left empty: the strip itself is drawn there.
+/// from, after it. Past `reach` (and two pixels more) the arm is left empty: the strip itself
+/// is drawn there, and the piece is drawn only up to `reach`.
 pub struct Bake {
     pub joint: PathBuf,
     /// Quarter turns clockwise to turn the joint picture.
@@ -341,7 +342,9 @@ pub fn bake_images(joint: &image::RgbaImage, strip: &image::RgbaImage, strip_v: 
                     continue;
                 }
                 let k = i - from;
-                let px = if i >= reach {
+                // The strip runs on two pixels past the reach, so where the drawing cuts the piece
+                // off there, smoothing still finds strip on both sides (no faint line).
+                let px = if i >= reach + 2 {
                     image::Rgba([0, 0, 0, 0])
                 } else if k > cut[r] as i64 {
                     read(along_of(i), across_of(j))
@@ -392,8 +395,9 @@ mod tests {
         assert_eq!(*out.get_pixel(c + 2, c), Rgba([255, 0, 0, 255]));
         assert_eq!(*out.get_pixel(c + 5, c), Rgba([0, 0, 255, 255]));
         assert_eq!(*out.get_pixel(c + 14, c), Rgba([0, 255, 0, 255]));
-        // Past the reach: empty, the strip itself is drawn there.
-        assert_eq!(out.get_pixel(c + 16, c)[3], 0);
+        // Past the reach (and two pixels more): empty, the strip itself is drawn there.
+        assert_eq!(*out.get_pixel(c + 16, c), Rgba([0, 255, 0, 255]));
+        assert_eq!(out.get_pixel(c + 18, c)[3], 0);
         // Outside the strip's width, and the sides without arms: the joint as it was.
         assert_eq!(*out.get_pixel(c + 14, c + 10), Rgba([255, 0, 0, 255]));
         assert_eq!(*out.get_pixel(c - 14, c), Rgba([255, 0, 0, 255]));

@@ -17,6 +17,8 @@ const SUB_H: f32 = 20.0;
 
 pub enum PickerEvent {
     Picked(u32),
+    /// Ctrl+click on a terrain: add it to (or take it out of) the random mix.
+    Mixed(u32),
     /// The settings of this asset were changed (save them).
     Changed(u32),
     /// The user reordered folders (save `Picker::order`).
@@ -78,6 +80,12 @@ pub struct Picker {
     /// Scroll offset and visible height of the list last frame.
     last_offset: f32,
     view_h: f32,
+    /// What is chosen now (terrain, icon): shown highlighted, and the list opens at it.
+    pub selected: [Option<u32>; 2],
+    /// Scroll to this one (and open its folder) next frame.
+    reveal: Option<u32>,
+    /// Terrains in the random mix (marked with their number).
+    pub mix: Vec<u32>,
 }
 
 /// Mouse wheel speed choices for the list.
@@ -92,6 +100,7 @@ impl Picker {
         self.open = Some(kind);
         self.focus_search = true;
         self.note = None;
+        self.reveal = self.selected[(kind == AssetKind::Icon) as usize];
     }
 
     /// Opens the picker to choose a replacement, with the search prefilled.
@@ -393,7 +402,11 @@ impl Picker {
                         match &self.note {
                             Some(n) => ui.label(egui::RichText::new(n).color(Color32::from_rgb(230, 200, 130))),
                             None => ui.label(
-                                egui::RichText::new("Click to choose. Right-click for its settings. Page Up / Down to move faster.")
+                                egui::RichText::new(if kind == AssetKind::Terrain {
+                                    "Click: choose · Ctrl+click several: paint them mixed at random · Right-click: settings"
+                                } else {
+                                    "Click to choose. Right-click for its settings. Page Up / Down to move faster."
+                                })
                                     .small()
                                     .weak(),
                             ),
@@ -419,6 +432,13 @@ impl Picker {
                     self.regroup(kind, assets);
                     if let Some(name) = self.jump.clone() {
                         if one_open { self.open_only(kind, &name) } else { self.open_group(kind, &name) }
+                    }
+                    // Opening at what is chosen now: its folder must be open.
+                    let reveal = self.reveal.take();
+                    if let Some(id) = reveal {
+                        if let Some(name) = self.groups.iter().find(|g| g.items.contains(&id) || g.walls.contains(&id)).map(|g| g.name.clone()) {
+                            self.open_group(kind, &name);
+                        }
                     }
                     let cols_at = |depth: usize, avail: f32| (((avail - depth as f32 * 18.0) / cell_w).floor() as usize).max(1);
                     let avail = ui.available_width() - if side_w > 0.0 { side_w + 8.0 } else { 0.0 } - 14.0;
@@ -469,6 +489,21 @@ impl Picker {
                     if let Some(name) = self.jump.take() {
                         if let Some(y) = self.groups.iter().position(|g| g.name == name).and_then(|gi| header_y.get(&gi)) {
                             self.scroll_to = Some(*y);
+                        }
+                    } else if let Some(id) = reveal {
+                        // Its row, in the middle of the view.
+                        let mut yy = 0.0;
+                        for (row, h) in &rows {
+                            if let Row::Cells { group, walls, start } = row {
+                                let g = &self.groups[*group];
+                                let list = if *walls { &g.walls } else { &g.items };
+                                if list.iter().skip(*start).take(cols_at(g.depth, avail)).any(|&i| i == id) {
+                                    let view = if self.view_h > 0.0 { self.view_h } else { height * 0.7 };
+                                    self.scroll_to = Some((yy - view / 2.0 + h / 2.0).max(0.0));
+                                    break;
+                                }
+                            }
+                            yy += h;
                         }
                     }
                     // The folder at the top of the view.
@@ -606,6 +641,20 @@ impl Picker {
                                                     ui.painter().rect_filled(img, 2.0, Color32::from_gray(40));
                                                 }
                                             }
+                                            // What is chosen now, and the terrains in the mix.
+                                            let gold = Color32::from_rgb(255, 205, 80);
+                                            if self.selected[(kind == AssetKind::Icon) as usize] == Some(id) && self.mix.is_empty() {
+                                                ui.painter().rect_filled(cell.shrink(1.0), 4.0, Color32::from_rgba_unmultiplied(255, 205, 80, 40));
+                                                ui.painter().rect_stroke(img.expand(2.0), 3.0, Stroke::new(3.0, gold), egui::StrokeKind::Outside);
+                                            }
+                                            if let Some(n) = self.mix.iter().position(|&m| m == id).filter(|_| kind == AssetKind::Terrain) {
+                                                let green = Color32::from_rgb(110, 220, 120);
+                                                ui.painter().rect_filled(cell.shrink(1.0), 4.0, Color32::from_rgba_unmultiplied(110, 220, 120, 40));
+                                                ui.painter().rect_stroke(img.expand(2.0), 3.0, Stroke::new(3.0, green), egui::StrokeKind::Outside);
+                                                let c = img.left_top() + vec2(10.0, 10.0);
+                                                ui.painter().circle_filled(c, 9.0, green);
+                                                ui.painter().text(c, Align2::CENTER_CENTER, format!("{}", n + 1), FontId::proportional(12.0), Color32::BLACK);
+                                            }
                                             if resp.hovered() {
                                                 hovered = Some(id);
                                                 ui.painter().rect_filled(img, 2.0, Color32::from_rgba_unmultiplied(170, 60, 40, 70));
@@ -617,7 +666,8 @@ impl Picker {
                                             let at = pos2(cell.center().x - galley.size().x / 2.0, img.bottom() + 2.0);
                                             ui.painter().galley(at, galley, Color32::from_gray(200));
                                             if resp.clicked() {
-                                                event = Some(PickerEvent::Picked(id));
+                                                let ctrl = ui.input(|i| i.modifiers.command);
+                                                event = Some(if ctrl && kind == AssetKind::Terrain { PickerEvent::Mixed(id) } else { PickerEvent::Picked(id) });
                                             }
                                             if resp.secondary_clicked() {
                                                 self.editing = Some(id);
