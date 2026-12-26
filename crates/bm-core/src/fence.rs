@@ -37,6 +37,12 @@ fn strip_len(stem: &str, prefix: &str) -> Option<f32> {
     n.parse::<f32>().ok().filter(|&v| v > 0.0 && v <= 64.0)
 }
 
+/// Is this library file (its path) a fence's main strip?
+pub fn is_strip_path(rel_path: &str) -> bool {
+    let name = rel_path.rsplit('/').next().unwrap_or("");
+    is_strip(name.rsplit_once('.').map_or(name, |s| s.0))
+}
+
 /// Is this file (by its name without extension) a fence's main strip, the one the library lists?
 pub fn is_strip(stem: &str) -> bool {
     !stem.to_ascii_lowercase().starts_with("fence_strip_v") && strip_len(stem, "fence_strip").is_some()

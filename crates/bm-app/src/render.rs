@@ -63,6 +63,8 @@ pub struct FenceLook {
     pub joints: [Option<(TextureId, f32)>; 16],
     /// How far the solid part reaches either side of the line (for the shadow), in squares.
     pub solid_half: f32,
+    /// How big it is drawn (1 = as made); all sizes above already include it.
+    pub size: f32,
 }
 
 impl Look {
@@ -89,7 +91,7 @@ impl Look {
         (self.wall, self.casts_no_shadow, self.black_border).hash(h);
         (self.turn, self.turn_on_vertical_walls, self.rank, self.custom).hash(h);
         if let Some(f) = &self.fence {
-            (f.strip.0.to_bits(), f.strip.1.to_bits(), f.solid_half.to_bits()).hash(h);
+            (f.strip.0.to_bits(), f.strip.1.to_bits(), f.solid_half.to_bits(), f.size.to_bits()).hash(h);
             f.strip_v.map(|v| (v.1.to_bits(), v.2.to_bits())).hash(h);
             for j in &f.joints {
                 j.map(|j| j.1.to_bits()).hash(h);
@@ -1872,13 +1874,13 @@ fn fence_meshes(plane: &Plane, looks: &[Option<Look>], (x0, x1, y0, y1): (u32, u
                 let mesh = meshes.entry((2, t, piece as u8)).or_insert_with(|| Mesh::with_texture(tex));
                 let half = size / 2.0;
                 let p = pos2(x as f32, y as f32);
-                // Fading along the arms, from half a square out to the piece's edge.
-                const R0: f32 = 0.5;
+                // Fading along the arms, from half a square out (at full size) to the piece's edge.
+                let r0 = 0.5 * f.size;
                 let fade = |d: f32, arm: bool| -> f32 {
-                    if !arm || d <= R0 || half <= R0 + 0.05 {
+                    if !arm || d <= r0 || half <= r0 + 0.02 {
                         1.0
                     } else {
-                        1.0 - smooth((d - R0) / (half - R0))
+                        1.0 - smooth((d - r0) / (half - r0))
                     }
                 };
                 const STEPS: usize = 8;
@@ -2430,7 +2432,7 @@ mod fence_tests {
             tex: Some(tex), repeat: (1.0, 1.0), placeholder: Color32::WHITE, straightness: 4.0, fuzziness: 1.0, spacing: 1.0,
             wall: false, casts_no_shadow: false, black_border: false, turn: Default::default(), turn_on_vertical_walls: false,
             rank: 0, custom: false, shift: Vec2::ZERO,
-            fence: Some(FenceLook { strip: (2.0, 0.6), strip_v: None, joints, solid_half: 0.2 }),
+            fence: Some(FenceLook { strip: (2.0, 0.6), strip_v: None, joints, solid_half: 0.2, size: 1.0 }),
         }
     }
 

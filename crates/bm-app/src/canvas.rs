@@ -2341,15 +2341,18 @@ impl MapLayer {
     /// are (None if it is not a fence, or its strip is not loaded yet).
     fn fence_look(&self, id: u32, env: &mut Env, screen_px_per_square: f32, strip_loaded: bool) -> Option<FenceLook> {
         let a = &env.assets[id as usize];
-        let stem = a.rel_path.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("", |s| s.0);
-        if !bm_core::fence::is_strip(stem) {
+        if !bm_core::fence::is_strip_path(&a.rel_path) {
             return None;
         }
+        let size = match &a.attrs {
+            Attrs::Terrain(t) => t.fence_size.clamp(0.25, 1.5),
+            _ => 1.0,
+        };
         let parts = self.fences.borrow_mut().entry(id).or_insert_with(|| bm_core::fence::read(&asset_path(env.roots, a)).map(std::rc::Rc::new)).clone()?;
         if !strip_loaded {
             return None;
         }
-        let ratio = screen_px_per_square / parts.px_per_square.max(1.0);
+        let ratio = screen_px_per_square / (parts.px_per_square * size).max(1.0);
         let mut load = |path: &std::path::Path| -> Option<eframe::egui::TextureId> {
             use std::hash::{Hash, Hasher};
             // Fence pictures are not in the library: numbers of their own, from their path.
@@ -2358,12 +2361,13 @@ impl MapLayer {
             let pid = 0x8000_0000 | (h.finish() as u32 & 0x7fff_ffff);
             env.terrain_tex.get(pid, || path.to_path_buf()).map(|t| t.for_scale(ratio))
         };
-        let strip_v = parts.strip_v.as_ref().and_then(|(p, len, th)| load(p).map(|t| (t, *len, *th)));
+        // Everything drawn `size` times as big.
+        let strip_v = parts.strip_v.as_ref().and_then(|(p, len, th)| load(p).map(|t| (t, len * size, th * size)));
         let mut joints = [None; 16];
-        for (m, p, size) in &parts.joints {
-            joints[*m as usize] = load(p).map(|t| (t, *size));
+        for (m, p, s) in &parts.joints {
+            joints[*m as usize] = load(p).map(|t| (t, s * size));
         }
-        Some(FenceLook { strip: parts.strip, strip_v, joints, solid_half: parts.solid_half })
+        Some(FenceLook { strip: (parts.strip.0 * size, parts.strip.1 * size), strip_v, joints, solid_half: parts.solid_half * size, size })
     }
 
     pub fn resolve(&mut self, map: &Map, env: &Env) {

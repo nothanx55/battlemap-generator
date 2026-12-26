@@ -35,6 +35,10 @@ pub struct TerrainAttrs {
     /// stones in rows) run along every wall.
     #[serde(default)]
     pub turn_on_vertical_walls: bool,
+    /// Fences: how big the fence's pictures are drawn (1 = as made; 0.5 = half as thick, with
+    /// everything in it half as big, so nothing is squashed).
+    #[serde(default = "one")]
+    pub fence_size: f32,
 }
 
 fn one() -> f32 {
@@ -58,6 +62,7 @@ impl Default for TerrainAttrs {
             reduced_wall_shade: false,
             px_per_square: 64,
             turn_on_vertical_walls: false,
+            fence_size: 1.0,
         }
     }
 }

@@ -1477,8 +1477,17 @@ impl BattlemapApp {
     fn terrain_look_ui(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.active_terrain else { return };
         let Some(asset) = self.assets.get_mut(id as usize) else { return };
+        let fence = bm_core::fence::is_strip_path(&asset.rel_path);
         let Attrs::Terrain(t) = &mut asset.attrs else { return };
         let mut changed = false;
+        if fence {
+            egui::CollapsingHeader::new(egui::RichText::new("Fence look").color(BAR_TEXT))
+                .id_salt("fence_look")
+                .default_open(true)
+                .show_unindented(ui, |ui| {
+                    changed |= crate::picker::fence_size_ui(ui, &mut t.fence_size, 70.0);
+                });
+        } else {
         egui::CollapsingHeader::new(egui::RichText::new("Terrain look").color(BAR_TEXT))
             .id_salt("terrain_look")
             .default_open(true)
@@ -1497,6 +1506,7 @@ impl BattlemapApp {
                         .changed();
                 });
             });
+        }
         if changed {
             let key = override_key(&self.settings.roots, &self.assets[id as usize]);
             self.settings.overrides.insert(key, self.assets[id as usize].attrs.clone());

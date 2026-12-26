@@ -785,6 +785,21 @@ pub fn px_per_square_ui(ui: &mut egui::Ui, v: &mut u16) -> bool {
     c
 }
 
+/// Size of a fence's pictures on the map. Returns true if it changed.
+pub fn fence_size_ui(ui: &mut egui::Ui, v: &mut f32, label_width: f32) -> bool {
+    let tip = "How big the fence is drawn. Smaller makes it thinner, with everything in it (shingles, sticks, joints) shrunk alike, so nothing looks squashed. 100%: as made.";
+    let mut c = false;
+    ui.horizontal(|ui| {
+        slider_label(ui, "Fence size", label_width).on_hover_text(tip);
+        for p in [0.5f32, 0.75, 1.0] {
+            c |= ui.selectable_label((*v - p).abs() < 0.005, format!("{:.0}%", p * 100.0)).on_hover_text(tip).clicked().then(|| *v = p).is_some();
+        }
+        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(80.0, 160.0);
+        c |= ui.add(egui::Slider::new(v, 0.25..=1.5).step_by(0.01).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).on_hover_text(tip).changed();
+    });
+    c
+}
+
 /// Settings of one asset. Returns true if anything changed.
 pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]) -> bool {
     let mut changed = false;
@@ -794,7 +809,12 @@ pub fn attributes_ui(ui: &mut egui::Ui, asset: &mut Asset, roots: &[LibraryRoot]
         ui.label(egui::RichText::new(format!("{} KB · {}", asset.file_size / 1024, r.path.display())).weak().small());
     }
     ui.separator();
+    let fence = bm_core::fence::is_strip_path(&asset.rel_path);
     match &mut asset.attrs {
+        Attrs::Terrain(t) if fence => {
+            changed |= fence_size_ui(ui, &mut t.fence_size, 70.0);
+            changed |= ui.checkbox(&mut t.casts_no_shadow, "Casts no shadow").changed();
+        }
         Attrs::Terrain(t) => {
             changed |= level_ui(ui, "Edges", "How rough its borders with other floors and heights are. Where two floors meet, the straighter one decides, so two straight floors always meet in a straight line", &mut t.straightness, EDGE_NAMES, 52.0);
             changed |= spacing_ui(ui, &mut t.spacing, 52.0);
