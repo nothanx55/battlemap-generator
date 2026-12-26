@@ -283,7 +283,7 @@ pub fn replace(map: &mut Map, kind: AssetKind, slot: u16, asset: &bm_core::asset
             }
             for p in &mut map.planes {
                 for ic in p.icons.iter_mut().filter(|ic| ic.icon == slot) {
-                    ic.scale = (ic.scale * factor).clamp(0.01, 50.0);
+                    ic.scale = (ic.scale * factor).clamp(crate::canvas::MIN_ICON_SCALE, crate::canvas::MAX_ICON_SCALE);
                 }
             }
         }

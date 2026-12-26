@@ -76,6 +76,26 @@ pub struct IconPreset {
     /// Keyed like `Settings::overrides`.
     pub icons: Vec<String>,
     pub presets: Vec<String>,
+    /// Each icon taken from the preset is sized at random between these (percent of its usual
+    /// size). 100 and 100: no change.
+    #[serde(default = "hundred")]
+    pub size_min: f32,
+    #[serde(default = "hundred")]
+    pub size_max: f32,
+}
+
+fn hundred() -> f32 {
+    100.0
+}
+
+impl IconPreset {
+    fn new(icons: Vec<String>, presets: Vec<String>) -> Self {
+        Self { icons, presets, size_min: 100.0, size_max: 100.0 }
+    }
+
+    fn varies(&self) -> bool {
+        (self.size_min - 100.0).abs() > 0.01 || (self.size_max - 100.0).abs() > 0.01
+    }
 }
 
 impl Settings {
@@ -1418,8 +1438,11 @@ impl BattlemapApp {
 
     /// A random icon of preset `name`: each of its icons and presets is equally likely (a
     /// preset in it picks one of its own in turn). Icons no longer in the library are skipped.
-    fn pick_from_preset(&mut self, name: &str, depth: usize) -> Option<u32> {
+    /// A random icon of preset `name` and the size range (percent) it is to be sized in: that
+    /// of the innermost preset that sets one.
+    fn pick_from_preset(&mut self, name: &str, depth: usize) -> Option<(u32, (f32, f32))> {
         let p = self.settings.icon_presets.get(name)?.clone();
+        let range = (p.size_min.min(p.size_max), p.size_min.max(p.size_max));
         if depth > 8 {
             return None;
         }
@@ -1434,15 +1457,23 @@ impl BattlemapApp {
         while !entries.is_empty() {
             let k = self.roll(entries.len());
             match entries.swap_remove(k) {
-                Ok(id) => return Some(id),
+                Ok(id) => return Some((id, range)),
                 Err(sub) => {
-                    if let Some(id) = self.pick_from_preset(&sub, depth + 1) {
-                        return Some(id);
+                    if let Some((id, r)) = self.pick_from_preset(&sub, depth + 1) {
+                        let sub_varies = self.settings.icon_presets.get(&sub).is_some_and(|q| q.varies());
+                        return Some((id, if sub_varies { r } else { range }));
                     }
                 }
             }
         }
         None
+    }
+
+    /// Sizes the icon in hand at random within `range` (percent of its usual size).
+    fn vary_size(&mut self, range: (f32, f32)) {
+        let (lo, hi) = (range.0.max(0.0), range.1.max(0.0));
+        let t = self.roll(10_001) as f32 / 10_000.0;
+        self.canvas.ghost_vary = (lo + (hi - lo) * t) / 100.0;
     }
 
     /// Adds an icon to those gathered for a preset, or takes it out (Ctrl+click in the picker).
@@ -1486,7 +1517,7 @@ impl BattlemapApp {
                 if ui.add_enabled(can, egui::Button::new("Save preset")).clicked() {
                     let name = self.preset_name.trim().to_string();
                     let icons = self.icon_group.iter().map(|&id| override_key(&self.settings.roots, &self.assets[id as usize])).collect();
-                    self.settings.icon_presets.insert(name.clone(), IconPreset { icons, presets: Vec::new() });
+                    self.settings.icon_presets.insert(name.clone(), IconPreset::new(icons, Vec::new()));
                     self.settings.save();
                     self.preset_name.clear();
                     self.icon_group.clear();
@@ -1504,6 +1535,7 @@ impl BattlemapApp {
         }
         let mut use_it = None;
         let mut delete = None;
+        let mut size_edit = None;
         egui::CollapsingHeader::new(egui::RichText::new(format!("Icon presets ({})", self.settings.icon_presets.len())).small())
             .id_salt("icon_presets")
             .default_open(true)
@@ -1531,15 +1563,34 @@ impl BattlemapApp {
                             delete = Some(name.clone());
                         }
                     });
+                    if self.icon_preset.as_deref() == Some(name.as_str()) {
+                        let (mut lo, mut hi) = (p.size_min, p.size_max);
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label("Size").on_hover_text("Each icon from this preset comes at a random size between these (percent of its usual size). 100 to 100: always the usual size.");
+                            let a = ui.add(egui::DragValue::new(&mut lo).range(1.0..=1000.0).speed(1.0).suffix("%"));
+                            ui.label("to");
+                            let b = ui.add(egui::DragValue::new(&mut hi).range(1.0..=1000.0).speed(1.0).suffix("%"));
+                            if a.changed() || b.changed() {
+                                size_edit = Some((name.clone(), lo, hi));
+                            }
+                        });
+                    }
                 }
             });
+        if let Some((name, lo, hi)) = size_edit {
+            if let Some(p) = self.settings.icon_presets.get_mut(&name) {
+                (p.size_min, p.size_max) = (lo, hi);
+                self.settings.save();
+            }
+        }
         if self.preset_ticks.len() >= 2 {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Name").desired_width(120.0));
                 if ui.add_enabled(!self.preset_name.trim().is_empty(), egui::Button::new("Save as master preset")).on_hover_text("Each placement picks one of the ticked presets at random, then a random icon of it").clicked() {
                     let name = self.preset_name.trim().to_string();
                     let presets: Vec<String> = self.preset_ticks.iter().filter(|n| **n != name).cloned().collect();
-                    self.settings.icon_presets.insert(name.clone(), IconPreset { icons: Vec::new(), presets });
+                    self.settings.icon_presets.insert(name.clone(), IconPreset::new(Vec::new(), presets));
                     self.settings.save();
                     self.preset_name.clear();
                     self.preset_ticks.clear();
@@ -1549,10 +1600,11 @@ impl BattlemapApp {
         }
         if let Some(name) = use_it {
             match self.pick_from_preset(&name, 0) {
-                Some(id) => {
+                Some((id, range)) => {
                     self.icon_group.clear();
                     self.icon_preset = Some(name);
                     self.hold_icon(id);
+                    self.vary_size(range);
                 }
                 None => self.notice = Some(format!("None of the icons in \"{name}\" are in the library now.")),
             }
@@ -2120,6 +2172,7 @@ impl BattlemapApp {
                 self.canvas.tool = Tool::Icon;
                 // The size it was last placed at, like Floorplan Generator does.
                 self.canvas.ghost_scale = self.settings.icon_sizes.get(&override_key(&self.settings.roots, a)).copied();
+                self.canvas.ghost_vary = 1.0;
                 self.canvas.selected_icon = None;
             }
         }
@@ -2490,12 +2543,13 @@ impl BattlemapApp {
                     Some(name) => self.pick_from_preset(&name, 0),
                     None if self.icon_group.len() > 1 => {
                         let k = self.roll(self.icon_group.len());
-                        Some(self.icon_group[k])
+                        Some((self.icon_group[k], (100.0, 100.0)))
                     }
                     None => None,
                 };
-                if let Some(n) = next {
+                if let Some((n, range)) = next {
                     self.hold_icon(n);
+                    self.vary_size(range);
                 }
             }
         });

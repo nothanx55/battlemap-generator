@@ -199,6 +199,9 @@ pub struct Canvas {
     /// Rotation and size for the next placed icon (None = automatic).
     pub ghost_angle: f32,
     pub ghost_scale: Option<f32>,
+    /// Random size factor for the icon in hand (from an icon preset that varies sizes), on top
+    /// of `ghost_scale`; 1 for none.
+    pub ghost_vary: f32,
     pub ghost_mirror_x: bool,
     pub ghost_mirror_y: bool,
     /// How terrain is laid down when painting (turned / mirrored).
@@ -302,6 +305,7 @@ impl Default for Canvas {
             selected_icon: None,
             ghost_angle: 0.0,
             ghost_scale: None,
+            ghost_vary: 1.0,
             ghost_mirror_x: false,
             ghost_mirror_y: false,
             terrain_turn: Turn::default(),
@@ -583,7 +587,10 @@ impl Canvas {
             }
         }
         if self.tool == Tool::Icon {
-            let size = self.ghost_scale.map_or("auto".to_string(), |s| format!("{s:.2}"));
+            let mut size = self.ghost_scale.map_or("auto".to_string(), size_text);
+            if (self.ghost_vary - 1.0).abs() > 0.001 {
+                size += &format!(" ×{:.0}%", self.ghost_vary * 100.0);
+            }
             let mut flags = Vec::new();
             if self.ghost_mirror_x { flags.push("mirrored"); }
             if self.ghost_mirror_y { flags.push("flipped"); }
@@ -876,7 +883,8 @@ impl Canvas {
             changed |= ui.add(egui::DragValue::new(&mut ic.angle).range(0.0..=359.9).speed(1.0).suffix("°")).changed();
             ui.end_row();
             ui.label("Size");
-            changed |= ui.add(egui::DragValue::new(&mut ic.scale).range(0.05..=20.0).speed(0.01)).changed();
+            let speed = (ic.scale * 0.01) as f64;
+            changed |= ui.add(egui::DragValue::new(&mut ic.scale).range(MIN_ICON_SCALE..=MAX_ICON_SCALE).speed(speed).max_decimals(5)).changed();
             ui.end_row();
         });
         changed |= ui.checkbox(&mut ic.mirror_x, "Mirror left-right").changed();
@@ -1247,7 +1255,7 @@ impl Canvas {
                 Tool::Icon => {
                     if let Some(id) = env.active_icon {
                         let (x, y) = self.snap_point(h.x, h.y);
-                        let scale = self.ghost_scale.unwrap_or_else(|| Self::auto_scale(env, id));
+                        let scale = self.ghost_scale.unwrap_or_else(|| Self::auto_scale(env, id)) * self.ghost_vary;
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
@@ -1421,7 +1429,7 @@ impl Canvas {
                 (None, Some(id)) => Self::auto_scale(env, id),
                 (None, None) => 1.0,
             };
-            self.ghost_scale = Some((base * factor).clamp(0.05, 20.0));
+            self.ghost_scale = Some((base * factor).clamp(MIN_ICON_SCALE, MAX_ICON_SCALE));
         } else {
             self.pending_scale *= factor;
         }
@@ -1669,7 +1677,7 @@ impl Canvas {
                 history.record(pi, &map.planes[pi]);
                 let ic = &mut map.planes[pi].icons[i];
                 ic.angle = (ic.angle + self.pending_rotate).rem_euclid(360.0);
-                ic.scale = (ic.scale * self.pending_scale).clamp(0.05, 20.0);
+                ic.scale = (ic.scale * self.pending_scale).clamp(MIN_ICON_SCALE, MAX_ICON_SCALE);
                 out.changed = true;
             }
             self.pending_rotate = 0.0;
@@ -1996,7 +2004,8 @@ impl Canvas {
             }
             Tool::Icon => {
                 let Some(id) = env.active_icon else { return };
-                let scale = self.ghost_scale.unwrap_or_else(|| Self::auto_scale(env, id));
+                let base = self.ghost_scale.unwrap_or_else(|| Self::auto_scale(env, id));
+                let scale = base * self.ghost_vary;
                 let icon = map.icon_index(asset_ref(&env.assets[id as usize]));
                 let (x, y) = self.snap_point(p.x, p.y);
                 history.record(pi, &map.planes[pi]);
@@ -2005,7 +2014,8 @@ impl Canvas {
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
                     above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid,
                 });
-                out.placed = Some((id, scale));
+                // The usual size is remembered, not the random one.
+                out.placed = Some((id, base));
                 out.changed = true;
             }
             Tool::Markers => {}
@@ -2951,4 +2961,18 @@ mod repeat_tests {
 /// The key a library file's settings are kept under (its library folder and path in it).
 pub fn settings_key(roots: &[LibraryRoot], a: &Asset) -> String {
     format!("{}|{}", roots[a.root].path.display(), a.rel_path)
+}
+
+/// Icon sizes have practically no limits: down to where an icon is gone, up to far past any map.
+/// (Not zero: an icon at size zero could never be grown back.)
+pub const MIN_ICON_SCALE: f32 = 0.0001;
+pub const MAX_ICON_SCALE: f32 = 100_000.0;
+
+/// An icon size, with as many digits as a small one needs.
+fn size_text(s: f32) -> String {
+    match s {
+        s if s >= 1.0 => format!("{s:.2}"),
+        s if s >= 0.01 => format!("{s:.3}"),
+        s => format!("{s:.5}"),
+    }
 }
