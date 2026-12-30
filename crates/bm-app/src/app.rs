@@ -189,6 +189,25 @@ struct Doc {
     room: Option<usize>,
     /// The room-library file shown for editing.
     library_room: Option<PathBuf>,
+    /// Size changes that undo / redo can take back, with the room's keys before and after
+    /// (the keys are not part of the map's own undo steps).
+    resizes: Vec<Resized>,
+    unresized: Vec<Resized>,
+}
+
+/// One change of the map's size: its size before and after, and the room's keys then.
+struct Resized {
+    before: ((u32, u32), Vec<bm_core::scheme::Marker>),
+    after: ((u32, u32), Vec<bm_core::scheme::Marker>),
+}
+
+/// The "Resize" window: the new size, and which side stays put (0, 1, 2: left / middle /
+/// right, top / middle / bottom).
+struct ResizeDialog {
+    width: u32,
+    height: u32,
+    anchor: (u8, u8),
+    fill: bool,
 }
 
 /// Something waiting for "discard unsaved changes?".
@@ -250,6 +269,9 @@ pub struct BattlemapApp {
     packing: Option<std::sync::mpsc::Receiver<Result<(usize, PathBuf), String>>>,
     export_opts: crate::export::ExportOptions,
     export_job: Option<crate::export::ExportJob>,
+    /// Frames left in which the letter of the key that opened a picker is dropped.
+    eat_key_text: u8,
+    resize_dialog: Option<ResizeDialog>,
     generator: Option<crate::generate::GenerateDialog>,
     room_lib: crate::rooms::RoomLibrary,
     /// Autosave, backups and crash recovery.
@@ -377,6 +399,8 @@ impl BattlemapApp {
             packing: None,
             export_opts: Default::default(),
             export_job: None,
+            eat_key_text: 0,
+            resize_dialog: None,
             generator: None,
             room_lib: crate::rooms::RoomLibrary::new(
                 directories::ProjectDirs::from("", "", "BattlemapGenerator")
@@ -860,7 +884,7 @@ impl BattlemapApp {
     }
 
     fn set_doc(&mut self, map: Map, path: Option<PathBuf>) {
-        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false, room: None, library_room: None });
+        self.doc = Some(Doc { map, path, dirty: false, history: History::new(200), imported_from: None, generated: false, room: None, library_room: None, resizes: Vec::new(), unresized: Vec::new() });
         self.canvas.reset_view();
     }
 
@@ -1139,7 +1163,20 @@ impl BattlemapApp {
             }
         }
         if let Some(doc) = &mut self.doc {
+            let size = |m: &Map| m.planes.first().map_or((0, 0), |p| (p.width, p.height));
+            let was = size(&doc.map);
             let ok = if redo { doc.history.redo(&mut doc.map) } else { doc.history.undo(&mut doc.map) };
+            // A size change taken back or done again: the room's keys go with it.
+            let now = size(&doc.map);
+            if ok && now != was {
+                let (from, to) = if redo { (&mut doc.unresized, &mut doc.resizes) } else { (&mut doc.resizes, &mut doc.unresized) };
+                if let Some(r) = from.pop() {
+                    if let Some(ms) = &mut self.canvas.markers {
+                        *ms = if redo { r.after.1.clone() } else { r.before.1.clone() };
+                    }
+                    to.push(r);
+                }
+            }
             if ok {
                 doc.dirty = true;
                 self.canvas.selected_icon = None;
@@ -1273,6 +1310,10 @@ impl BattlemapApp {
                     self.menu_open = false;
                     self.missing.open = true;
                 }
+                if ui.add_enabled(has_doc, egui::Button::new("Resize map / room…")).on_hover_text("Add or take away rows and columns of squares on any side").clicked() {
+                    self.menu_open = false;
+                    self.open_resize();
+                }
                 if ui.add_enabled(has_doc, egui::Button::new("Export picture…")).on_hover_text("Save the map as one picture").clicked() {
                     self.menu_open = false;
                     self.export_opts.open = true;
@@ -1353,6 +1394,7 @@ impl BattlemapApp {
                     ("Icons", &[
                         ("X,  Ctrl+wheel", "rotate (Shift+X changes the step)"),
                         ("Alt+wheel", "resize"),
+                        ("%,  hold C + wheel", "chance to appear, in rooms (steps of 5 with the wheel)"),
                         ("M / Shift+M", "mirror / flip"),
                         ("< / >", "under / over walls"),
                         ("U / O", "under / over all other icons"),
@@ -2373,6 +2415,7 @@ impl BattlemapApp {
     fn global_keys(&mut self, ctx: &egui::Context) {
         let modal = self.new_dialog.is_some() || self.confirm.is_some() || self.message.is_some();
         let typing = ctx.egui_wants_keyboard_input();
+        let picker_was_open = self.picker.open.is_some();
         let (esc, f1, f11, t, shift_t, i, ctrl_i) = ctx.input_mut(|inp| {
             let plain = !inp.modifiers.ctrl && !inp.modifiers.command && !inp.modifiers.alt && !inp.modifiers.shift;
             let shift = inp.modifiers.shift && !inp.modifiers.ctrl && !inp.modifiers.command && !inp.modifiers.alt;
@@ -2387,7 +2430,9 @@ impl BattlemapApp {
             )
         });
         if esc {
-            if self.canvas.placing.is_some() {
+            if self.canvas.cancel_chance_box() {
+                // The % box closes first.
+            } else if self.canvas.placing.is_some() {
                 self.canvas.placing = None;
             } else if self.picker.editing.is_some() {
                 self.picker.editing = None;
@@ -2432,14 +2477,150 @@ impl BattlemapApp {
             } else if ctrl_i {
                 self.picker.show(bm_core::assets::AssetKind::Icon);
             } else if i {
-                // I: the Icons tool. Pressed again (or with no icon chosen yet): choose an icon.
-                if self.canvas.tool == Tool::Icon || self.active_icon.is_none() {
+                // I: the Icons tool. Pressed again (or with no map open): choose an icon.
+                if self.canvas.tool == Tool::Icon || self.doc.is_none() {
                     self.picker.show(bm_core::assets::AssetKind::Icon);
                 }
                 if self.doc.is_some() {
                     self.canvas.tool = Tool::Icon;
                 }
             }
+        }
+        // The key that opened a picker is not typed into its search box (its letter can come in
+        // the same frame or the next one).
+        if self.picker.open.is_some() && !picker_was_open {
+            self.eat_key_text = 2;
+        }
+        if self.eat_key_text > 0 {
+            ctx.input_mut(|inp| inp.events.retain(|e| !matches!(e, egui::Event::Text(t) if t.eq_ignore_ascii_case("i") || t.eq_ignore_ascii_case("t"))));
+            self.eat_key_text -= 1;
+        }
+    }
+
+    /// Opens the "Resize" window for the open map or room.
+    fn open_resize(&mut self) {
+        if let Some(p) = self.doc.as_ref().and_then(|d| d.map.planes.first()) {
+            let room = self.canvas.markers.is_some();
+            self.resize_dialog = Some(ResizeDialog { width: p.width, height: p.height, anchor: (1, 1), fill: !room });
+        }
+    }
+
+    /// The "Resize" window: a new size for the map (all its levels) or room, growing or
+    /// shrinking on the sides away from the anchor.
+    fn resize_window(&mut self, ctx: &egui::Context) {
+        let (Some(d), Some(doc)) = (&mut self.resize_dialog, &mut self.doc) else { return };
+        let Some(p0) = doc.map.planes.first() else { return };
+        let (ow, oh) = (p0.width, p0.height);
+        let room = self.canvas.markers.is_some();
+        let terrain_name = self.active_terrain.and_then(|i| self.assets.get(i as usize)).map(|a| a.name.clone());
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new(if room { "Resize room" } else { "Resize map" })
+            .collapsible(false)
+            .resizable(false)
+            .frame(framed())
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("Now {ow} × {oh} squares"));
+                egui::Grid::new("resize").num_columns(2).show(ui, |ui| {
+                    ui.label("Width");
+                    ui.add(egui::DragValue::new(&mut d.width).range(1..=1000).suffix(" squares"));
+                    ui.end_row();
+                    ui.label("Height");
+                    ui.add(egui::DragValue::new(&mut d.height).range(1..=1000).suffix(" squares"));
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label("Keep in place (squares are added or taken away on the other sides):");
+                egui::Grid::new("anchor").spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
+                    for ay in 0..3u8 {
+                        for ax in 0..3u8 {
+                            let on = d.anchor == (ax, ay);
+                            let r = ui.add_sized([28.0, 24.0], egui::Button::new("").selected(on));
+                            if r.clicked() {
+                                d.anchor = (ax, ay);
+                            }
+                            // The anchor as a square, its neighbours as arrows pointing away
+                            // from it (where the squares are added).
+                            let c = r.rect.center();
+                            let col = ui.visuals().text_color();
+                            let dir = egui::vec2(ax as f32 - d.anchor.0 as f32, ay as f32 - d.anchor.1 as f32);
+                            if on {
+                                ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0)), 1.0, col);
+                            } else if dir.x.abs() <= 1.0 && dir.y.abs() <= 1.0 {
+                                let v = dir.normalized() * 8.0;
+                                ui.painter().arrow(c - v * 0.6, v * 1.2, egui::Stroke::new(1.5, col));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(4.0);
+                let grows = d.width > ow || d.height > oh;
+                ui.add_enabled_ui(grows && terrain_name.is_some(), |ui| {
+                    let text = match &terrain_name {
+                        Some(n) => format!("Fill new squares with {n}"),
+                        None => "Fill new squares (choose a terrain first)".to_string(),
+                    };
+                    ui.checkbox(&mut d.fill, text)
+                        .on_hover_text(if room { "Left empty, new squares are not part of the room" } else { "Left empty, new squares show as blank" });
+                });
+                if d.width < ow || d.height < oh {
+                    ui.label(egui::RichText::new("Squares taken away lose what is on them (Ctrl+Z brings them back).").small().color(Color32::from_rgb(230, 190, 120)));
+                }
+                ui.add_space(4.0);
+                apply = ui.add_enabled((d.width, d.height) != (ow, oh), egui::Button::new("Resize")).clicked();
+            });
+        if apply {
+            let (w, h) = (d.width, d.height);
+            // Where the new top-left square lies on the old map.
+            let off = |grow: i64, a: u8| -> i32 { (-(grow * a as i64) / 2) as i32 };
+            let (x0, y0) = (off(w as i64 - ow as i64, d.anchor.0), off(h as i64 - oh as i64, d.anchor.1));
+            let fill = if d.fill { self.active_terrain.and_then(|i| self.assets.get(i as usize)).map(asset_ref) } else { None };
+            doc.history.record_map(&doc.map);
+            let fill = fill.map(|r| doc.map.terrain_index(r));
+            for plane in &mut doc.map.planes {
+                let (pw, ph) = (plane.width as i32, plane.height as i32);
+                let mut np = plane.reframe(x0, y0, w, h);
+                if let Some(t) = fill {
+                    for y in 0..h as i32 {
+                        for x in 0..w as i32 {
+                            let (sx, sy) = (x + x0, y + y0);
+                            if sx < 0 || sy < 0 || sx >= pw || sy >= ph {
+                                np.set_floor(x, y, t);
+                            }
+                        }
+                    }
+                }
+                *plane = np;
+            }
+            for r in &mut doc.map.references {
+                r.x -= x0 as f32;
+                r.y -= y0 as f32;
+            }
+            let before = self.canvas.markers.clone().unwrap_or_default();
+            if let Some(ms) = &mut self.canvas.markers {
+                *ms = ms
+                    .iter()
+                    .filter_map(|m| {
+                        let (x, y) = (m.x as i32 - x0, m.y as i32 - y0);
+                        (x >= 0 && y >= 0 && x < w as i32 && y < h as i32).then_some(bm_core::scheme::Marker { x: x as u32, y: y as u32, ..*m })
+                    })
+                    .collect();
+                // Older key steps would not fit the new size.
+                self.canvas.keys.forget_undo();
+            }
+            let after = self.canvas.markers.clone().unwrap_or_default();
+            doc.resizes.push(Resized { before: ((ow, oh), before), after: ((w, h), after) });
+            doc.unresized.clear();
+            doc.dirty = true;
+            self.canvas.selected_icon = None;
+            self.canvas.area = None;
+            self.canvas.palette_changed();
+            self.resize_dialog = None;
+        } else if !open {
+            self.resize_dialog = None;
         }
     }
 
@@ -2904,6 +3085,7 @@ impl BattlemapApp {
                 }
             }
             Some(SchemeAction::DoneEditing) => self.leave_room(),
+            Some(SchemeAction::Resize) => self.open_resize(),
             Some(SchemeAction::Save { save_as }) => {
                 self.save_scheme(save_as);
             }
@@ -2986,6 +3168,7 @@ impl BattlemapApp {
         self.recovery_window(&ctx);
         self.help_window(&ctx);
         self.dialogs(&ctx);
+        self.resize_window(&ctx);
         self.update_title(&ctx);
     }
 }

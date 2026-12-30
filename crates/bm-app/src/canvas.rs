@@ -67,7 +67,7 @@ impl Tool {
                 "X: rotate · Ctrl+wheel: rotate · Alt+wheel: resize",
                 "M / Shift+M: mirror · < >: under / over walls",
                 "U / O: under / over all icons · Shift+S: shadow",
-                "Delete: remove",
+                "Delete: remove · In rooms: % or hold C + wheel: chance to appear",
             ],
             Tool::Floor | Tool::Rect | Tool::Fill => &[
                 "Right click: pick terrain (and its height), also under icons",
@@ -110,6 +110,7 @@ impl Tool {
                 "< >: under / over walls · U / O: under / over all icons",
                 "Shift+S: shadow · G: snap",
                 "Delete: remove icon under cursor · Shift+I or I again: choose icon",
+                "In rooms: % or hold C + wheel: chance to appear",
             ],
             Tool::Markers => &[
                 "Click or drag: put the chosen marker on squares",
@@ -210,6 +211,14 @@ pub struct Canvas {
     pub ghost_glow: bool,
     /// Opacity of icons put down (1 = as the picture is).
     pub ghost_opacity: f32,
+    /// Chance (percent) that icons put down in a room appear when the room is used.
+    pub ghost_chance: u8,
+    /// The little box the % key opens to type a chance in.
+    chance_box: Option<ChanceBox>,
+    /// Wheel turned while C is held, not yet a whole step.
+    chance_wheel: f32,
+    /// Chance steps (of 5) for the selected icon, from the wheel.
+    pending_chance: i32,
     /// Icons put down show only on walls.
     pub ghost_on_walls: bool,
     pub ghost_under_grid: bool,
@@ -324,6 +333,10 @@ impl Default for Canvas {
             ghost_above_walls: false,
             ghost_glow: true,
             ghost_opacity: 1.0,
+            ghost_chance: 100,
+            chance_box: None,
+            chance_wheel: 0.0,
+            pending_chance: 0,
             ghost_on_walls: false,
             ghost_under_grid: false,
             ghost_stretch: (1.0, 1.0),
@@ -648,6 +661,14 @@ impl Canvas {
             if !self.ghost_glow { flags.push("no shadow"); }
             if self.ghost_under_grid { flags.push("under the grid"); }
             ui.label(egui::RichText::new(format!("angle {:.0}° · size {size} · {}", self.ghost_angle, flags.join(" · "))).small());
+            if self.tool == Tool::Icon && self.markers.is_some() {
+                ui.horizontal(|ui| {
+                    ui.label("Chance to appear");
+                    ui.add(egui::Slider::new(&mut self.ghost_chance, 0..=100).suffix("%"));
+                })
+                .response
+                .on_hover_text("Icons put down in this room appear with this chance each time the room is generated or put on a map. Also: % to type it, hold C + wheel for steps of 5");
+            }
             if self.tool == Tool::Icon {
                 ui.horizontal(|ui| {
                     ui.label("Opacity");
@@ -1363,9 +1384,12 @@ impl Canvas {
                         let ghost = IconInstance {
                             icon: 0, x, y, angle: self.ghost_angle, scale,
                             mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid, stretch_x: self.ghost_stretch.0, stretch_y: self.ghost_stretch.1,
+                            above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: self.chance_now(), id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid, stretch_x: self.ghost_stretch.0, stretch_y: self.ghost_stretch.1,
                         };
                         draw_icon(&painter, env, Some(id), &ghost, origin, self.zoom, 0.6);
+                        if ghost.chance < 100 && self.chance_box.is_none() {
+                            chance_label(&painter, origin + h * self.zoom, ghost.chance);
+                        }
                         let (size, bounds) = measured(env, Some(id), &ghost);
                         self.measured_ghost = Some(size);
                         if self.measure {
@@ -1379,7 +1403,63 @@ impl Canvas {
                 Tool::Select => {}
             }
         }
+        self.chance_box_ui(ui, map, history, &mut out);
         out
+    }
+
+    /// The box the % key opened: type a chance, Enter (or clicking elsewhere) keeps it, Esc
+    /// (see the app) drops it.
+    fn chance_box_ui(&mut self, ui: &egui::Ui, map: &mut Map, history: &mut History, out: &mut Output) {
+        let Some(b) = &mut self.chance_box else { return };
+        let mut done = false;
+        egui::Area::new(egui::Id::unique("chance_box"))
+            .fixed_pos(b.at + vec2(12.0, 10.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Chance");
+                        let r = ui.add(egui::TextEdit::singleline(&mut b.text).desired_width(36.0).char_limit(3));
+                        ui.label("%");
+                        if b.fresh {
+                            r.request_focus();
+                            // Typing replaces the value shown.
+                            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+                                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(b.text.chars().count()))));
+                                st.store(ui.ctx(), r.id);
+                            }
+                            b.fresh = false;
+                        } else if r.lost_focus() {
+                            done = true;
+                        }
+                        b.text.retain(|c| c.is_ascii_digit());
+                    });
+                    ui.label(egui::RichText::new("Enter: keep · Esc: cancel").small().weak());
+                });
+            });
+        if !done {
+            return;
+        }
+        let b = self.chance_box.take().unwrap();
+        let Ok(v) = b.text.parse::<u32>() else { return };
+        let v = v.min(100) as u8;
+        if b.for_selected {
+            let pi = self.plane;
+            if let Some(i) = self.selected_icon.filter(|&i| i < map.planes[pi].icons.len()) {
+                if map.planes[pi].icons[i].chance != v {
+                    history.record(pi, &map.planes[pi]);
+                    map.planes[pi].icons[i].chance = v;
+                    out.changed = true;
+                }
+            }
+        } else {
+            self.ghost_chance = v;
+        }
+    }
+
+    /// Closes the box the % key opened without keeping what was typed. True if it was open.
+    pub fn cancel_chance_box(&mut self) -> bool {
+        self.chance_box.take().is_some()
     }
 
     /// While a room follows the mouse: X / Shift+X turn it, M / Shift+M mirror or flip it, a
@@ -1500,6 +1580,11 @@ impl Canvas {
         }
         let Some(mouse) = resp.hover_pos() else { return };
         let events = ui.input(|i| i.events.clone());
+        let chance_wheel = self.markers.is_some()
+            && matches!(self.tool, Tool::Icon | Tool::Select)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.key_down(Key::C));
+        let mut last_wheel = None;
         for ev in events {
             if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = ev {
                 let d = if delta.y != 0.0 { delta.y } else { delta.x };
@@ -1508,7 +1593,13 @@ impl Canvas {
                     egui::MouseWheelUnit::Line => d,
                     egui::MouseWheelUnit::Page => d * 10.0,
                 };
-                if modifiers.ctrl || modifiers.command {
+                if chance_wheel {
+                    // Some systems send each notch twice in one frame: count it once.
+                    if last_wheel != Some(steps) {
+                        self.wheel_chance(steps);
+                    }
+                    last_wheel = Some(steps);
+                } else if modifiers.ctrl || modifiers.command {
                     self.rotate(-steps.signum() * 15.0, env);
                 } else if modifiers.alt {
                     self.resize(1.1f32.powf(steps), env);
@@ -1519,6 +1610,27 @@ impl Canvas {
                     let local = mouse - rect.min - self.pan;
                     self.pan -= local * (self.zoom / old - 1.0);
                 }
+            }
+        }
+    }
+
+    /// The chance icons put down now get: their own in a room, else always there.
+    fn chance_now(&self) -> u8 {
+        if self.markers.is_some() { self.ghost_chance } else { 100 }
+    }
+
+    /// The wheel turned while C is held (in a room): the chance of the icon in hand, or of the
+    /// selected one, in steps of 5.
+    fn wheel_chance(&mut self, steps: f32) {
+
+        self.chance_wheel += steps;
+        while self.chance_wheel.abs() >= 1.0 {
+            let dir = self.chance_wheel.signum() as i32;
+            self.chance_wheel -= dir as f32;
+            if self.tool == Tool::Icon {
+                self.ghost_chance = step_chance(self.ghost_chance, dir);
+            } else {
+                self.pending_chance += dir;
             }
         }
     }
@@ -1608,8 +1720,14 @@ impl Canvas {
                     }
                 }
                 let mut brush = None;
+                // By the modifiers held at the key press itself, so a quick Shift+5 (%) never
+                // counts as 5 when Shift is let go within the same frame.
+                let pressed_plain = |k: Key| {
+                    i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+                        if *key == k && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command))
+                };
                 for (k, b) in [(Key::Num1, 1), (Key::Num2, 2), (Key::Num3, 3), (Key::Num4, 5), (Key::Num5, 9)] {
-                    if plain && i.key_pressed(k) {
+                    if plain && pressed_plain(k) {
                         brush = Some(b);
                     }
                 }
@@ -1639,6 +1757,19 @@ impl Canvas {
                     slope_held: i.key_down(Key::L) && !m.shift && !ctrl,
                 }
             });
+            // %: type the chance of the icon in hand (or of the selected icon), in a room.
+            let percent = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t.contains('%'))));
+            if percent && self.markers.is_some() && matches!(self.tool, Tool::Icon | Tool::Select) {
+                let selected = self.selected_icon.filter(|&i| i < map.planes[pi].icons.len());
+                let now = match (self.tool, selected) {
+                    (Tool::Select, Some(i)) => Some(map.planes[pi].icons[i].chance),
+                    (Tool::Icon, _) => Some(self.ghost_chance),
+                    _ => None,
+                };
+                if let (Some(now), Some(at)) = (now, ui.input(|i| i.pointer.latest_pos())) {
+                    self.chance_box = Some(ChanceBox { at, text: now.to_string(), for_selected: self.tool == Tool::Select, fresh: true });
+                }
+            }
             // L over a height edge: slope on / off; holding L and moving does the same along it.
             let edge = hover.and_then(|h| map.planes[pi].nearest_edge(h.x, h.y, 0.35));
             if k.slope {
@@ -1777,6 +1908,20 @@ impl Canvas {
                     out.changed |= any;
                 }
             }
+        }
+
+        // Chance of the selected icon (C + wheel).
+        if self.pending_chance != 0 {
+            if let Some(i) = self.selected_icon.filter(|&i| i < map.planes[pi].icons.len()) {
+                history.record(pi, &map.planes[pi]);
+                let ic = &mut map.planes[pi].icons[i];
+                let dir = self.pending_chance.signum();
+                for _ in 0..self.pending_chance.abs() {
+                    ic.chance = step_chance(ic.chance, dir);
+                }
+                out.changed = true;
+            }
+            self.pending_chance = 0;
         }
 
         // Rotation / resizing of the selected icon (keys or wheel).
@@ -1970,6 +2115,9 @@ impl Canvas {
                 self.ghost_above_walls = ic.above_walls;
                 self.ghost_glow = ic.glow;
                 self.ghost_opacity = ic.opacity;
+                if self.markers.is_some() {
+                    self.ghost_chance = ic.chance;
+                }
                 self.ghost_on_walls = ic.on_walls;
                 self.ghost_under_grid = ic.under_grid;
                 self.ghost_layer = ic.layer;
@@ -2126,7 +2274,7 @@ impl Canvas {
                 map.planes[pi].icons.push(IconInstance {
                     icon, x, y, angle: self.ghost_angle, scale,
                     mirror_x: self.ghost_mirror_x, mirror_y: self.ghost_mirror_y,
-                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: 100, id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid, stretch_x: self.ghost_stretch.0, stretch_y: self.ghost_stretch.1,
+                    above_walls: self.ghost_above_walls, glow: self.ghost_glow, layer: self.ghost_layer, chance: self.chance_now(), id: 0, link: None, opacity: self.ghost_opacity, on_walls: self.ghost_on_walls, under_grid: self.ghost_under_grid, stretch_x: self.ghost_stretch.0, stretch_y: self.ghost_stretch.1,
                 });
                 // The usual size is remembered, not the random one.
                 out.placed = Some((id, base));
@@ -3011,6 +3159,32 @@ fn icon_corners(ic: &IconInstance, w: f32, h: f32, origin: Pos2, zoom: f32, grow
 }
 
 /// Clips the polygon (points with their texture coordinates) to `r` (Sutherland–Hodgman).
+/// The box the % key opens: where it is on screen, what is typed, and whether it is for the
+/// selected icon (else for icons put down next).
+struct ChanceBox {
+    at: Pos2,
+    text: String,
+    for_selected: bool,
+    fresh: bool,
+}
+
+/// A chance one step of 5 up (`dir` > 0) or down, to the next multiple of 5.
+pub fn step_chance(c: u8, dir: i32) -> u8 {
+    let c = c as i32;
+    let n = if dir > 0 { (c / 5 + 1) * 5 } else { ((c + 4) / 5 - 1) * 5 };
+    n.clamp(0, 100) as u8
+}
+
+/// A small, faded "50%" just below and right of the cursor.
+fn chance_label(painter: &egui::Painter, cursor: Pos2, chance: u8) {
+    let font = egui::FontId::proportional(11.0);
+    let galley = painter.layout_no_wrap(format!("{chance}%"), font, Color32::from_white_alpha(215));
+    let at = cursor + vec2(14.0, 12.0);
+    let r = Rect::from_min_size(at, galley.size()).expand2(vec2(3.0, 1.0));
+    painter.rect_filled(r, 3.0, Color32::from_black_alpha(120));
+    painter.galley(at, galley, Color32::WHITE);
+}
+
 fn clip_poly(poly: &[(Pos2, Pos2)], r: Rect) -> Vec<(Pos2, Pos2)> {
     let mut out: Vec<(Pos2, Pos2)> = poly.to_vec();
     // Each side of the rectangle: (inside test value of a point; positive = inside).

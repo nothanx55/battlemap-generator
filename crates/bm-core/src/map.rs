@@ -806,10 +806,23 @@ impl Plane {
     pub fn crop(&self, x0: u32, y0: u32, w: u32, h: u32) -> Plane {
         let w = w.min(self.width.saturating_sub(x0));
         let h = h.min(self.height.saturating_sub(y0));
+        self.reframe(x0 as i32, y0 as i32, w, h)
+    }
+
+    /// The level with a new size: w × h squares whose top-left square is square (x0, y0) of
+    /// this one (which may lie outside it, to add squares on the left or top). What lies inside
+    /// the new frame is kept as `crop` keeps it; new squares are empty.
+    pub fn reframe(&self, x0: i32, y0: i32, w: u32, h: u32) -> Plane {
         let mut out = Plane::new(&self.name, w, h, NONE);
+        let (ow, oh) = (self.width as i32, self.height as i32);
+        // The square of this level at (x, y) of the new one, if there is one.
+        let src = |x: u32, y: u32| -> Option<(u32, u32)> {
+            let (sx, sy) = (x0 + x as i32, y0 + y as i32);
+            (sx >= 0 && sy >= 0 && sx < ow && sy < oh).then_some((sx as u32, sy as u32))
+        };
         for y in 0..h {
             for x in 0..w {
-                let (sx, sy) = (x0 + x, y0 + y);
+                let Some((sx, sy)) = src(x, y) else { continue };
                 let (ix, iy) = (x as i32, y as i32);
                 out.set_floor(ix, iy, self.floor_at(sx, sy));
                 out.set_elevation(ix, iy, self.elevation_at(sx, sy));
@@ -818,6 +831,12 @@ impl Plane {
                 }
             }
         }
+        // An edge of this level at new position (x, y), if it is on it.
+        let on = |x: i32, y: i32, vertical: bool| -> Option<Edge> {
+            let (sx, sy) = (x0 + x, y0 + y);
+            let ok = sx >= 0 && sy >= 0 && if vertical { sx <= ow && sy < oh } else { sx < ow && sy <= oh };
+            ok.then(|| if vertical { Edge::V { x: sx as u32, y: sy as u32 } } else { Edge::H { x: sx as u32, y: sy as u32 } })
+        };
         let mut edge = |from: Edge, to: Edge| {
             let t = self.wall(from);
             if t != NONE {
@@ -837,32 +856,32 @@ impl Plane {
         };
         for y in 0..h {
             for x in 0..=w {
-                edge(Edge::V { x: x0 + x, y: y0 + y }, Edge::V { x, y });
+                if let Some(from) = on(x as i32, y as i32, true) {
+                    edge(from, Edge::V { x, y });
+                }
             }
         }
         for y in 0..=h {
             for x in 0..w {
-                edge(Edge::H { x: x0 + x, y: y0 + y }, Edge::H { x, y });
+                if let Some(from) = on(x as i32, y as i32, false) {
+                    edge(from, Edge::H { x, y });
+                }
             }
         }
-        let inside = |x: f32, y: f32| x >= x0 as f32 && y >= y0 as f32 && x < (x0 + w) as f32 && y < (y0 + h) as f32;
-        out.patches = self
-            .patches
-            .iter()
-            .filter(|p| p.x >= x0 && p.y >= y0 && p.x < x0 + w && p.y < y0 + h)
-            .map(|p| PatchLook { x: p.x - x0, y: p.y - y0, ..p.clone() })
-            .collect();
-        out.cliffs = self
-            .cliffs
-            .iter()
-            .filter(|c| c.x >= x0 && c.y >= y0 && c.x < x0 + w && c.y < y0 + h)
-            .map(|c| CliffLook { x: c.x - x0, y: c.y - y0, ..c.clone() })
-            .collect();
+        let (fx, fy) = (x0 as f32, y0 as f32);
+        let inside = |x: f32, y: f32| x >= fx && y >= fy && x < fx + w as f32 && y < fy + h as f32;
+        // A square of this level, moved into the new frame, if it lies in it.
+        let moved = |x: u32, y: u32| -> Option<(u32, u32)> {
+            let (nx, ny) = (x as i32 - x0, y as i32 - y0);
+            (nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32).then_some((nx as u32, ny as u32))
+        };
+        out.patches = self.patches.iter().filter_map(|p| moved(p.x, p.y).map(|(x, y)| PatchLook { x, y, ..p.clone() })).collect();
+        out.cliffs = self.cliffs.iter().filter_map(|c| moved(c.x, c.y).map(|(x, y)| CliffLook { x, y, ..c.clone() })).collect();
         out.icons = self
             .icons
             .iter()
             .filter(|ic| inside(ic.x, ic.y))
-            .map(|ic| IconInstance { x: ic.x - x0 as f32, y: ic.y - y0 as f32, ..ic.clone() })
+            .map(|ic| IconInstance { x: ic.x - fx, y: ic.y - fy, ..ic.clone() })
             .collect();
         let kept: Vec<u32> = out.icons.iter().map(|ic| ic.id).filter(|&id| id != 0).collect();
         for ic in &mut out.icons {
@@ -1295,6 +1314,38 @@ mod tests {
         let g = p.solid_group(0, 0);
         assert_eq!(p.replace_floor(&g, 1), 2);
         assert!(p.solid_at(0, 0) && p.floor_at(1, 0) == 1 && p.floor_at(0, 1) == 3);
+    }
+
+    fn test_icon() -> IconInstance {
+        IconInstance {
+            icon: 0, x: 0.0, y: 0.0, angle: 0.0, scale: 1.0,
+            mirror_x: false, mirror_y: false, above_walls: true, glow: true, layer: 0, chance: 100, id: 0, link: None, opacity: 1.0, on_walls: false, under_grid: false, stretch_x: 1.0, stretch_y: 1.0,
+        }
+    }
+
+    #[test]
+    fn reframing_adds_empty_squares_and_moves_everything_along() {
+        let mut p = Plane::new("G", 3, 2, 0);
+        p.set_floor(0, 0, 1);
+        p.set_wall(Edge::V { x: 3, y: 1 }, 2);
+        p.set_wall(Edge::H { x: 0, y: 0 }, 2);
+        p.icons.push(IconInstance { x: 0.5, y: 0.5, ..test_icon() });
+        // Two more columns on the left, one more row at the bottom.
+        let r = p.reframe(-2, 0, 5, 3);
+        assert_eq!((r.width, r.height), (5, 3));
+        assert_eq!(r.floor_at(0, 0), NONE);
+        assert_eq!(r.floor_at(2, 0), 1);
+        assert_eq!(r.floor_at(4, 1), 0);
+        assert_eq!(r.floor_at(4, 2), NONE);
+        assert_eq!(r.wall(Edge::V { x: 5, y: 1 }), 2);
+        assert_eq!(r.wall(Edge::H { x: 2, y: 0 }), 2);
+        assert_eq!((r.icons[0].x, r.icons[0].y), (2.5, 0.5));
+        // Smaller again: the first column of the original goes, with its icon.
+        let s = r.reframe(3, 0, 2, 2);
+        assert_eq!((s.width, s.height), (2, 2));
+        assert!(s.icons.is_empty());
+        assert_eq!(s.wall(Edge::V { x: 2, y: 1 }), 2);
+        assert_eq!(s.wall(Edge::H { x: 0, y: 0 }), NONE);
     }
 
     #[test]

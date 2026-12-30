@@ -24,6 +24,8 @@ pub enum SchemeAction {
     Generate(u64),
     Edit(usize),
     DoneEditing,
+    /// Change the size of the room being edited.
+    Resize,
     Save { save_as: bool },
     Close,
     CopyToLibrary(usize),
@@ -157,6 +159,9 @@ impl GenerateDialog {
                 ui.label(RichText::new(format!("Editing \"{}\" on the map.", self.scheme.rooms.get(i).map_or("", |r| &r.name))).small());
                 if ui.button("Done").on_hover_text("Keep the changes in the scheme and close the room").clicked() {
                     *action = Some(SchemeAction::DoneEditing);
+                }
+                if ui.button("Resize…").on_hover_text("Add or take away rows and columns of squares on any side of the room").clicked() {
+                    *action = Some(SchemeAction::Resize);
                 }
             });
         }

@@ -189,6 +189,12 @@ impl KeyTools {
         self.redo.clear();
     }
 
+    /// Forget the undo steps (after a change they no longer fit, such as a new room size).
+    pub fn forget_undo(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     pub fn can_undo(&self, redo: bool) -> bool {
         if redo { !self.redo.is_empty() } else { !self.undo.is_empty() }
     }
